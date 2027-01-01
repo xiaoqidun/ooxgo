@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -160,7 +160,7 @@ func SubsetFontForEmbed(ctx context.Context, data []byte, usedRunes map[rune]boo
 	if len(opts) > 0 {
 		cfg = opts[0]
 	}
-	sfnt, _, err := fontEmbedUnwrapToSFNT(data, cfg.ObfuscateGUID)
+	sfnt, _, err := fontEmbedUnwrapToSFNT(data, cfg.ObfuscateGUID, cfg.MaxTTCFaceBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -174,15 +174,20 @@ func SubsetFontForEmbed(ctx context.Context, data []byte, usedRunes map[rune]boo
 	selectedFaceIdx := fontEmbedSelectTTCFaceIndex(sfnt, cfg.Family, cfg.Style, explicitIdx)
 	faceIdx := selectedFaceIdx
 	workSFNT := sfnt
+	var reusedTables map[string][]byte
 	if !cfg.DisableSubset && len(usedRunes) > 0 {
+		tables, sfntTag, terr := basefont.FileTablesAndTag(sfnt, faceIdx)
+		if terr != nil {
+			return nil, terr
+		}
 		effRunes := usedRunes
 		if !cfg.DisableGSUBClosure {
-			effRunes = fontEmbedExpandGSUBRunes(sfnt, faceIdx, usedRunes)
+			effRunes = fontEmbedExpandGSUBRunesFromTables(tables, usedRunes)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		sub, serr := basefont.SubsetSFNTFace(sfnt, faceIdx, effRunes)
+		sub, serr := basefont.SubsetSFNTFaceTablesAtCoordsWithLimit(sfnt, faceIdx, tables, sfntTag, effRunes, nil, cfg.MaxTTCFaceBytes)
 		if serr != nil {
 			return nil, serr
 		}
@@ -195,13 +200,21 @@ func SubsetFontForEmbed(ctx context.Context, data []byte, usedRunes map[rune]boo
 		}
 		workSFNT = single
 		faceIdx = 0
+	} else if cfg.Format == FontEmbedEOT {
+		reusedTables, _, _ = basefont.FileTablesAndTag(sfnt, 0)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	switch cfg.Format {
 	case FontEmbedEOT:
-		encoded, eerr := basefont.EncodeEOTFaceWithOptions(workSFNT, faceIdx, cfg.Family, cfg.XORCompressEOT)
+		var encoded []byte
+		var eerr error
+		if reusedTables != nil && faceIdx == 0 {
+			encoded, eerr = basefont.EncodeEOTWithTables(workSFNT, reusedTables, cfg.Family, cfg.XORCompressEOT)
+		} else {
+			encoded, eerr = basefont.EncodeEOTFaceWithOptions(workSFNT, faceIdx, cfg.Family, cfg.XORCompressEOT)
+		}
 		if eerr != nil {
 			return nil, eerr
 		}
@@ -349,7 +362,7 @@ func InspectFontData(data []byte, family, style, guid string) ([]DocumentFontInf
 	if len(data) == 0 {
 		return nil, ErrNilArgument
 	}
-	sfnt, origFmt, err := fontEmbedUnwrapToSFNT(data, guid)
+	sfnt, origFmt, err := fontEmbedUnwrapToSFNT(data, guid, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1076,10 +1089,10 @@ func fontEmbedLookupFamilyRunes(byFam map[string]map[rune]bool, family string, f
 	return fallback
 }
 
-// fontEmbedExpandGSUBRunes 结合OpenType GSUB存在性对连字、阿拉伯语连接变形与CJK竖排变体执行字符层闭包扩展
-// 入参: sfntData 标准SFNT单字面或集合字节, faceIndex 目标字面索引, usedRunes 原始用字集合
+// fontEmbedExpandGSUBRunesFromTables 复用已解析SFNT表目录对连字、阿拉伯语连接变形与CJK竖排变体执行字符层闭包扩展
+// 入参: tables 已解析的SFNT表映射, usedRunes 原始用字集合
 // 返回: map[rune]bool 扩展后的安全用字集合副本
-func fontEmbedExpandGSUBRunes(sfntData []byte, faceIndex int, usedRunes map[rune]bool) map[rune]bool {
+func fontEmbedExpandGSUBRunesFromTables(tables map[string][]byte, usedRunes map[rune]bool) map[rune]bool {
 	out := make(map[rune]bool, len(usedRunes)+32)
 	hasArabic := false
 	for r, ok := range usedRunes {
@@ -1091,8 +1104,7 @@ func fontEmbedExpandGSUBRunes(sfntData []byte, faceIndex int, usedRunes map[rune
 			hasArabic = true
 		}
 	}
-	tables, err := basefont.FileTables(sfntData, faceIndex)
-	if err != nil || len(tables["GSUB"]) < 10 {
+	if len(tables["GSUB"]) < 10 {
 		return out
 	}
 	for r, ok := range usedRunes {
@@ -1202,14 +1214,14 @@ func fontEmbedDetectFormat(data []byte) string {
 }
 
 // fontEmbedUnwrapToSFNT 将EOT、ODTTF或明文SFNT/TTC字体统一还原为可解析的标准SFNT/TTC字节流
-// 入参: data 原始字体字节, guid 可选ODTTF去混淆GUID
+// 入参: data 原始字体字节, guid 可选ODTTF去混淆GUID, maxStreamBytes EOT内嵌MTX解压流字节上限（0默认64MiB，负值不限）
 // 返回: []byte 还原后的SFNT/TTC字节, string 原始探测格式, error 格式解析错误
-func fontEmbedUnwrapToSFNT(data []byte, guid string) ([]byte, string, error) {
+func fontEmbedUnwrapToSFNT(data []byte, guid string, maxStreamBytes int64) ([]byte, string, error) {
 	if len(data) < 12 {
 		return nil, "unknown", fmt.Errorf("%w: font data too short", ErrInvalidArgument)
 	}
 	if pptxIsRawEOT(data) {
-		sfnt, err := basefont.DecodeEOT(data)
+		sfnt, err := basefont.DecodeEOTWithLimit(data, maxStreamBytes)
 		if err != nil {
 			return nil, "eot", err
 		}

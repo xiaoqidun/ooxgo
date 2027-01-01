@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -4433,6 +4433,37 @@ func buildThemeExtraClrSchemeLstXML(pfx string, schemes []ThemeExtraColorScheme)
 	return append(buf, '>')
 }
 
+// themeLookupLowerRGB 在内置小写键RGB表执行零分配ASCII大小写无关查表
+// 入参: table 小写键颜色表, name 原始颜色名称
+// 返回: [3]uint8 RGB通道值, bool 是否命中
+func themeLookupLowerRGB(table map[string][3]uint8, name string) ([3]uint8, bool) {
+	hasUpper := false
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 'A' && name[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		v, ok := table[name]
+		return v, ok
+	}
+	if len(name) <= 64 {
+		var buf [64]byte
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		v, ok := table[string(buf[:len(name)])]
+		return v, ok
+	}
+	v, ok := table[strings.ToLower(name)]
+	return v, ok
+}
+
 // MarshalXMLBytes 将Theme序列化为标准DrawingML theme.xml字节切片（含RawXML时保真更新clrScheme、fontScheme、fmtScheme、objectDefaults与extraClrSchemeLst）
 // 返回: []byte 序列化后的theme.xml字节切片, error 参数或序列化错误
 func (t *Theme) MarshalXMLBytes() ([]byte, error) {
@@ -4573,7 +4604,7 @@ func (t *themeData) resolveColor(spec dmlColorSpec, clrMap map[string]string, ph
 		}
 		return applyDMLColorModsState(0, 0, 0, 1, true, false, spec.HSL[0], spec.HSL[1], spec.HSL[2], spec.Mods), true
 	case dmlColorPreset:
-		rgb, ok := dmlPresetColors[strings.ToLower(spec.Preset)]
+		rgb, ok := themeLookupLowerRGB(dmlPresetColors, spec.Preset)
 		if !ok {
 			return gfxgo.Color{}, false
 		}
@@ -4582,12 +4613,12 @@ func (t *themeData) resolveColor(spec dmlColorSpec, clrMap map[string]string, ph
 		if spec.HasLast {
 			if c, ok := parseHexRGB(spec.LastClr); ok {
 				base = c
-			} else if rgb, ok := dmlSystemColors[strings.ToLower(spec.SysName)]; ok {
+			} else if rgb, ok := themeLookupLowerRGB(dmlSystemColors, spec.SysName); ok {
 				base = rgb8Color(rgb[0], rgb[1], rgb[2])
 			} else {
 				base = gfxgo.Black
 			}
-		} else if rgb, ok := dmlSystemColors[strings.ToLower(spec.SysName)]; ok {
+		} else if rgb, ok := themeLookupLowerRGB(dmlSystemColors, spec.SysName); ok {
 			base = rgb8Color(rgb[0], rgb[1], rgb[2])
 		} else {
 			base = gfxgo.Black
@@ -4679,29 +4710,32 @@ func (t *themeData) resolveThemeFontForLang(slot, lang string) string {
 	var fc dmlFontCollection
 	defaultKind := ""
 	explicitLatin := false
-	switch strings.ToLower(strings.TrimSpace(slot)) {
-	case "+mj-lt", "majorhansi", "majorascii":
+	trimmedSlot := strings.TrimSpace(slot)
+	switch {
+	case trimmedSlot == "+mj-lt" || equalFoldASCII(trimmedSlot, "+mj-lt") || equalFoldASCII(trimmedSlot, "majorhansi") || equalFoldASCII(trimmedSlot, "majorascii"):
 		fc, defaultKind, explicitLatin = src.MajorFont, "latin", true
-	case "+mn-lt", "minorhansi", "minorascii":
+	case trimmedSlot == "+mn-lt" || equalFoldASCII(trimmedSlot, "+mn-lt") || equalFoldASCII(trimmedSlot, "minorhansi") || equalFoldASCII(trimmedSlot, "minorascii"):
 		fc, defaultKind, explicitLatin = src.MinorFont, "latin", true
-	case "+mj-ea", "majoreastasia":
+	case trimmedSlot == "+mj-ea" || equalFoldASCII(trimmedSlot, "+mj-ea") || equalFoldASCII(trimmedSlot, "majoreastasia"):
 		fc, defaultKind = src.MajorFont, "ea"
-	case "+mn-ea", "minoreastasia":
+	case trimmedSlot == "+mn-ea" || equalFoldASCII(trimmedSlot, "+mn-ea") || equalFoldASCII(trimmedSlot, "minoreastasia"):
 		fc, defaultKind = src.MinorFont, "ea"
-	case "+mj-cs", "majorbidi":
+	case trimmedSlot == "+mj-cs" || equalFoldASCII(trimmedSlot, "+mj-cs") || equalFoldASCII(trimmedSlot, "majorbidi"):
 		fc, defaultKind = src.MajorFont, "cs"
-	case "+mn-cs", "minorbidi":
+	case trimmedSlot == "+mn-cs" || equalFoldASCII(trimmedSlot, "+mn-cs") || equalFoldASCII(trimmedSlot, "minorbidi"):
 		fc, defaultKind = src.MinorFont, "cs"
-	case "major":
+	case equalFoldASCII(trimmedSlot, "major"):
 		fc, defaultKind = src.MajorFont, "latin"
-	case "minor":
+	case equalFoldASCII(trimmedSlot, "minor"):
 		fc, defaultKind = src.MinorFont, "latin"
 	default:
 		return slot
 	}
 	rawLang := strings.TrimSpace(lang)
-	lowLang := strings.ToLower(rawLang)
 	if !explicitLatin {
+		isLatin := equalFoldASCII(rawLang, "latin")
+		isEA := !isLatin && equalFoldASCII(rawLang, "ea")
+		isCS := !isLatin && !isEA && equalFoldASCII(rawLang, "cs")
 		script := langToThemeScript(rawLang)
 		if script != "" {
 			if tf := lookupThemeCollectionScript(fc, script); tf != "" {
@@ -4719,13 +4753,17 @@ func (t *themeData) resolveThemeFontForLang(slot, lang string) string {
 					defaultKind = "cs"
 				}
 			}
-		} else if rawLang != "" && lowLang != "latin" && lowLang != "ea" && lowLang != "cs" {
+		} else if rawLang != "" && !isLatin && !isEA && !isCS {
 			if tf := lookupThemeCollectionScript(fc, rawLang); tf != "" {
 				return tf
 			}
 		}
-		if lowLang == "ea" || lowLang == "cs" || lowLang == "latin" {
-			defaultKind = lowLang
+		if isEA {
+			defaultKind = "ea"
+		} else if isCS {
+			defaultKind = "cs"
+		} else if isLatin {
+			defaultKind = "latin"
 		}
 	}
 	switch defaultKind {

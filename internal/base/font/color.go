@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -180,6 +180,8 @@ type colrV1EvalState struct {
 	visited      map[uint16]bool
 	activePaints map[uint64]bool
 	steps        int
+	maxLayers    int
+	maxVisited   int
 	hasClipBox   bool
 	clipBox      [4]float64
 }
@@ -853,18 +855,34 @@ func parseSVGTable(svgTbl []byte) []svgDocRecord {
 // 入参: raw 原始或gzip压缩的SVG字节切片
 // 返回: []byte 解压后的SVG字节切片, error 解压失败、空文档或超出安全上限错误
 func decodeMaybeGzipSVG(raw []byte) ([]byte, error) {
+	return decodeMaybeGzipSVGWithLimit(raw, 0)
+}
+
+// decodeMaybeGzipSVGWithLimit 按指定字节上限解压可选gzip压缩的OpenType SVG文档切片（maxBytes为0默认8MiB，负值不限）
+// 入参: raw 原始或gzip压缩的SVG字节切片, maxBytes 解压字节上限
+// 返回: []byte 解压后的SVG字节切片, error 解压失败、空文档或超出安全上限错误
+func decodeMaybeGzipSVGWithLimit(raw []byte, maxBytes int64) ([]byte, error) {
 	if len(raw) >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
 		defer gr.Close()
-		out, err := io.ReadAll(io.LimitReader(gr, colorMaxSVGGzipBytes+1))
+		var out []byte
+		if maxBytes < 0 {
+			out, err = io.ReadAll(gr)
+		} else {
+			limit := maxBytes
+			if limit == 0 {
+				limit = colorMaxSVGGzipBytes
+			}
+			out, err = io.ReadAll(io.LimitReader(gr, limit+1))
+			if err == nil && int64(len(out)) > limit {
+				return nil, fmt.Errorf("gzip SVG exceeds size limit")
+			}
+		}
 		if err != nil {
 			return nil, err
-		}
-		if int64(len(out)) > colorMaxSVGGzipBytes {
-			return nil, fmt.Errorf("gzip SVG exceeds size limit")
 		}
 		if len(out) == 0 {
 			return nil, fmt.Errorf("empty gzip SVG")
@@ -2083,7 +2101,7 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 // evalPaint 递归展开COLR v1 Paint节点树为带嵌套离屏复合组指令的有序ColorGlyphLayer列表
 // 入参: absOff 当前Paint节点在COLR表中的绝对偏移, curMat 当前累积仿射矩阵, depth 当前递归深度
 func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int) {
-	if absOff >= uint64(len(st.colr.raw)) || depth > colrV1MaxDepth || len(st.out) >= colrV1MaxLayers || st.steps >= colrV1MaxVisited {
+	if absOff >= uint64(len(st.colr.raw)) || depth > colrV1MaxDepth || (st.maxLayers > 0 && len(st.out) >= st.maxLayers) || (st.maxVisited > 0 && st.steps >= st.maxVisited) {
 		return
 	}
 	if st.activePaints[absOff] {
@@ -2107,7 +2125,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 		}
 		num := int(paint[1])
 		first := binary.BigEndian.Uint32(paint[2:6])
-		for i := 0; i < num && len(st.out) < colrV1MaxLayers && st.steps < colrV1MaxVisited; i++ {
+		for i := 0; i < num && (st.maxLayers <= 0 || len(st.out) < st.maxLayers) && (st.maxVisited <= 0 || st.steps < st.maxVisited); i++ {
 			idx := uint64(first) + uint64(i)
 			if idx >= uint64(len(st.colr.v1Layers)) {
 				break
@@ -2265,18 +2283,38 @@ func (c *sfntColor) paletteCount() int {
 // 入参: gid 字形编号, paletteIndex CPAL调色板索引（越界自动回退0）, coords 归一化可变轴坐标切片
 // 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否命中
 func (c *sfntColor) layersWithOptions(gid uint16, paletteIndex int, coords []float64) ([]ColorGlyphLayer, bool) {
+	return c.layersWithOptionsAndLimit(gid, paletteIndex, coords, 0)
+}
+
+// layersWithOptionsAndLimit 按调色板索引、可变轴坐标与可选图层上限查询COLR矢量彩色图层列表（maxLayers为0默认2048，负值不限）
+// 入参: gid 字形编号, paletteIndex CPAL调色板索引, coords 归一化可变轴坐标切片, maxLayers 最大展开图层数
+// 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否命中
+func (c *sfntColor) layersWithOptionsAndLimit(gid uint16, paletteIndex int, coords []float64, maxLayers int) ([]ColorGlyphLayer, bool) {
 	if c == nil || c.colr == nil {
 		return nil, false
 	}
 	pal := c.colr.paletteAt(paletteIndex)
 	if c.colr.hasV1 {
 		if paintOff, ok := c.colr.lookupV1BasePaint(gid); ok {
+			limLayers := colrV1MaxLayers
+			limVisited := colrV1MaxVisited
+			if maxLayers < 0 {
+				limLayers = 0
+				limVisited = 0
+			} else if maxLayers > 0 {
+				limLayers = maxLayers
+				if v := maxLayers * 4; v > limVisited {
+					limVisited = v
+				}
+			}
 			st := &colrV1EvalState{
 				colr:         c.colr,
 				palette:      pal,
 				varCoords:    coords,
 				visited:      map[uint16]bool{gid: true},
 				activePaints: make(map[uint64]bool, 16),
+				maxLayers:    limLayers,
+				maxVisited:   limVisited,
 			}
 			if cb, cok := c.colr.lookupV1ClipBox(gid, coords); cok {
 				invUPM := 1.0 / c.colr.unitsPerEm
@@ -2347,7 +2385,7 @@ func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, pp
 		return nil, "", ColorGlyphMetrics{}, false
 	}
 	if len(c.svgDocs) > 0 {
-		if data, ok := c.lookupSVG(gid); ok {
+		if data, ok := c.lookupSVGWithLimit(gid, maxMemoryBytes); ok {
 			return data, "svg", ColorGlyphMetrics{}, true
 		}
 	}
@@ -2392,10 +2430,10 @@ func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, pp
 	return nil, "", ColorGlyphMetrics{}, false
 }
 
-// lookupSVG 在SVG文档列表中二分查找指定字形文档并执行ID隔离与基线负Y坐标系归一化
-// 入参: gid 字形编号
+// lookupSVGWithLimit 按可选gzip解压内存上限查找指定字形SVG文档并执行ID隔离与归一化（maxBytes为0默认8MiB，负值不限）
+// 入参: gid 字形编号, maxBytes gzip解压字节上限
 // 返回: []byte 归一化后的SVG字节切片, bool 是否命中
-func (c *sfntColor) lookupSVG(gid uint16) ([]byte, bool) {
+func (c *sfntColor) lookupSVGWithLimit(gid uint16, maxBytes int64) ([]byte, bool) {
 	lo, hi := 0, len(c.svgDocs)-1
 	for lo <= hi {
 		mid := (lo + hi) >> 1
@@ -2405,7 +2443,7 @@ func (c *sfntColor) lookupSVG(gid uint16) ([]byte, bool) {
 		} else if gid > rec.endGID {
 			lo = mid + 1
 		} else {
-			raw, err := decodeMaybeGzipSVG(rec.data)
+			raw, err := decodeMaybeGzipSVGWithLimit(rec.data, maxBytes)
 			if err != nil {
 				return nil, false
 			}

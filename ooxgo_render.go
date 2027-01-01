@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -234,14 +234,15 @@ type rendererPNGEncoderBox struct {
 
 // compiledSceneKey 唯一标识Region瓦片渲染复用的已编译gfxgo.Scene缓存键
 type compiledSceneKey struct {
-	pageIndex      int
-	scaleBits      uint64
-	fontCatalogID  uint64
-	hasLimits      bool
-	maxPixels      int64
-	maxMemoryBytes int64
-	maxEdges       int64
-	maxLayers      int
+	pageIndex         int
+	scaleBits         uint64
+	fontCatalogID     uint64
+	hasLimits         bool
+	maxPixels         int64
+	maxMemoryBytes    int64
+	maxEdges          int64
+	maxLayers         int
+	containerMaxDepth int
 }
 
 // compiledSceneEntry 保存单条已编译的不可变gfxgo.Scene缓存节点
@@ -358,28 +359,45 @@ type renderImageCache struct {
 	facesByHash     map[fontBlobKey]*basefont.Face
 }
 
-// glyphFaceResolver 维护单次文本或场景渲染中的字体内容哈希解析缓存
-type glyphFaceResolver struct {
-	fonts     *fontCatalog
-	imgCache  *renderImageCache
-	lastKey   fontBlobKey
-	lastFace  *basefont.Face
-	hasLast   bool
-	localHash map[fontBlobKey]*basefont.Face
+// fontSliceKey 标识单次渲染周期内零哈希快径的字体原始字节切片视图键
+type fontSliceKey struct {
+	ptr   *byte
+	size  int
+	index int
 }
 
-// renderContext 封装页面场景编译期间的取消上下文、字体目录、缓存、诊断回调、资源上限、错误、DPI缩放倍率、累计变换矩阵与组递归深度
+// glyphFaceResolver 维护单次文本或场景渲染中的字体切片指针快径与内容哈希解析缓存
+type glyphFaceResolver struct {
+	fonts         *fontCatalog
+	imgCache      *renderImageCache
+	lastSliceKey  fontSliceKey
+	lastSliceFace *basefont.Face
+	hasLastSlice  bool
+	sliceCache    map[fontSliceKey]*basefont.Face
+	lastKey       fontBlobKey
+	lastFace      *basefont.Face
+	hasLast       bool
+	localHash     map[fontBlobKey]*basefont.Face
+}
+
+// renderContext 封装页面场景编译期间的取消上下文、字体目录、缓存、诊断回调、资源上限、错误、DPI缩放倍率、累计变换矩阵、视口范围与组递归深度
 type renderContext struct {
-	ctx         context.Context
-	fonts       *fontCatalog
-	imgCache    *renderImageCache
-	warning     WarningFunc
-	limits      *gfxgo.Limits
-	err         error
-	scale       float64
-	ctm         gfxgo.Matrix
-	depth       int
-	effectDepth int
+	ctx            context.Context
+	fonts          *fontCatalog
+	imgCache       *renderImageCache
+	gfr            *glyphFaceResolver
+	warning        WarningFunc
+	limits         *gfxgo.Limits
+	err            error
+	scale          float64
+	ctm            gfxgo.Matrix
+	viewport       gfxgo.Rect
+	hasViewport    bool
+	depth          int
+	maxDepth       int
+	effectDepth    int
+	maxEffectDepth int
+	disableEffects bool
 }
 
 // textStrokeDecor 描述文本单条描边类装饰线（虚线/波浪下划线等）
@@ -424,8 +442,9 @@ type textBuildResult struct {
 	bounds       gfxgo.Rect
 }
 
-// svgSharedResourcePool 保存单文件多页HTML导出期间跨页去重的公共SVG定义区与图像编号表
+// svgSharedResourcePool 保存单文件多页HTML导出期间跨页去重的并发安全公共SVG定义区与图像编号表
 type svgSharedResourcePool struct {
+	mu     sync.Mutex
 	defs   bytes.Buffer
 	images map[[32]byte]string
 	nextID int
@@ -457,7 +476,7 @@ type svgGlyphColorKey struct {
 	gid  uint16
 }
 
-// svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、共享图像缓存、诊断回调、去重编号与组递归深度状态
+// svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、共享图像缓存、诊断回调、去重编号、视口裁剪与组递归深度状态
 type svgSceneWriter struct {
 	ctx              context.Context
 	ctxErr           error
@@ -465,6 +484,7 @@ type svgSceneWriter struct {
 	opts             SVGOptions
 	fonts            *fontCatalog
 	imgCache         *renderImageCache
+	gfr              *glyphFaceResolver
 	pngEnc           *gfxgo.PNGEncoder
 	fallbackDPI      float64
 	warning          WarningFunc
@@ -473,7 +493,12 @@ type svgSceneWriter struct {
 	nextID           int
 	numBuf           [64]byte
 	recursionDepth   int
+	maxDepth         int
 	effectDepth      int
+	maxEffectDepth   int
+	ctm              gfxgo.Matrix
+	viewport         gfxgo.Rect
+	hasViewport      bool
 	idPrefix         string
 	sharedPool       *svgSharedResourcePool
 	emitAnchors      bool
@@ -3218,7 +3243,7 @@ func buildPathGradientPaint(p ScenePaint, shapePath *gfxgo.Path) gfxgo.Paint {
 		return pt
 	}
 	pathType := strings.ToLower(strings.TrimSpace(p.PathType))
-	if pathType == "circle" {
+	if pathType == "circle" || (pathType == "" && p.Kind == ScenePaintRadial) {
 		cx := 0.5 * (fx0 + fx1)
 		cy := 0.5 * (fy0 + fy1)
 		irx := 0.5 * (fx1 - fx0)
@@ -4743,8 +4768,12 @@ func scenePaintToGFXForPathCore(ctx context.Context, p ScenePaint, shapePath *gf
 		}
 		return gfxgo.LinearGradient(p.Start, p.End, stops, p.Spread)
 	case ScenePaintRadial:
-		if strings.EqualFold(p.PathType, "circle") && !p.Bounds.Empty() {
-			bw, bh := p.Bounds.Width(), p.Bounds.Height()
+		radBounds := p.Bounds
+		if radBounds.Empty() && shapePath != nil && !shapePath.Empty() {
+			radBounds = shapePath.Bounds()
+		}
+		if (strings.EqualFold(p.PathType, "circle") || p.PathType == "") && !radBounds.Empty() {
+			bw, bh := radBounds.Width(), radBounds.Height()
 			nonSquare := bw > 1e-4 && bh > 1e-4 && math.Abs(bw-bh) > 1e-3*math.Max(bw, bh)
 			hasInnerRect := false
 			ft := p.FillToRect
@@ -4755,7 +4784,9 @@ func scenePaintToGFXForPathCore(ctx context.Context, p ScenePaint, shapePath *gf
 			}
 			hasTileOrFlip := !p.TileRect.Empty() || p.GradientFlip != ""
 			if nonSquare || hasInnerRect || hasTileOrFlip {
-				return buildPathGradientPaint(p, shapePath)
+				rp := p
+				rp.Bounds = radBounds
+				return buildPathGradientPaint(rp, shapePath)
 			}
 		}
 		stops := make([]gfxgo.ColorStop, len(p.Stops))
@@ -5552,10 +5583,69 @@ func buildGFXRenderOptions(bg gfxgo.Color, transform gfxgo.Matrix, opts RenderOp
 	}
 }
 
+// resolveSceneRecursionLimits 按gfxgo.Limits与容器最大深度配置解析场景组与效果组递归上限（负值表示不限）
+// 入参: limits 可选渲染资源上限, containerMaxDepth 容器最大嵌套深度配置（<0不限，0默认）
+// 返回: int 生效场景组最大递归深度, int 生效效果组最大递归深度
+func resolveSceneRecursionLimits(limits *gfxgo.Limits, containerMaxDepth int) (int, int) {
+	if containerMaxDepth < 0 {
+		return -1, -1
+	}
+	if limits != nil && (limits.MaxPixels < 0 || limits.MaxMemoryBytes < 0 || limits.MaxLayers < 0) {
+		return -1, -1
+	}
+	maxGroup := maxSceneGroupRecursionDepth
+	maxEffect := maxEffectGroupRecursionDepth
+	if containerMaxDepth > maxGroup {
+		maxGroup = containerMaxDepth
+	}
+	if limits != nil && limits.MaxLayers > maxGroup {
+		maxGroup = limits.MaxLayers
+	}
+	if limits != nil && limits.MaxLayers > maxEffect {
+		if scaled := limits.MaxLayers / 8; scaled > maxEffect {
+			maxEffect = scaled
+		}
+	}
+	return maxGroup, maxEffect
+}
+
+// resolveColorGlyphMaxLayers 根据渲染资源上限解析COLR v1最大展开图层数（0采用默认2048，负值不限）
+// 入参: limits 可选渲染资源上限
+// 返回: int 生效COLR v1最大图层数
+func resolveColorGlyphMaxLayers(limits *gfxgo.Limits) int {
+	if limits == nil {
+		return 0
+	}
+	if limits.MaxLayers < 0 || limits.MaxMemoryBytes < 0 || limits.MaxPixels < 0 {
+		return -1
+	}
+	if limits.MaxLayers > 0 {
+		return limits.MaxLayers
+	}
+	return 0
+}
+
+// rendererContainerMaxDepth 提取Reader底层OPC容器的MaxDepth配置（未绑定容器时返回0）
+// 入参: rd 只读阅读器指针
+// 返回: int 容器最大嵌套深度配置
+func rendererContainerMaxDepth(rd *Reader) int {
+	if rd != nil && rd.pkg != nil {
+		return rd.pkg.maxDepth
+	}
+	return 0
+}
+
 // compilePageSceneToGFXScaledWithLimits 携带诊断回调与资源上限将PageScene编译为不可变gfxgo.Scene
 // 入参: ctx 取消上下文, page 页面场景, fonts 字体目录, imgCache 共享图像缓存, scale 像素缩放倍率, warn 非致命诊断回调函数, limits 可选资源限制配置
 // 返回: *gfxgo.Scene 编译后的不可变gfxgo场景, error 参数、限制或取消错误
 func compilePageSceneToGFXScaledWithLimits(ctx context.Context, page *PageScene, fonts *fontCatalog, imgCache *renderImageCache, scale float64, warn WarningFunc, limits *gfxgo.Limits) (*gfxgo.Scene, error) {
+	return compilePageSceneToGFXScaledWithDepth(ctx, page, fonts, imgCache, scale, warn, limits, 0)
+}
+
+// compilePageSceneToGFXScaledWithDepth 携带诊断回调、资源上限与容器深度配置将PageScene编译为不可变gfxgo.Scene
+// 入参: ctx 取消上下文, page 页面场景, fonts 字体目录, imgCache 共享图像缓存, scale 像素缩放倍率, warn 非致命诊断回调函数, limits 可选资源限制配置, containerMaxDepth 容器最大嵌套深度配置
+// 返回: *gfxgo.Scene 编译后的不可变gfxgo场景, error 参数、限制或取消错误
+func compilePageSceneToGFXScaledWithDepth(ctx context.Context, page *PageScene, fonts *fontCatalog, imgCache *renderImageCache, scale float64, warn WarningFunc, limits *gfxgo.Limits, containerMaxDepth int) (*gfxgo.Scene, error) {
 	if page == nil {
 		return nil, fmt.Errorf("%w: nil page scene", ErrNilArgument)
 	}
@@ -5571,7 +5661,27 @@ func compilePageSceneToGFXScaledWithLimits(ctx context.Context, page *PageScene,
 	if !isFiniteFloat(scale) || scale <= 0 {
 		scale = 1.0
 	}
-	rc := &renderContext{ctx: ctx, fonts: fonts, imgCache: imgCache, warning: warn, limits: limits, scale: scale, ctm: gfxgo.Identity()}
+	maxGroup, maxEffect := resolveSceneRecursionLimits(limits, containerMaxDepth)
+	var vp gfxgo.Rect
+	hasVP := isFiniteFloat(page.Width) && isFiniteFloat(page.Height) && page.Width > 0 && page.Height > 0
+	if hasVP {
+		vp = gfxgo.RectXYWH(0, 0, page.Width, page.Height)
+	}
+	gfr := &glyphFaceResolver{fonts: fonts, imgCache: imgCache}
+	rc := &renderContext{
+		ctx:            ctx,
+		fonts:          fonts,
+		imgCache:       imgCache,
+		gfr:            gfr,
+		warning:        warn,
+		limits:         limits,
+		scale:          scale,
+		ctm:            gfxgo.Identity(),
+		viewport:       vp,
+		hasViewport:    hasVP,
+		maxDepth:       maxGroup,
+		maxEffectDepth: maxEffect,
+	}
 	rec := gfxgo.NewRecorder()
 	if err := recordSceneElements(rec, page.Elements, rc); err != nil {
 		return nil, err
@@ -5582,13 +5692,15 @@ func compilePageSceneToGFXScaledWithLimits(ctx context.Context, page *PageScene,
 	return rec.Finish(), nil
 }
 
-// recordSceneElements 递归将SceneElement序列（含带效果合成组与裁剪栈）录制到gfxgo.Recorder并防范恶意深层组递归栈溢出
+// recordSceneElements 递归将SceneElement序列（含带效果合成组与裁剪栈）录制到gfxgo.Recorder并按Limits与ContainerLimits控制递归深度
 // 入参: rec gfxgo命令录制器, elems 场景元素切片, rc 场景编译状态
 // 返回: error 上下文取消或资源上限错误
 func recordSceneElements(rec *gfxgo.Recorder, elems []SceneElement, rc *renderContext) error {
-	if rc.depth >= maxSceneGroupRecursionDepth {
+	maxGroupDepth := rc.effectiveMaxDepth()
+	if maxGroupDepth >= 0 && rc.depth >= maxGroupDepth {
 		return nil
 	}
+	maxEffDepth := rc.effectiveMaxEffectDepth()
 	type groupFrame struct {
 		pushedLayer bool
 		prevCTM     gfxgo.Matrix
@@ -5648,7 +5760,7 @@ func recordSceneElements(rec *gfxgo.Recorder, elems []SceneElement, rc *renderCo
 				}
 			}
 		case SceneElementGroupPush:
-			if el.Group != nil && hasActiveEffects(el.Group.Effects) && rc.effectDepth < maxEffectGroupRecursionDepth {
+			if !rc.disableEffects && el.Group != nil && hasActiveEffects(el.Group.Effects) && (maxEffDepth < 0 || rc.effectDepth < maxEffDepth) {
 				endIdx := findMatchingGroupPop(elems, i)
 				subRC := *rc
 				subRC.depth = rc.depth + 1
@@ -6003,9 +6115,64 @@ func effectiveUnderlineStyle(t *SceneText) string {
 	return ""
 }
 
+// invertAffine2D 对二维仿射矩阵求逆以支持将页面视口反算回局部文本坐标系
+// 入参: m 源二维仿射矩阵
+// 返回: gfxgo.Matrix 逆仿射矩阵, bool 矩阵是否可逆
+func invertAffine2D(m gfxgo.Matrix) (gfxgo.Matrix, bool) {
+	if m.IsZero() || m.IsIdentity() {
+		return gfxgo.Identity(), true
+	}
+	a := m.AffineParams()
+	det := a[0]*a[3] - a[1]*a[2]
+	if !isFiniteFloat(det) || math.Abs(det) <= 1e-12 {
+		return gfxgo.Matrix{}, false
+	}
+	invDet := 1.0 / det
+	ia := a[3] * invDet
+	ib := -a[1] * invDet
+	ic := -a[2] * invDet
+	id := a[0] * invDet
+	ie := (a[2]*a[5] - a[3]*a[4]) * invDet
+	ifv := (a[1]*a[4] - a[0]*a[5]) * invDet
+	if !isFiniteFloat(ia) || !isFiniteFloat(ib) || !isFiniteFloat(ic) || !isFiniteFloat(id) || !isFiniteFloat(ie) || !isFiniteFloat(ifv) {
+		return gfxgo.Matrix{}, false
+	}
+	return gfxgo.Affine(ia, ib, ic, id, ie, ifv), true
+}
+
+// computeLocalWaveClipRange 将页面世界视口经总变换矩阵逆变换至文本局部坐标系并返回对应轴裁剪区间
+// 入参: viewport 页面世界视口矩形, hasViewport 是否提供有效视口, worldMat 文本局部到页面世界的总仿射矩阵, vertical 是否为竖排波浪线, pad 局部安全外扩边距pt
+// 返回: float64 裁剪轴起点, float64 裁剪轴终点, bool 是否有效启用视口裁剪
+func computeLocalWaveClipRange(viewport gfxgo.Rect, hasViewport bool, worldMat gfxgo.Matrix, vertical bool, pad float64) (float64, float64, bool) {
+	if !hasViewport || viewport.Empty() {
+		return 0, 0, false
+	}
+	inv, ok := invertAffine2D(worldMat)
+	if !ok {
+		return 0, 0, false
+	}
+	localVP := transformRectBounds(viewport, inv)
+	if localVP.Empty() || !isFiniteFloat(localVP.Min.X) || !isFiniteFloat(localVP.Max.X) || !isFiniteFloat(localVP.Min.Y) || !isFiniteFloat(localVP.Max.Y) {
+		return 0, 0, false
+	}
+	if !isFiniteFloat(pad) || pad < 0 {
+		pad = 0
+	}
+	if vertical {
+		return localVP.Min.Y - pad, localVP.Max.Y + pad, true
+	}
+	return localVP.Min.X - pad, localVP.Max.X + pad, true
+}
+
 // appendUnderlineDecor 按17种ECMA-376标准下划线样式生成横排或竖排矢量描边/填充装饰路径并防范非有限与ULP停滞死循环
 // 入参: uStyle 生效下划线样式名, vertical 是否为竖排堆叠模式, x0 起点横坐标, y0 起点纵坐标, length 装饰线总长度, size 字号pt, thick 基础线宽pt, uColor 下划线颜色, hasExplicitColor 是否显式指定独立下划线颜色, fdB 填充装饰路径构建器, decors 描边装饰切片指针
 func appendUnderlineDecor(uStyle string, vertical bool, x0, y0, length, size, thick float64, uColor gfxgo.Color, hasExplicitColor bool, fdB *gfxgo.PathBuilder, decors *[]textStrokeDecor) {
+	appendUnderlineDecorClipped(uStyle, vertical, x0, y0, length, size, thick, uColor, hasExplicitColor, 0, 0, false, fdB, decors)
+}
+
+// appendUnderlineDecorClipped 支持可选局部轴视口裁剪生成17种ECMA-376标准下划线路径并消除长波浪下划线4096段波长变形
+// 入参: uStyle 生效下划线样式名, vertical 是否为竖排堆叠模式, x0 起点横坐标, y0 起点纵坐标, length 装饰线总长度, size 字号pt, thick 基础线宽pt, uColor 下划线颜色, hasExplicitColor 是否显式指定独立下划线颜色, clipMin 裁剪轴起点, clipMax 裁剪轴终点, hasClip 是否启用视口裁剪, fdB 填充装饰路径构建器, decors 描边装饰切片指针
+func appendUnderlineDecorClipped(uStyle string, vertical bool, x0, y0, length, size, thick float64, uColor gfxgo.Color, hasExplicitColor bool, clipMin, clipMax float64, hasClip bool, fdB *gfxgo.PathBuilder, decors *[]textStrokeDecor) {
 	if !isFiniteFloat(x0) || !isFiniteFloat(y0) || !isFiniteFloat(length) || !isFiniteFloat(size) || !isFiniteFloat(thick) || length <= 0 || size <= 0 || thick <= 0 {
 		return
 	}
@@ -6039,55 +6206,121 @@ func appendUnderlineDecor(uStyle string, vertical bool, x0, y0, length, size, th
 		if !isFiniteFloat(stepsF) || stepsF <= 0 {
 			return
 		}
-		steps := maxWaveUnderlineSegments
-		if stepsF < float64(maxWaveUnderlineSegments) {
-			steps = max(1, int(stepsF))
-		}
-		sign := 1.0
-		if vertical {
-			cx := x0 + offset + amp
-			endY := y0 + length
-			if !isFiniteFloat(cx) || !isFiniteFloat(endY) || endY <= y0 {
+		emitWaveRange := func(startCoord, endCoord, stepLen float64, segCount int64, initSign float64) {
+			if segCount <= 0 || endCoord <= startCoord {
 				return
 			}
-			lp.MoveTo(gfxgo.Pt(cx, y0))
-			prev := y0
-			for i := 1; i <= steps; i++ {
-				ny := y0 + length*(float64(i)/float64(steps))
-				if i == steps {
-					ny = endY
+			sign := initSign
+			if vertical {
+				cx := x0 + offset + amp
+				if !isFiniteFloat(cx) || !isFiniteFloat(endCoord) {
+					return
 				}
-				if ny <= prev {
-					continue
+				lp.MoveTo(gfxgo.Pt(cx, startCoord))
+				prev := startCoord
+				for i := int64(1); i <= segCount; i++ {
+					ny := startCoord + stepLen*float64(i)
+					if i == segCount {
+						ny = endCoord
+					}
+					if ny <= prev {
+						continue
+					}
+					my := 0.5 * (prev + ny)
+					lp.QuadTo(gfxgo.Pt(cx+sign*amp, my), gfxgo.Pt(cx, ny))
+					prev = ny
+					sign = -sign
 				}
-				my := 0.5 * (prev + ny)
-				lp.QuadTo(gfxgo.Pt(cx+sign*amp, my), gfxgo.Pt(cx, ny))
-				prev = ny
-				sign = -sign
+			} else {
+				cy := y0 + offset + amp
+				if !isFiniteFloat(cy) || !isFiniteFloat(endCoord) {
+					return
+				}
+				lp.MoveTo(gfxgo.Pt(startCoord, cy))
+				prev := startCoord
+				for i := int64(1); i <= segCount; i++ {
+					nx := startCoord + stepLen*float64(i)
+					if i == segCount {
+						nx = endCoord
+					}
+					if nx <= prev {
+						continue
+					}
+					mx := 0.5 * (prev + nx)
+					lp.QuadTo(gfxgo.Pt(mx, cy+sign*amp), gfxgo.Pt(nx, cy))
+					prev = nx
+					sign = -sign
+				}
+			}
+		}
+		if hasClip && isFiniteFloat(clipMin) && isFiniteFloat(clipMax) {
+			origin := x0
+			if vertical {
+				origin = y0
+			}
+			endCoord := origin + length
+			if !isFiniteFloat(endCoord) || endCoord <= origin {
+				return
+			}
+			visStart := math.Max(origin, clipMin-step)
+			visEnd := math.Min(endCoord, clipMax+step)
+			if visEnd <= visStart {
+				return
+			}
+			realStep := length / stepsF
+			if !isFiniteFloat(realStep) || realStep <= 0 {
+				return
+			}
+			if visStart+realStep <= visStart {
+				return
+			}
+			iStartF := math.Floor((visStart-origin)/realStep) + 1
+			if iStartF < 1 {
+				iStartF = 1
+			}
+			iEndF := math.Ceil((visEnd - origin) / realStep)
+			if iEndF > stepsF {
+				iEndF = stepsF
+			}
+			if iEndF < iStartF {
+				return
+			}
+			segCountF := iEndF - iStartF + 1
+			startPos := origin + (iStartF-1)*realStep
+			if iStartF <= 1 {
+				startPos = origin
+			}
+			endPos := origin + iEndF*realStep
+			if iEndF >= stepsF {
+				endPos = endCoord
+			}
+			if !isFiniteFloat(startPos) || !isFiniteFloat(endPos) || endPos <= startPos {
+				return
+			}
+			initSign := 1.0
+			if int64(math.Mod(iStartF-1, 2)) != 0 {
+				initSign = -1.0
+			}
+			const maxClippedWaveSegments = 1 << 20
+			if segCountF > maxClippedWaveSegments {
+				emitWaveRange(startPos, endPos, (endPos-startPos)/float64(maxClippedWaveSegments), maxClippedWaveSegments, initSign)
+			} else {
+				emitWaveRange(startPos, endPos, realStep, int64(segCountF), initSign)
 			}
 		} else {
-			cy := y0 + offset + amp
-			endX := x0 + length
-			if !isFiniteFloat(cy) || !isFiniteFloat(endX) || endX <= x0 {
-				return
+			steps := int64(maxWaveUnderlineSegments)
+			if stepsF < float64(maxWaveUnderlineSegments) {
+				steps = int64(max(1, int(stepsF)))
 			}
-			lp.MoveTo(gfxgo.Pt(x0, cy))
-			prev := x0
-			for i := 1; i <= steps; i++ {
-				nx := x0 + length*(float64(i)/float64(steps))
-				if i == steps {
-					nx = endX
-				}
-				if nx <= prev {
-					continue
-				}
-				mx := 0.5 * (prev + nx)
-				lp.QuadTo(gfxgo.Pt(mx, cy+sign*amp), gfxgo.Pt(nx, cy))
-				prev = nx
-				sign = -sign
+			origin := x0
+			if vertical {
+				origin = y0
 			}
+			emitWaveRange(origin, origin+length, length/float64(steps), steps, 1.0)
 		}
-		*decors = append(*decors, textStrokeDecor{path: lp.Build(), width: width, color: uColor})
+		if p := lp.Build(); !p.Empty() {
+			*decors = append(*decors, textStrokeDecor{path: p, width: width, color: uColor})
+		}
 	}
 	switch uStyle {
 	case "thick":
@@ -6335,6 +6568,13 @@ func resolveTextPaintTarget(p ScenePaint, tr *textBuildResult) (ScenePaint, gfxg
 // 入参: t 场景文本图元, fonts 字体目录
 // 返回: gfxgo.Path 填充型装饰路径, []textStrokeDecor 描边型装饰线切片
 func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStrokeDecor) {
+	return buildTextDecorOnlyWithClip(t, fonts, nil, gfxgo.Rect{}, false, gfxgo.Identity())
+}
+
+// buildTextDecorOnlyWithClip 支持共享字形字体解析器与页面视口裁剪仅构建SceneText装饰线路径
+// 入参: t 场景文本图元, fonts 字体目录, sharedGFR 可选复用字形字体解析器, viewport 页面世界视口, hasViewport 是否启用视口裁剪, worldMat 文本局部到页面世界的总仿射矩阵
+// 返回: gfxgo.Path 填充型装饰路径, []textStrokeDecor 描边型装饰线切片
+func buildTextDecorOnlyWithClip(t *SceneText, fonts *fontCatalog, sharedGFR *glyphFaceResolver, viewport gfxgo.Rect, hasViewport bool, worldMat gfxgo.Matrix) (gfxgo.Path, []textStrokeDecor) {
 	if t == nil {
 		return gfxgo.Path{}, nil
 	}
@@ -6377,13 +6617,16 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 	if len(t.Glyphs) > 0 && needMeasure {
 		glyphs = make([]decorGlyph, len(t.Glyphs))
 		needFace := isStackVert || uStyle == "words" || t.CharSpacing != 0 || isKumimojiHorz
-		gfr := glyphFaceResolver{fonts: fonts}
+		gfr := sharedGFR
+		if gfr == nil {
+			gfr = &glyphFaceResolver{fonts: fonts}
+		}
 		for i := range t.Glyphs {
 			sg := &t.Glyphs[i]
 			face := sg.face
 			gid := sg.GID
 			if needFace && (face == nil || gid == 0) {
-				face, gid = resolveSceneGlyphFaceAndGIDFast(sg, t, &gfr)
+				face, gid = resolveSceneGlyphFaceAndGIDFast(sg, t, gfr)
 			}
 			glyphs[i] = decorGlyph{r: sg.Rune, gid: gid, x: sg.X, advance: sg.Advance, face: face}
 		}
@@ -6488,7 +6731,8 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 					strokeDecors = append(strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
 				}
 			} else {
-				appendUnderlineDecor(uStyle, true, ux, colTop, colH, size, thick, uColor, t.UnderlineColor != nil, &fdB, &strokeDecors)
+				cMin, cMax, hasClip := computeLocalWaveClipRange(viewport, hasViewport, worldMat, true, math.Max(size*2, 16))
+				appendUnderlineDecorClipped(uStyle, true, ux, colTop, colH, size, thick, uColor, t.UnderlineColor != nil, cMin, cMax, hasClip, &fdB, &strokeDecors)
 			}
 		}
 		if t.DoubleStrike && colH > 0 {
@@ -6563,7 +6807,8 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 					strokeDecors = append(strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
 				}
 			} else {
-				appendUnderlineDecor(uStyle, false, t.X, uy, lineW, size, thick, uColor, t.UnderlineColor != nil, &fdB, &strokeDecors)
+				cMin, cMax, hasClip := computeLocalWaveClipRange(viewport, hasViewport, worldMat, false, math.Max(size*2, 16))
+				appendUnderlineDecorClipped(uStyle, false, t.X, uy, lineW, size, thick, uColor, t.UnderlineColor != nil, cMin, cMax, hasClip, &fdB, &strokeDecors)
 			}
 		}
 		if t.DoubleStrike && lineW > 0 {
@@ -6639,6 +6884,13 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 // 入参: ctx 取消上下文, t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存, fallbackDPI 回退DPI, allowGlyphRuns 是否启用GlyphRun打包, limits 可选资源限额
 // 返回: textBuildResult 展开后的文本渲染数据汇总
 func buildTextRenderDataWithContext(ctx context.Context, t *SceneText, fonts *fontCatalog, imgCache *renderImageCache, fallbackDPI float64, allowGlyphRuns bool, limits *gfxgo.Limits) textBuildResult {
+	return buildTextRenderDataWithContextClip(ctx, t, fonts, imgCache, nil, fallbackDPI, allowGlyphRuns, limits, gfxgo.Rect{}, false, gfxgo.Identity())
+}
+
+// buildTextRenderDataWithContextClip 复用页面级字形解析器并按页面视口裁剪波浪下划线展开SceneText渲染数据
+// 入参: ctx 取消上下文, t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存, sharedGFR 可选复用字形字体解析器, fallbackDPI 回退DPI, allowGlyphRuns 是否启用GlyphRun打包, limits 可选资源限额, viewport 页面世界视口, hasViewport 是否启用视口裁剪, worldMat 文本局部到页面世界的总仿射矩阵
+// 返回: textBuildResult 展开后的文本渲染数据汇总
+func buildTextRenderDataWithContextClip(ctx context.Context, t *SceneText, fonts *fontCatalog, imgCache *renderImageCache, sharedGFR *glyphFaceResolver, fallbackDPI float64, allowGlyphRuns bool, limits *gfxgo.Limits, viewport gfxgo.Rect, hasViewport bool, worldMat gfxgo.Matrix) textBuildResult {
 	var res textBuildResult
 	size := t.FontSize
 	if !isFiniteFloat(size) || size <= 0 {
@@ -6714,10 +6966,13 @@ func buildTextRenderDataWithContext(ctx context.Context, t *SceneText, fonts *fo
 		isMarkFlags = make([]bool, len(glyphs))
 		glyphVisualX = make([]float64, len(glyphs))
 	}
-	gfr := glyphFaceResolver{fonts: fonts, imgCache: imgCache}
+	gfr := sharedGFR
+	if gfr == nil {
+		gfr = &glyphFaceResolver{fonts: fonts, imgCache: imgCache}
+	}
 	for i := range glyphs {
 		g := &glyphs[i]
-		face, gid := resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
+		face, gid := resolveSceneGlyphFaceAndGIDFast(g, t, gfr)
 		isMark := (face != nil && gid != 0 && face.IsMarkGlyph(gid)) || isCombiningMarkRune(g.Rune)
 		isMarkFlags[i] = isMark
 		if !isMark {
@@ -7054,7 +7309,8 @@ func buildTextRenderDataWithContext(ctx context.Context, t *SceneText, fonts *fo
 					res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
 				}
 			} else {
-				appendUnderlineDecor(uStyle, true, ux, colTop, colH, size, thick, uColor, t.UnderlineColor != nil, &fdB, &res.strokeDecors)
+				cMin, cMax, hasClip := computeLocalWaveClipRange(viewport, hasViewport, worldMat, true, math.Max(size*2, 16))
+				appendUnderlineDecorClipped(uStyle, true, ux, colTop, colH, size, thick, uColor, t.UnderlineColor != nil, cMin, cMax, hasClip, &fdB, &res.strokeDecors)
 			}
 		}
 		if t.DoubleStrike && colH > 0 {
@@ -7129,7 +7385,8 @@ func buildTextRenderDataWithContext(ctx context.Context, t *SceneText, fonts *fo
 					res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
 				}
 			} else {
-				appendUnderlineDecor(uStyle, false, t.X, uy, lineW, size, thick, uColor, t.UnderlineColor != nil, &fdB, &res.strokeDecors)
+				cMin, cMax, hasClip := computeLocalWaveClipRange(viewport, hasViewport, worldMat, false, math.Max(size*2, 16))
+				appendUnderlineDecorClipped(uStyle, false, t.X, uy, lineW, size, thick, uColor, t.UnderlineColor != nil, cMin, cMax, hasClip, &fdB, &res.strokeDecors)
 			}
 		}
 		if t.DoubleStrike && lineW > 0 {
@@ -7253,7 +7510,13 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 		(t.Stroke == nil || t.Stroke.Paint.Kind == ScenePaintNone || t.Stroke.Width <= 0) &&
 		fillIsOpaqueSolid &&
 		!(t.Vertical && isVerticalStackMode(vMode))
-	tr := buildTextRenderDataWithContext(rc.ctx, t, rc.fonts, rc.imgCache, 0, allowGlyphRuns, rc.limits)
+	worldMat := rc.ctm
+	if worldMat.IsZero() {
+		worldMat = localMat
+	} else if hasMat {
+		worldMat = worldMat.Mul(localMat)
+	}
+	tr := buildTextRenderDataWithContextClip(rc.ctx, t, rc.fonts, rc.imgCache, rc.gfr, 0, allowGlyphRuns, rc.limits, rc.viewport, rc.hasViewport, worldMat)
 	effScale := effectiveRenderScale(rc, localMat)
 	fillPaint := gfxgo.Solid(t.Color)
 	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
@@ -7500,7 +7763,7 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 	rec.Restore()
 }
 
-// resolveSceneGlyphFaceAndGIDFast 优先直用SceneGlyph内置Face引用，外部仅填FontData时经内容SHA-256摘要缓存零重复解析
+// resolveSceneGlyphFaceAndGIDFast 优先直用SceneGlyph内置Face引用，外部仅填FontData时经切片指针快径与内容SHA-256摘要缓存零重复解析
 // 入参: g 场景字形指针, t 所属场景文本图元, gfr 单次渲染字形字体解析器
 // 返回: *basefont.Face 解析出的字体面, uint16 有效字形编号
 func resolveSceneGlyphFaceAndGIDFast(g *SceneGlyph, t *SceneText, gfr *glyphFaceResolver) (*basefont.Face, uint16) {
@@ -7516,38 +7779,62 @@ func resolveSceneGlyphFaceAndGIDFast(g *SceneGlyph, t *SceneText, gfr *glyphFace
 		}
 	}
 	if face == nil && len(g.FontData) > 0 {
-		hk := fontBlobKey{sum: sha256.Sum256(g.FontData), index: g.FontIndex}
-		if gfr.hasLast && gfr.lastKey == hk {
-			face = gfr.lastFace
-		} else {
-			if gfr.fonts != nil {
-				if f, err := gfr.fonts.parseAndCacheByKey(g.FontData, hk); err == nil {
-					face = f
-				}
-			} else if gfr.imgCache != nil {
-				if f, err := gfr.imgCache.loadFaceByKey(g.FontData, hk); err == nil {
-					face = f
-				}
+		sk := fontSliceKey{ptr: unsafe.SliceData(g.FontData), size: len(g.FontData), index: g.FontIndex}
+		if gfr.hasLastSlice && gfr.lastSliceKey == sk {
+			face = gfr.lastSliceFace
+		} else if gfr.sliceCache != nil {
+			if cached := gfr.sliceCache[sk]; cached != nil {
+				face = cached
+				gfr.lastSliceKey = sk
+				gfr.lastSliceFace = cached
+				gfr.hasLastSlice = true
+			}
+		}
+		if face == nil {
+			hk := fontBlobKey{sum: sha256.Sum256(g.FontData), index: g.FontIndex}
+			if gfr.hasLast && gfr.lastKey == hk {
+				face = gfr.lastFace
 			} else {
-				if gfr.localHash != nil {
-					face = gfr.localHash[hk]
-				}
-				if face == nil {
-					if f, err := basefont.Parse(g.FontData, g.FontIndex); err == nil {
+				if gfr.fonts != nil {
+					if f, err := gfr.fonts.parseAndCacheByKey(g.FontData, hk); err == nil {
 						face = f
-						if gfr.localHash == nil {
-							gfr.localHash = make(map[fontBlobKey]*basefont.Face, 4)
-						} else if len(gfr.localHash) >= renderImageCacheMaxFaces {
-							clear(gfr.localHash)
-						}
-						gfr.localHash[hk] = f
 					}
+				} else if gfr.imgCache != nil {
+					if f, err := gfr.imgCache.loadFaceByKey(g.FontData, hk); err == nil {
+						face = f
+					}
+				} else {
+					if gfr.localHash != nil {
+						face = gfr.localHash[hk]
+					}
+					if face == nil {
+						if f, err := basefont.Parse(g.FontData, g.FontIndex); err == nil {
+							face = f
+							if gfr.localHash == nil {
+								gfr.localHash = make(map[fontBlobKey]*basefont.Face, 4)
+							} else if len(gfr.localHash) >= renderImageCacheMaxFaces {
+								clear(gfr.localHash)
+							}
+							gfr.localHash[hk] = f
+						}
+					}
+				}
+				if face != nil {
+					gfr.lastKey = hk
+					gfr.lastFace = face
+					gfr.hasLast = true
 				}
 			}
 			if face != nil {
-				gfr.lastKey = hk
-				gfr.lastFace = face
-				gfr.hasLast = true
+				gfr.lastSliceKey = sk
+				gfr.lastSliceFace = face
+				gfr.hasLastSlice = true
+				if gfr.sliceCache == nil {
+					gfr.sliceCache = make(map[fontSliceKey]*basefont.Face, 4)
+				} else if len(gfr.sliceCache) >= renderImageCacheMaxFaces {
+					clear(gfr.sliceCache)
+				}
+				gfr.sliceCache[sk] = face
 			}
 		}
 	}
@@ -7585,16 +7872,23 @@ func resolveSceneGlyphFaceAndGIDFast(g *SceneGlyph, t *SceneText, gfr *glyphFace
 // 入参: ctx 取消上下文, g 场景字形, face 解析出的字体面, gid 有效字形编号, fonts 字体目录, ppem 目标位图字号像素, limits 可选资源限额
 // 返回: []SceneColorGlyphLayer COLR矢量图层切片, []byte 彩色位图原始字节, string 彩色位图格式, SceneColorGlyphMetrics 位图定位度量
 func resolveSceneGlyphColorPayloadWithContext(ctx context.Context, g SceneGlyph, face *basefont.Face, gid uint16, fonts *fontCatalog, ppem int, limits *gfxgo.Limits) ([]SceneColorGlyphLayer, []byte, string, SceneColorGlyphMetrics) {
+	maxLayers := resolveColorGlyphMaxLayers(limits)
 	if len(g.ColorLayers) > 0 {
-		return g.ColorLayers, nil, "", SceneColorGlyphMetrics{}
+		needExpand := maxLayers != 0 && face != nil && gid != 0 && len(g.ColorLayers) >= 2048 && (maxLayers < 0 || maxLayers > len(g.ColorLayers))
+		if !needExpand {
+			return g.ColorLayers, nil, "", SceneColorGlyphMetrics{}
+		}
 	}
 	if len(g.BitmapData) > 0 {
 		return nil, g.BitmapData, g.BitmapFormat, g.BitmapMetrics
 	}
 	if face == nil || gid == 0 {
+		if len(g.ColorLayers) > 0 {
+			return g.ColorLayers, nil, "", SceneColorGlyphMetrics{}
+		}
 		return nil, nil, "", SceneColorGlyphMetrics{}
 	}
-	if rawLayers, ok := face.ColorGlyphLayers(gid); ok && len(rawLayers) > 0 {
+	if rawLayers, ok := face.ColorGlyphWithOptions(gid, 0, maxLayers); ok && len(rawLayers) > 0 {
 		out := make([]SceneColorGlyphLayer, 0, len(rawLayers))
 		for _, lr := range rawLayers {
 			if sl, sok := convertBaseColorLayer(fonts, face, lr); sok {
@@ -7604,6 +7898,9 @@ func resolveSceneGlyphColorPayloadWithContext(ctx context.Context, g SceneGlyph,
 		if len(out) > 0 {
 			return out, nil, "", SceneColorGlyphMetrics{}
 		}
+	}
+	if len(g.ColorLayers) > 0 {
+		return g.ColorLayers, nil, "", SceneColorGlyphMetrics{}
 	}
 	var maxPx, maxMem int64
 	if limits != nil && (limits.MaxPixels != 0 || limits.MaxMemoryBytes != 0) {
@@ -8511,6 +8808,13 @@ func renderSceneToJPEGCore(ctx context.Context, page *PageScene, w io.Writer, qu
 // 入参: ctx 取消上下文, page 页面场景, w 目标SVG输出流, opts SVG导出选项, fonts 生效字体目录, warn 生效诊断回调, enc 可复用PNG编码器, imgCache 可选共享图像缓存
 // 返回: error 参数、取消或写入错误
 func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opts SVGOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache) error {
+	return renderSceneToSVGCoreWithDepth(ctx, page, w, opts, fonts, warn, enc, imgCache, 0)
+}
+
+// renderSceneToSVGCoreWithDepth 携带容器深度配置复用编码器与缓存将PageScene序列化为高精度矢量SVG文档
+// 入参: ctx 取消上下文, page 页面场景, w 目标SVG输出流, opts SVG导出选项, fonts 生效字体目录, warn 生效诊断回调, enc 可复用PNG编码器, imgCache 可选共享图像缓存, containerMaxDepth 容器最大嵌套深度配置
+// 返回: error 参数、取消或写入错误
+func renderSceneToSVGCoreWithDepth(ctx context.Context, page *PageScene, w io.Writer, opts SVGOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache, containerMaxDepth int) error {
 	if page == nil || w == nil {
 		return fmt.Errorf("%w: invalid SVG render arguments", ErrNilArgument)
 	}
@@ -8536,15 +8840,22 @@ func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opt
 	if imgCache == nil {
 		imgCache = newRenderImageCache()
 	}
+	maxGroup, maxEffect := resolveSceneRecursionLimits(opts.Limits, containerMaxDepth)
 	sw := &svgSceneWriter{
-		ctx:         ctx,
-		prec:        prec,
-		opts:        opts,
-		fonts:       fonts,
-		imgCache:    imgCache,
-		pngEnc:      enc,
-		fallbackDPI: opts.FallbackDPI,
-		warning:     warn,
+		ctx:            ctx,
+		prec:           prec,
+		opts:           opts,
+		fonts:          fonts,
+		imgCache:       imgCache,
+		gfr:            &glyphFaceResolver{fonts: fonts, imgCache: imgCache},
+		pngEnc:         enc,
+		fallbackDPI:    opts.FallbackDPI,
+		warning:        warn,
+		maxDepth:       maxGroup,
+		maxEffectDepth: maxEffect,
+		ctm:            gfxgo.Identity(),
+		viewport:       gfxgo.RectXYWH(0, 0, page.Width, page.Height),
+		hasViewport:    true,
 	}
 	var bg gfxgo.Color
 	hasBG := false
@@ -9132,18 +9443,21 @@ func estimateTextBounds(t *SceneText, fonts *fontCatalog) gfxgo.Rect {
 	return gfxgo.RectXYWH(t.X, t.Y, w, h)
 }
 
-// estimateElementsBounds 递归估算场景元素切片在当前坐标系中的合并包围盒
-// 入参: elems 场景元素切片, fonts 字体目录
+// estimateElementsBoundsWithLimit 携带可选最大组递归深度估算场景元素切片在当前坐标系中的合并包围盒
+// 入参: elems 场景元素切片, fonts 字体目录, maxDepth 最大递归深度（<0表示不限，0采用默认上限）
 // 返回: gfxgo.Rect 合并后的外接包围盒
-func estimateElementsBounds(elems []SceneElement, fonts *fontCatalog) gfxgo.Rect {
-	return estimateElementsBoundsDepth(elems, fonts, 0)
+func estimateElementsBoundsWithLimit(elems []SceneElement, fonts *fontCatalog, maxDepth int) gfxgo.Rect {
+	if maxDepth == 0 {
+		maxDepth = maxSceneGroupRecursionDepth
+	}
+	return estimateElementsBoundsDepthWithLimit(elems, fonts, 0, maxDepth)
 }
 
-// estimateElementsBoundsDepth 携带深度上限递归估算场景元素切片的合并包围盒防止恶意深层嵌套栈溢出
-// 入参: elems 场景元素切片, fonts 字体目录, depth 当前组递归深度
+// estimateElementsBoundsDepthWithLimit 携带深度上限递归估算场景元素切片的合并包围盒防止恶意深层嵌套栈溢出
+// 入参: elems 场景元素切片, fonts 字体目录, depth 当前组递归深度, maxDepth 最大递归深度（<0表示不限）
 // 返回: gfxgo.Rect 合并后的外接包围盒
-func estimateElementsBoundsDepth(elems []SceneElement, fonts *fontCatalog, depth int) gfxgo.Rect {
-	if depth >= maxSceneGroupRecursionDepth {
+func estimateElementsBoundsDepthWithLimit(elems []SceneElement, fonts *fontCatalog, depth, maxDepth int) gfxgo.Rect {
+	if maxDepth >= 0 && depth >= maxDepth {
 		return gfxgo.Rect{}
 	}
 	var out gfxgo.Rect
@@ -9193,7 +9507,7 @@ func estimateElementsBoundsDepth(elems []SceneElement, fonts *fontCatalog, depth
 			}
 		case SceneElementGroupPush:
 			endIdx := findMatchingGroupPop(elems, i)
-			sub := estimateElementsBoundsDepth(elems[i+1:endIdx], fonts, depth+1)
+			sub := estimateElementsBoundsDepthWithLimit(elems[i+1:endIdx], fonts, depth+1, maxDepth)
 			if el.Group != nil {
 				sub = transformRectBounds(sub, el.Group.Matrix)
 			}
@@ -9728,6 +10042,70 @@ func (r *Renderer) ensurePNGEncoder() *gfxgo.PNGEncoder {
 	return enc
 }
 
+// effectiveMaxDepth 返回当前渲染上下文生效的场景组递归深度上限（<0表示不限）
+// 返回: int 生效场景组递归深度上限
+func (rc *renderContext) effectiveMaxDepth() int {
+	if rc == nil {
+		return maxSceneGroupRecursionDepth
+	}
+	if rc.maxDepth < 0 {
+		return -1
+	}
+	if rc.maxDepth > 0 {
+		return rc.maxDepth
+	}
+	mg, _ := resolveSceneRecursionLimits(rc.limits, 0)
+	return mg
+}
+
+// effectiveMaxEffectDepth 返回当前渲染上下文生效的效果组递归深度上限（<0表示不限）
+// 返回: int 生效效果组递归深度上限
+func (rc *renderContext) effectiveMaxEffectDepth() int {
+	if rc == nil {
+		return maxEffectGroupRecursionDepth
+	}
+	if rc.maxEffectDepth < 0 {
+		return -1
+	}
+	if rc.maxEffectDepth > 0 {
+		return rc.maxEffectDepth
+	}
+	_, me := resolveSceneRecursionLimits(rc.limits, 0)
+	return me
+}
+
+// effectiveMaxDepth 返回SVG写入器生效的场景组递归深度上限（<0表示不限）
+// 返回: int 生效场景组递归深度上限
+func (w *svgSceneWriter) effectiveMaxDepth() int {
+	if w == nil {
+		return maxSceneGroupRecursionDepth
+	}
+	if w.maxDepth < 0 {
+		return -1
+	}
+	if w.maxDepth > 0 {
+		return w.maxDepth
+	}
+	mg, _ := resolveSceneRecursionLimits(w.opts.Limits, 0)
+	return mg
+}
+
+// effectiveMaxEffectDepth 返回SVG写入器生效的效果组递归深度上限（<0表示不限）
+// 返回: int 生效效果组递归深度上限
+func (w *svgSceneWriter) effectiveMaxEffectDepth() int {
+	if w == nil {
+		return maxEffectGroupRecursionDepth
+	}
+	if w.maxEffectDepth < 0 {
+		return -1
+	}
+	if w.maxEffectDepth > 0 {
+		return w.maxEffectDepth
+	}
+	_, me := resolveSceneRecursionLimits(w.opts.Limits, 0)
+	return me
+}
+
 // PageCount 返回当前文档或场景集合总页数
 // 入参: ctx 取消上下文
 // 返回: int 文档总页数, error 关闭、取消或解析错误
@@ -10137,10 +10515,12 @@ func (r *Renderer) compileSceneForPage(ctx context.Context, index int, page *Pag
 	if fonts != nil {
 		fontID = fonts.id
 	}
+	containerMaxDepth := rendererContainerMaxDepth(r.reader)
 	key := compiledSceneKey{
-		pageIndex:     index,
-		scaleBits:     math.Float64bits(scale),
-		fontCatalogID: fontID,
+		pageIndex:         index,
+		scaleBits:         math.Float64bits(scale),
+		fontCatalogID:     fontID,
+		containerMaxDepth: containerMaxDepth,
 	}
 	if effOpts.Limits != nil {
 		key.hasLimits = true
@@ -10152,7 +10532,7 @@ func (r *Renderer) compileSceneForPage(ctx context.Context, index int, page *Pag
 	if cached, gen, ok := sc.get(key); ok && gen == sceneGen {
 		return cached, nil
 	}
-	compiled, err := compilePageSceneToGFXScaledWithLimits(ctx, page, fonts, imgCache, scale, warn, effOpts.Limits)
+	compiled, err := compilePageSceneToGFXScaledWithDepth(ctx, page, fonts, imgCache, scale, warn, effOpts.Limits, containerMaxDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -10486,7 +10866,7 @@ func (r *Renderer) renderPageSVGWithFonts(ctx context.Context, index int, w io.W
 		return err
 	}
 	enc := r.ensurePNGEncoder()
-	return renderSceneToSVGCore(ctx, page, w, opts, fonts, warn, enc, imgCache)
+	return renderSceneToSVGCoreWithDepth(ctx, page, w, opts, fonts, warn, enc, imgCache, rendererContainerMaxDepth(rd))
 }
 
 // RenderPageSVG 将指定页码导出为高精度标准矢量SVG写入输出流
@@ -11395,11 +11775,13 @@ func (w *svgSceneWriter) warn(stage, code, msg string) {
 // 入参: ctx 取消上下文, elems 场景元素切片
 // 返回: error 上下文取消错误
 func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement) error {
+	maxGroupDepth := w.effectiveMaxDepth()
+	maxEffDepth := w.effectiveMaxEffectDepth()
 	flattenOnly := false
-	if w.recursionDepth >= maxSceneGroupRecursionDepth {
+	if maxGroupDepth >= 0 && w.recursionDepth >= maxGroupDepth {
 		if !w.depthWarned {
 			w.depthWarned = true
-			w.warn("svg", "groupDepthExceeded", fmt.Sprintf("SVG group recursion depth exceeded %d; flattening nested elements", maxSceneGroupRecursionDepth))
+			w.warn("svg", "groupDepthExceeded", fmt.Sprintf("SVG group recursion depth exceeded %d; flattening nested elements", maxGroupDepth))
 		}
 		flattenOnly = true
 	} else {
@@ -11409,6 +11791,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 		}()
 	}
 	clipStack := make([]bool, 0, 8)
+	ctmStack := make([]gfxgo.Matrix, 0, 8)
 	groupDepth := 0
 	flatGroupSkips := 0
 	anchorOpen := false
@@ -11528,18 +11911,18 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 			}
 		case SceneElementGroupPush:
 			closeAnchor()
-			if flattenOnly || w.recursionDepth+groupDepth >= maxSceneGroupRecursionDepth {
+			if flattenOnly || (maxGroupDepth >= 0 && w.recursionDepth+groupDepth >= maxGroupDepth) {
 				if !w.depthWarned {
 					w.depthWarned = true
-					w.warn("svg", "groupDepthExceeded", fmt.Sprintf("SVG group recursion depth exceeded %d; flattening nested elements", maxSceneGroupRecursionDepth))
+					w.warn("svg", "groupDepthExceeded", fmt.Sprintf("SVG group recursion depth exceeded %d; flattening nested elements", maxGroupDepth))
 				}
 				flatGroupSkips++
 				continue
 			}
-			if el.Group != nil && svgNeedsWorldEffects(el.Group.Effects, el.Group.Matrix) && w.effectDepth < maxEffectGroupRecursionDepth {
+			if el.Group != nil && svgNeedsWorldEffects(el.Group.Effects, el.Group.Matrix) && (maxEffDepth < 0 || w.effectDepth < maxEffDepth) {
 				endIdx := findMatchingGroupPop(elems, i)
 				subElems := elems[i+1 : endIdx]
-				localB := estimateElementsBounds(subElems, w.fonts)
+				localB := estimateElementsBoundsWithLimit(subElems, w.fonts, maxGroupDepth)
 				worldB := transformRectBounds(localB, el.Group.Matrix)
 				cpGroup := *el.Group
 				cpGroup.Effects = nil
@@ -11576,9 +11959,18 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 					}
 					w.writeMatrixAttr(&w.body, el.Group.Matrix)
 					w.body.WriteByte('>')
+					savedCTM := w.ctm
+					if !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
+						if w.ctm.IsZero() {
+							w.ctm = el.Group.Matrix
+						} else {
+							w.ctm = w.ctm.Mul(el.Group.Matrix)
+						}
+					}
 					if err := w.writeElements(ctx, subElems); err != nil && w.ctxErr == nil {
 						w.ctxErr = err
 					}
+					w.ctm = savedCTM
 					w.body.WriteString(`</g>`)
 				})
 				w.effectDepth--
@@ -11586,7 +11978,15 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				continue
 			}
 			w.body.WriteString(`<g`)
+			ctmStack = append(ctmStack, w.ctm)
 			if el.Group != nil {
+				if !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
+					if w.ctm.IsZero() {
+						w.ctm = el.Group.Matrix
+					} else {
+						w.ctm = w.ctm.Mul(el.Group.Matrix)
+					}
+				}
 				if el.Group.Opacity > 0 && el.Group.Opacity < 1-1e-4 {
 					w.body.WriteString(` opacity="`)
 					w.writeNum(&w.body, el.Group.Opacity)
@@ -11613,7 +12013,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				}
 				if hasActiveEffects(el.Group.Effects) {
 					endIdx := findMatchingGroupPop(elems, i)
-					localB := estimateElementsBounds(elems[i+1:endIdx], w.fonts)
+					localB := estimateElementsBoundsWithLimit(elems[i+1:endIdx], w.fonts, maxGroupDepth)
 					if fid := w.addEffectFilterDef(el.Group.Effects, localB, 0); fid != "" {
 						w.body.WriteString(` filter="url(#`)
 						w.body.WriteString(fid)
@@ -11635,6 +12035,10 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 			} else if groupDepth > 0 {
 				w.body.WriteString(`</g>`)
 				groupDepth--
+				if len(ctmStack) > 0 {
+					w.ctm = ctmStack[len(ctmStack)-1]
+					ctmStack = ctmStack[:len(ctmStack)-1]
+				}
 			}
 		}
 	}
@@ -11642,6 +12046,10 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 	for groupDepth > 0 {
 		w.body.WriteString(`</g>`)
 		groupDepth--
+		if len(ctmStack) > 0 {
+			w.ctm = ctmStack[len(ctmStack)-1]
+			ctmStack = ctmStack[:len(ctmStack)-1]
+		}
 	}
 	for len(clipStack) > 0 {
 		pushed := clipStack[len(clipStack)-1]
@@ -11832,7 +12240,7 @@ func (w *svgSceneWriter) faceHasColorGlyph(face *basefont.Face, gid uint16, ppem
 		w.glyphColorCache = make(map[svgGlyphColorKey]bool, 32)
 	}
 	has := false
-	if layers, ok := face.ColorGlyphLayers(gid); ok && len(layers) > 0 {
+	if layers, ok := face.ColorGlyphWithOptions(gid, 0, resolveColorGlyphMaxLayers(w.opts.Limits)); ok && len(layers) > 0 {
 		has = true
 	} else {
 		var maxPx, maxMem int64
@@ -12305,14 +12713,19 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 		},
 	})
 	rc := &renderContext{
-		ctx:         w.ctx,
-		fonts:       w.fonts,
-		imgCache:    ic,
-		limits:      w.opts.Limits,
-		warning:     w.warning,
-		scale:       scale,
-		ctm:         gfxgo.Identity(),
-		effectDepth: maxEffectGroupRecursionDepth,
+		ctx:            w.ctx,
+		fonts:          w.fonts,
+		imgCache:       ic,
+		gfr:            w.gfr,
+		limits:         w.opts.Limits,
+		warning:        w.warning,
+		scale:          scale,
+		ctm:            gfxgo.Identity(),
+		viewport:       w.viewport,
+		hasViewport:    w.hasViewport,
+		maxDepth:       w.effectiveMaxDepth(),
+		maxEffectDepth: w.effectiveMaxEffectDepth(),
+		disableEffects: true,
 	}
 	if err := recordSceneElements(rec, bodyElems, rc); err != nil {
 		if isContextCancelErr(err, w.ctx) && w.ctxErr == nil {
@@ -12750,8 +13163,12 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 		if len(p.Stops) == 0 {
 			return "none", 0
 		}
-		if strings.EqualFold(p.PathType, "circle") && !p.Bounds.Empty() && !w.opts.OmitImages {
-			bw, bh := p.Bounds.Width(), p.Bounds.Height()
+		radBounds := p.Bounds
+		if radBounds.Empty() && shapePath != nil && !shapePath.Empty() {
+			radBounds = shapePath.Bounds()
+		}
+		if (strings.EqualFold(p.PathType, "circle") || p.PathType == "") && !radBounds.Empty() && !w.opts.OmitImages {
+			bw, bh := radBounds.Width(), radBounds.Height()
 			nonSquare := bw > 1e-4 && bh > 1e-4 && math.Abs(bw-bh) > 1e-3*math.Max(bw, bh)
 			ft := p.FillToRect
 			hasInnerRect := (ft[0] != 0 || ft[1] != 0 || ft[2] != 0 || ft[3] != 0) && (math.Abs(1.0-ft[0]-ft[2]) > 1e-4 || math.Abs(1.0-ft[1]-ft[3]) > 1e-4)
@@ -13020,7 +13437,7 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 		}
 		fmtLow := detectSceneImageFormatWithLimits(p.ImageData, p.ImageFormat, w.opts.Limits)
 		if isMetafileFormat(fmtLow) && !p.Tile && !hasPixelImageEffects(p.ImageEffects) {
-			if w.recursionDepth < maxSceneGroupRecursionDepth {
+			if maxD := w.effectiveMaxDepth(); maxD < 0 || w.recursionDepth < maxD {
 				drawRect, _ := computeImageCropRect(b, p.Crop)
 				if elems, ok := parseMetafileToSceneElementsWithLimits(p.ImageData, drawRect.Width(), drawRect.Height(), w.fonts, w.opts.Limits, w.warning); ok && len(elems) > 0 {
 					savedBody := w.body
@@ -14015,18 +14432,17 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			ppem = max(16, int(math.Round(size*w.fallbackDPI/72.0)))
 		}
 		if len(t.Glyphs) > 0 {
-			var gfr glyphFaceResolver
-			gfrInit := false
+			gfr := w.gfr
 			for i := range t.Glyphs {
 				g := &t.Glyphs[i]
 				face := g.face
 				gid := g.GID
 				if face == nil || gid == 0 || len(g.VariationCoords) > 0 {
-					if !gfrInit {
-						gfr = glyphFaceResolver{fonts: w.fonts, imgCache: w.imgCache}
-						gfrInit = true
+					if gfr == nil {
+						gfr = &glyphFaceResolver{fonts: w.fonts, imgCache: w.imgCache}
+						w.gfr = gfr
 					}
-					face, gid = resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
+					face, gid = resolveSceneGlyphFaceAndGIDFast(g, t, gfr)
 				}
 				if w.faceHasColorGlyph(face, gid, ppem) {
 					hasColorGlyph = true
@@ -14069,8 +14485,14 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			}
 		}
 	}
+	textWorldMat := w.ctm
+	if textWorldMat.IsZero() {
+		textWorldMat = effMat
+	} else if hasMatrix {
+		textWorldMat = textWorldMat.Mul(effMat)
+	}
 	if w.opts.TextAsPath || hasColorGlyph || t.Emboss || t.Imprint || (t.Text == "" && len(t.Glyphs) > 0) {
-		w.writeTextAsPaths(t, size, baseY)
+		w.writeTextAsPathsWithMat(t, size, baseY, textWorldMat)
 	} else if t.Text != "" && w.ctxErr == nil {
 		useCustomFill := t.Fill != nil && t.Fill.Kind != ScenePaintNone
 		fillAttr := ""
@@ -14285,7 +14707,7 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		w.writeEscaped(&w.body, t.Text)
 		w.body.WriteString(`</text>`)
 		if hasCustomDecor {
-			fillDecor, strokeDecors := buildTextDecorOnly(t, w.fonts)
+			fillDecor, strokeDecors := buildTextDecorOnlyWithClip(t, w.fonts, w.gfr, w.viewport, w.hasViewport, textWorldMat)
 			if !fillDecor.Empty() {
 				w.body.WriteString(`<path d="`)
 				w.writePathData(&w.body, fillDecor)
@@ -14347,10 +14769,10 @@ func (w *svgSceneWriter) writeTextStrokeDecor(sd textStrokeDecor) {
 	w.body.WriteString(`/>`)
 }
 
-// writeTextAsPaths 将文本所有单色字形、彩色字形图层、位图Emoji及装饰线展开为SVG矢量与内嵌图像
-// 入参: t 场景文本图元, size 生效字号pt, _ 保留基线纵坐标参数
-func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
-	tr := buildTextRenderDataWithContext(w.ctx, t, w.fonts, w.imgCache, w.fallbackDPI, false, w.opts.Limits)
+// writeTextAsPathsWithMat 按累计世界矩阵裁剪波浪下划线并将文本所有字形与装饰线展开为SVG矢量与内嵌图像
+// 入参: t 场景文本图元, size 生效字号pt, _ 保留基线纵坐标参数, worldMat 文本局部到页面世界的总仿射矩阵
+func (w *svgSceneWriter) writeTextAsPathsWithMat(t *SceneText, size, _ float64, worldMat gfxgo.Matrix) {
+	tr := buildTextRenderDataWithContextClip(w.ctx, t, w.fonts, w.imgCache, w.gfr, w.fallbackDPI, false, w.opts.Limits, w.viewport, w.hasViewport, worldMat)
 	if w.ctxErr == nil && w.ctx != nil {
 		w.ctxErr = w.ctx.Err()
 	}
@@ -15005,15 +15427,14 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		}
 		if len(payload) > 0 {
 			h := sha256.New()
-			h.Write([]byte(effMIME))
+			_, _ = io.WriteString(h, effMIME)
 			h.Write([]byte{0})
 			h.Write(payload)
 			var key [32]byte
 			h.Sum(key[:0])
-			if w.sharedPool.images == nil {
-				w.sharedPool.images = make(map[[32]byte]string)
-			}
+			w.sharedPool.mu.Lock()
 			sharedID, exists := w.sharedPool.images[key]
+			w.sharedPool.mu.Unlock()
 			if !exists {
 				natW, natH := 0.0, 0.0
 				if rgbaImg != nil {
@@ -15032,28 +15453,40 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 						return
 					}
 				}
-				w.sharedPool.nextID++
-				sharedID = "sh_img" + strconv.Itoa(w.sharedPool.nextID)
-				w.sharedPool.images[key] = sharedID
 				if !isFiniteFloat(natW) || !isFiniteFloat(natH) || natW <= 0 || natH <= 0 {
 					natW = math.Max(drawRect.Width(), 1)
 					natH = math.Max(drawRect.Height(), 1)
 				}
-				w.sharedPool.defs.WriteString(`<symbol id="`)
-				w.sharedPool.defs.WriteString(sharedID)
-				w.sharedPool.defs.WriteString(`" viewBox="0 0 `)
-				w.writeNum(&w.sharedPool.defs, natW)
-				w.sharedPool.defs.WriteByte(' ')
-				w.writeNum(&w.sharedPool.defs, natH)
-				w.sharedPool.defs.WriteString(`" preserveAspectRatio="none"><image width="`)
-				w.writeNum(&w.sharedPool.defs, natW)
-				w.sharedPool.defs.WriteString(`" height="`)
-				w.writeNum(&w.sharedPool.defs, natH)
-				w.sharedPool.defs.WriteString(`" preserveAspectRatio="none" href="data:`)
-				w.sharedPool.defs.WriteString(effMIME)
-				w.sharedPool.defs.WriteString(`;base64,`)
-				w.writeRawBase64(&w.sharedPool.defs, payload)
-				w.sharedPool.defs.WriteString(`"/></symbol>`)
+				var symTail bytes.Buffer
+				symTail.Grow(base64.StdEncoding.EncodedLen(len(payload)) + 128)
+				symTail.WriteString(`" viewBox="0 0 `)
+				w.writeNum(&symTail, natW)
+				symTail.WriteByte(' ')
+				w.writeNum(&symTail, natH)
+				symTail.WriteString(`" preserveAspectRatio="none"><image width="`)
+				w.writeNum(&symTail, natW)
+				symTail.WriteString(`" height="`)
+				w.writeNum(&symTail, natH)
+				symTail.WriteString(`" preserveAspectRatio="none" href="data:`)
+				symTail.WriteString(effMIME)
+				symTail.WriteString(`;base64,`)
+				w.writeRawBase64(&symTail, payload)
+				symTail.WriteString(`"/></symbol>`)
+				w.sharedPool.mu.Lock()
+				if w.sharedPool.images == nil {
+					w.sharedPool.images = make(map[[32]byte]string)
+				}
+				if existingID, ok := w.sharedPool.images[key]; ok {
+					sharedID = existingID
+				} else {
+					w.sharedPool.nextID++
+					sharedID = "sh_img" + strconv.Itoa(w.sharedPool.nextID)
+					w.sharedPool.images[key] = sharedID
+					w.sharedPool.defs.WriteString(`<symbol id="`)
+					w.sharedPool.defs.WriteString(sharedID)
+					w.sharedPool.defs.Write(symTail.Bytes())
+				}
+				w.sharedPool.mu.Unlock()
 			}
 			if wrapFilterOverClip {
 				w.body.WriteString(`<use href="#`)

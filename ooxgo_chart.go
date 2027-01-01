@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -124,10 +124,11 @@ type chartFontTriple struct {
 	cs    string
 }
 
-// chartLabelPlacer 维护直角坐标系密集数据标签的二维包围盒集合以执行碰撞避让
+// chartLabelPlacer 维护直角坐标系密集数据标签的二维包围盒集合及32pt空间网格以执行高效碰撞避让
 type chartLabelPlacer struct {
 	bounds gfxgo.Rect
 	placed []gfxgo.Rect
+	grid   map[uint64][]int
 }
 
 // chartPieOutLabel 保存饼图外部标签两列防碰撞重排所需的待绘制项信息
@@ -836,12 +837,16 @@ type chartLimits struct {
 	maxSurfaceCells  uint64
 	maxCatLevels     int
 	maxCatMatCells   uint64
+	maxGeoUnzip      int64
+	maxGeoZipEntries int
+	maxGeoDepth      int
 	warn             WarningFunc
 	part             string
 	warnedPointIdx   bool
 	warnedTotalPts   bool
 	warnedSurface    bool
 	warnedCatLevels  bool
+	warnedGeoLimit   bool
 }
 
 // chartEmitWarning 向OPC包或字体目录注册的诊断回调发射非致命图表告警
@@ -880,18 +885,38 @@ func chartPreprocessMCE(data []byte, pkg *opcPackage) ([]byte, error) {
 // 返回: *chartLimits 图表限额控制对象
 func resolveChartLimits(pkg *opcPackage, fonts *fontCatalog, part string) *chartLimits {
 	lim := &chartLimits{
-		budget:          chartMaxTotalPoints,
-		maxPointIndex:   chartMaxPointIndex,
-		maxTotalPoints:  chartMaxTotalPoints,
-		maxSurfaceCells: chartMaxSurfaceCells,
-		maxCatLevels:    chartMaxCategoryLevels,
-		maxCatMatCells:  chartMaxCategoryMatrixCells,
-		part:            part,
+		budget:           chartMaxTotalPoints,
+		maxPointIndex:    chartMaxPointIndex,
+		maxTotalPoints:   chartMaxTotalPoints,
+		maxSurfaceCells:  chartMaxSurfaceCells,
+		maxCatLevels:     chartMaxCategoryLevels,
+		maxCatMatCells:   chartMaxCategoryMatrixCells,
+		maxGeoUnzip:      16 << 20,
+		maxGeoZipEntries: 64,
+		maxGeoDepth:      4,
+		part:             part,
 	}
 	if pkg != nil && pkg.warning != nil {
 		lim.warn = pkg.warning
 	} else if fonts != nil && fonts.warning != nil {
 		lim.warn = fonts.warning
+	}
+	if pkg != nil {
+		if pkg.rawMaxPartBytes < 0 || pkg.maxTotalBytes < 0 {
+			lim.maxGeoUnzip = -1
+		} else if pkg.rawMaxPartBytes > 0 {
+			lim.maxGeoUnzip = pkg.rawMaxPartBytes
+		}
+		if pkg.rawMaxEntries < 0 {
+			lim.maxGeoZipEntries = -1
+		} else if pkg.rawMaxEntries > 0 {
+			lim.maxGeoZipEntries = pkg.rawMaxEntries
+		}
+		if pkg.maxDepth < 0 {
+			lim.maxGeoDepth = -1
+		} else if pkg.maxDepth > 0 {
+			lim.maxGeoDepth = pkg.maxDepth
+		}
 	}
 	if pkg != nil && (pkg.rawMaxPartBytes < 0 || pkg.maxDepth < 0) {
 		lim.unlimitedPoints = true
@@ -5423,6 +5448,55 @@ func chartRectsOverlap(a, b gfxgo.Rect) bool {
 	return a.Min.X < b.Max.X && a.Max.X > b.Min.X && a.Min.Y < b.Max.Y && a.Max.Y > b.Min.Y
 }
 
+// chartLabelGridKey 将32pt空间网格二维单元坐标打包为64位哈希键
+// 入参: cx 网格列号, cy 网格行号
+// 返回: uint64 打包后的网格键
+func chartLabelGridKey(cx, cy int32) uint64 {
+	return uint64(uint32(cx))<<32 | uint64(uint32(cy))
+}
+
+// chartLabelGridRange 计算包围盒覆盖的32pt空间网格单元索引范围
+// 入参: r 标签碰撞包围盒
+// 返回: int32 最小列, int32 最大列, int32 最小行, int32 最大行
+func chartLabelGridRange(r gfxgo.Rect) (int32, int32, int32, int32) {
+	const invCell = 1.0 / 32.0
+	x0 := int32(math.Floor(r.Min.X * invCell))
+	x1 := int32(math.Floor(r.Max.X * invCell))
+	y0 := int32(math.Floor(r.Min.Y * invCell))
+	y1 := int32(math.Floor(r.Max.Y * invCell))
+	return x0, x1, y0, y1
+}
+
+// chartLabelPlacerAdd 向放置器登记已确定标签包围盒并按需维护32pt空间网格索引
+// 入参: p 标签放置器指针, r 标签碰撞包围盒
+func chartLabelPlacerAdd(p *chartLabelPlacer, r gfxgo.Rect) {
+	idx := len(p.placed)
+	p.placed = append(p.placed, r)
+	if p.grid == nil {
+		if len(p.placed) < 16 {
+			return
+		}
+		p.grid = make(map[uint64][]int, len(p.placed)*2)
+		for i, ex := range p.placed {
+			x0, x1, y0, y1 := chartLabelGridRange(ex)
+			for cy := y0; cy <= y1; cy++ {
+				for cx := x0; cx <= x1; cx++ {
+					k := chartLabelGridKey(cx, cy)
+					p.grid[k] = append(p.grid[k], i)
+				}
+			}
+		}
+		return
+	}
+	x0, x1, y0, y1 := chartLabelGridRange(r)
+	for cy := y0; cy <= y1; cy++ {
+		for cx := x0; cx <= x1; cx++ {
+			k := chartLabelGridKey(cx, cy)
+			p.grid[k] = append(p.grid[k], idx)
+		}
+	}
+}
+
 // chartLabelPlacerPlace 为密集数据标签寻找无重叠的二维放置坐标并登记其包围盒
 // 入参: p 标签放置器指针, x 首选横坐标, y 首选纵坐标, w 标签宽度, h 标签高度, hAlign 首选水平对齐, vAlign 首选垂直对齐
 // 返回: float64 最终横坐标, float64 最终纵坐标, string 最终水平对齐, string 最终垂直对齐
@@ -5431,9 +5505,22 @@ func chartLabelPlacerPlace(p *chartLabelPlacer, x, y, w, h float64, hAlign, vAli
 		return x, y, hAlign, vAlign
 	}
 	hasOverlap := func(r gfxgo.Rect) bool {
-		for _, ex := range p.placed {
-			if chartRectsOverlap(r, ex) {
-				return true
+		if p.grid == nil {
+			for _, ex := range p.placed {
+				if chartRectsOverlap(r, ex) {
+					return true
+				}
+			}
+			return false
+		}
+		x0, x1, y0, y1 := chartLabelGridRange(r)
+		for cy := y0; cy <= y1; cy++ {
+			for cx := x0; cx <= x1; cx++ {
+				for _, idx := range p.grid[chartLabelGridKey(cx, cy)] {
+					if chartRectsOverlap(r, p.placed[idx]) {
+						return true
+					}
+				}
 			}
 		}
 		return false
@@ -5446,7 +5533,7 @@ func chartLabelPlacerPlace(p *chartLabelPlacer, x, y, w, h float64, hAlign, vAli
 	}
 	r0 := chartLabelBBox(x, y, w, h, hAlign, vAlign)
 	if !hasOverlap(r0) {
-		p.placed = append(p.placed, r0)
+		chartLabelPlacerAdd(p, r0)
 		return x, y, hAlign, vAlign
 	}
 	stepY := h + 3.0
@@ -5477,7 +5564,7 @@ func chartLabelPlacerPlace(p *chartLabelPlacer, x, y, w, h float64, hAlign, vAli
 		r := chartLabelBBox(x+c.dx, y+c.dy, w, h, c.hAl, c.vAl)
 		if !hasOverlap(r) {
 			if inBounds(r) {
-				p.placed = append(p.placed, r)
+				chartLabelPlacerAdd(p, r)
 				return x + c.dx, y + c.dy, c.hAl, c.vAl
 			}
 			if fallback == nil {
@@ -5487,10 +5574,10 @@ func chartLabelPlacerPlace(p *chartLabelPlacer, x, y, w, h float64, hAlign, vAli
 	}
 	if fallback != nil {
 		r := chartLabelBBox(x+fallback.dx, y+fallback.dy, w, h, fallback.hAl, fallback.vAl)
-		p.placed = append(p.placed, r)
+		chartLabelPlacerAdd(p, r)
 		return x + fallback.dx, y + fallback.dy, fallback.hAl, fallback.vAl
 	}
-	p.placed = append(p.placed, r0)
+	chartLabelPlacerAdd(p, r0)
 	return x, y, hAlign, vAlign
 }
 
@@ -17641,10 +17728,78 @@ func decodeCXPcaRings(raw string) [][][2]float64 {
 	return rings
 }
 
+// chartLimitsWarnGeoLimit 向图表诊断回调发射去重的ChartEx地理缓存解压超限告警
+// 入参: lim 图表限额控制对象, msg 告警详情
+func chartLimitsWarnGeoLimit(lim *chartLimits, msg string) {
+	if lim == nil || lim.warn == nil || lim.warnedGeoLimit {
+		return
+	}
+	lim.warnedGeoLimit = true
+	lim.warn(Diagnostic{Stage: "layout", Code: "chartGeoCacheLimitExceeded", Part: lim.part, Message: msg})
+}
+
+// cxGeoResolveLimits 从chartLimits解析ChartEx地理二进制解压字节、ZIP条目数与嵌套深度上限（<=0表示放开不限）
+// 入参: lim 图表限额控制对象
+// 返回: int64 最大解压字节数, int 最大ZIP条目数, int 最大递归深度
+func cxGeoResolveLimits(lim *chartLimits) (int64, int, int) {
+	maxUnzip := int64(16 << 20)
+	maxZipEntries := 64
+	maxDepth := 4
+	if lim != nil {
+		if lim.maxGeoUnzip < 0 {
+			maxUnzip = 0
+		} else if lim.maxGeoUnzip > 0 {
+			maxUnzip = lim.maxGeoUnzip
+		}
+		if lim.maxGeoZipEntries < 0 {
+			maxZipEntries = 0
+		} else if lim.maxGeoZipEntries > 0 {
+			maxZipEntries = lim.maxGeoZipEntries
+		}
+		if lim.maxGeoDepth < 0 {
+			maxDepth = 0
+		} else if lim.maxGeoDepth > 0 {
+			maxDepth = lim.maxGeoDepth
+		}
+	}
+	return maxUnzip, maxZipEntries, maxDepth
+}
+
+// cxGeoReadBounded 从压缩流按指定字节上限读取数据并在超限时明确返回ErrLimitExceeded而非静默截断
+// 入参: r 压缩数据读取流, maxUnzip 最大允许解压字节数（<=0表示不限）, lim 图表限额控制对象
+// 返回: []byte 完整解压字节切片, error 读取或超限错误
+func cxGeoReadBounded(r io.Reader, maxUnzip int64, lim *chartLimits) ([]byte, error) {
+	if maxUnzip <= 0 {
+		return io.ReadAll(r)
+	}
+	readLim := maxUnzip
+	if readLim < math.MaxInt64 {
+		readLim = maxUnzip + 1
+	}
+	out, err := io.ReadAll(io.LimitReader(r, readLim))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxUnzip {
+		msg := fmt.Sprintf("chartex geoCache decompressed payload exceeds limit %d bytes", maxUnzip)
+		chartLimitsWarnGeoLimit(lim, msg)
+		return nil, fmt.Errorf("%w: %s", ErrLimitExceeded, msg)
+	}
+	return out, nil
+}
+
 // cxGeoDecompressBinary 将cx:binary的Base64负载解码并解压为可能包含geoData的XML片段切片
 // 入参: b64Text Base64文本
 // 返回: [][]byte 解压得到的XML字节切片列表
 func cxGeoDecompressBinary(b64Text string) [][]byte {
+	parts, _ := cxGeoDecompressBinaryWithLimits(b64Text, nil)
+	return parts
+}
+
+// cxGeoDecompressBinaryWithLimits 按图表容器限额将cx:binary的Base64负载解码并解压，超限时明确报错而非静默截断
+// 入参: b64Text Base64文本, lim 图表限额控制对象
+// 返回: [][]byte 解压得到的XML字节切片列表, error 超限错误
+func cxGeoDecompressBinaryWithLimits(b64Text string, lim *chartLimits) ([][]byte, error) {
 	cleaned := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
 			return -1
@@ -17652,84 +17807,121 @@ func cxGeoDecompressBinary(b64Text string) [][]byte {
 		return r
 	}, b64Text)
 	if cleaned == "" {
-		return nil
+		return nil, nil
 	}
 	raw, err := base64.StdEncoding.DecodeString(cleaned)
 	if err != nil {
 		raw, err = base64.RawStdEncoding.DecodeString(cleaned)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 	}
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
-	const (
-		maxUnzip      = 16 << 20
-		maxZipEntries = 64
-	)
+	maxUnzip, maxZipEntries, _ := cxGeoResolveLimits(lim)
 	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
 		if gr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
 			defer gr.Close()
-			if out, err := io.ReadAll(io.LimitReader(gr, maxUnzip)); err == nil && len(out) > 0 {
-				return [][]byte{out}
+			out, rerr := cxGeoReadBounded(gr, maxUnzip, lim)
+			if errors.Is(rerr, ErrLimitExceeded) {
+				return nil, rerr
+			}
+			if rerr == nil && len(out) > 0 {
+				return [][]byte{out}, nil
 			}
 		}
 	}
 	if len(raw) >= 2 && raw[0] == 0x78 {
 		if zr, err := zlib.NewReader(bytes.NewReader(raw)); err == nil {
 			defer zr.Close()
-			if out, err := io.ReadAll(io.LimitReader(zr, maxUnzip)); err == nil && len(out) > 0 {
-				return [][]byte{out}
+			out, rerr := cxGeoReadBounded(zr, maxUnzip, lim)
+			if errors.Is(rerr, ErrLimitExceeded) {
+				return nil, rerr
+			}
+			if rerr == nil && len(out) > 0 {
+				return [][]byte{out}, nil
 			}
 		}
 	}
 	if len(raw) >= 4 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 0x03 && raw[3] == 0x04 {
 		if zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw))); err == nil {
+			if maxZipEntries > 0 && len(zr.File) > maxZipEntries {
+				msg := fmt.Sprintf("chartex geoCache zip entry count %d exceeds limit %d", len(zr.File), maxZipEntries)
+				chartLimitsWarnGeoLimit(lim, msg)
+				return nil, fmt.Errorf("%w: %s", ErrLimitExceeded, msg)
+			}
 			var parts [][]byte
 			var totalBytes int64
-			for i, f := range zr.File {
-				if i >= maxZipEntries || totalBytes >= maxUnzip {
-					break
+			for _, f := range zr.File {
+				rc, oerr := f.Open()
+				if oerr != nil {
+					continue
 				}
-				remain := maxUnzip - totalBytes
-				if rc, err := f.Open(); err == nil {
-					b, rerr := io.ReadAll(io.LimitReader(rc, remain+1))
-					rc.Close()
-					if int64(len(b)) > remain {
-						totalBytes = maxUnzip
-						break
+				var remain int64
+				if maxUnzip > 0 {
+					remain = maxUnzip - totalBytes
+					if remain < 0 {
+						rc.Close()
+						msg := fmt.Sprintf("chartex geoCache zip decompressed size exceeds limit %d bytes", maxUnzip)
+						chartLimitsWarnGeoLimit(lim, msg)
+						return nil, fmt.Errorf("%w: %s", ErrLimitExceeded, msg)
 					}
-					totalBytes += int64(len(b))
-					if rerr == nil && (bytes.Contains(b, []byte("geoPolygon")) || bytes.Contains(b, []byte("geoData"))) {
-						parts = append(parts, b)
-					}
+				}
+				b, rerr := cxGeoReadBounded(rc, remain, lim)
+				rc.Close()
+				if errors.Is(rerr, ErrLimitExceeded) {
+					return nil, rerr
+				}
+				if rerr != nil {
+					continue
+				}
+				totalBytes += int64(len(b))
+				if bytes.Contains(b, []byte("geoPolygon")) || bytes.Contains(b, []byte("geoData")) {
+					parts = append(parts, b)
 				}
 			}
 			if len(parts) > 0 {
-				return parts
+				return parts, nil
 			}
 		}
 	}
 	if bytes.Contains(raw, []byte("geoPolygon")) || bytes.Contains(raw, []byte("geoData")) {
-		return [][]byte{raw}
+		return [][]byte{raw}, nil
 	}
 	fr := flate.NewReader(bytes.NewReader(raw))
 	defer fr.Close()
-	if out, err := io.ReadAll(io.LimitReader(fr, maxUnzip)); err == nil && (bytes.Contains(out, []byte("geoPolygon")) || bytes.Contains(out, []byte("geoData"))) {
-		return [][]byte{out}
+	out, rerr := cxGeoReadBounded(fr, maxUnzip, lim)
+	if errors.Is(rerr, ErrLimitExceeded) {
+		return nil, rerr
 	}
-	return nil
+	if rerr == nil && (bytes.Contains(out, []byte("geoPolygon")) || bytes.Contains(out, []byte("geoData"))) {
+		return [][]byte{out}, nil
+	}
+	return nil, nil
 }
 
 // parseCXGeoCacheXML 扫描单份geoCache XML文档并按深度上限递归提取geoData实体多边形与查询别名映射
 // 入参: data XML字节切片, regs 累计收集的区域列表指针, aliasByEntity 按entityName/entityId索引的附加查询别名表, depth 当前嵌套binary递归深度
 func parseCXGeoCacheXML(data []byte, regs *[]cxGeoRegion, aliasByEntity map[string][]string, depth int) {
-	const maxDepth = 4
-	if len(data) == 0 || depth > maxDepth {
-		return
+	_ = parseCXGeoCacheXMLWithLimits(data, regs, aliasByEntity, depth, nil)
+}
+
+// parseCXGeoCacheXMLWithLimits 按图表限额扫描单份geoCache XML文档并递归提取geoData多边形，超限时明确报告错误与诊断
+// 入参: data XML字节切片, regs 累计收集的区域列表指针, aliasByEntity 实体查询别名表, depth 当前递归深度, lim 图表限额控制对象
+// 返回: error 深度或解压超限错误
+func parseCXGeoCacheXMLWithLimits(data []byte, regs *[]cxGeoRegion, aliasByEntity map[string][]string, depth int, lim *chartLimits) error {
+	_, _, maxDepth := cxGeoResolveLimits(lim)
+	if len(data) == 0 {
+		return nil
 	}
-	sc := newXMLScanner(data)
+	if maxDepth > 0 && depth > maxDepth {
+		msg := fmt.Sprintf("chartex geoCache binary nesting depth %d exceeds limit %d", depth, maxDepth)
+		chartLimitsWarnGeoLimit(lim, msg)
+		return fmt.Errorf("%w: %s", ErrLimitExceeded, msg)
+	}
+	sc := acquireXMLScanner(data)
+	defer releaseXMLScanner(sc)
 	inGeoData := false
 	geoDepth := 0
 	var curReg cxGeoRegion
@@ -17756,9 +17948,18 @@ func parseCXGeoCacheXML(data []byte, regs *[]cxGeoRegion, aliasByEntity map[stri
 		case xmlStart, xmlSelfClose:
 			if loc == "binary" && sc.kind == xmlStart {
 				b64 := strings.TrimSpace(chartReadInnerXML(sc))
-				if depth < maxDepth {
-					for _, payload := range cxGeoDecompressBinary(b64) {
-						parseCXGeoCacheXML(payload, regs, aliasByEntity, depth+1)
+				if maxDepth > 0 && depth >= maxDepth {
+					msg := fmt.Sprintf("chartex geoCache binary nesting depth exceeds limit %d", maxDepth)
+					chartLimitsWarnGeoLimit(lim, msg)
+					return fmt.Errorf("%w: %s", ErrLimitExceeded, msg)
+				}
+				payloads, derr := cxGeoDecompressBinaryWithLimits(b64, lim)
+				if derr != nil {
+					return derr
+				}
+				for _, payload := range payloads {
+					if rerr := parseCXGeoCacheXMLWithLimits(payload, regs, aliasByEntity, depth+1, lim); rerr != nil {
+						return rerr
 					}
 				}
 				continue
@@ -17862,20 +18063,31 @@ func parseCXGeoCacheXML(data []byte, regs *[]cxGeoRegion, aliasByEntity map[stri
 			}
 		}
 	}
+	return nil
 }
 
 // parseCXGeoCacheRegions 解析cx:geoCache内嵌地理缓存（兼容cx:clear与cx:binary压缩负载）并生成区域多边形列表
 // 入参: raw ser.geoCacheRaw原始内部XML字符串
 // 返回: []cxGeoRegion 解析得到的地理区域多边形集合
 func parseCXGeoCacheRegions(raw string) []cxGeoRegion {
+	regs, _ := parseCXGeoCacheRegionsWithLimits(raw, nil)
+	return regs
+}
+
+// parseCXGeoCacheRegionsWithLimits 按图表容器限额解析cx:geoCache内嵌地理缓存并在解压或深度超限时返回明确错误
+// 入参: raw ser.geoCacheRaw原始内部XML字符串, lim 图表限额控制对象
+// 返回: []cxGeoRegion 解析得到的地理区域多边形集合, error 超限错误
+func parseCXGeoCacheRegionsWithLimits(raw string, lim *chartLimits) ([]cxGeoRegion, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil
+		return nil, nil
 	}
 	var regs []cxGeoRegion
 	aliasByEntity := make(map[string][]string)
 	wrapped := []byte("<geoCache>" + s + "</geoCache>")
-	parseCXGeoCacheXML(wrapped, &regs, aliasByEntity, 0)
+	if err := parseCXGeoCacheXMLWithLimits(wrapped, &regs, aliasByEntity, 0, lim); err != nil {
+		return nil, err
+	}
 	for i := range regs {
 		for _, k := range append([]string(nil), regs[i].aliases...) {
 			for _, extra := range aliasByEntity[k] {
@@ -17892,7 +18104,7 @@ func parseCXGeoCacheRegions(raw string) []cxGeoRegion {
 			}
 		}
 	}
-	return regs
+	return regs, nil
 }
 
 // cxMatchGeoRegionInList 在指定地理轮廓切片中按地名大小写无关匹配索引（未匹配返回-1）
@@ -17935,7 +18147,7 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 	if len(dt.cats) > n {
 		n = len(dt.cats)
 	}
-	cachedRegions := parseCXGeoCacheRegions(ser.geoCacheRaw)
+	cachedRegions, _ := parseCXGeoCacheRegionsWithLimits(ser.geoCacheRaw, cx.limits)
 	dMin, dMax := math.Inf(1), math.Inf(-1)
 	matchedCache := make(map[int]int)
 	matchedBuiltin := make(map[int]int)

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -581,6 +581,21 @@ type dmlShapeProps struct {
 	Scene3D        dmlScene3D
 	Shape3D        dmlShape3D
 	BlipSVGRID     string
+}
+
+// dmlGeomVar 保存自定义几何求值环境中的单个用户导引变量值与形状级EMU标记
+type dmlGeomVar struct {
+	name     string
+	val      float64
+	shapeEMU bool
+}
+
+// dmlGeomEnv 提供无内置map分配、无strings.Fields的ECMA-376几何变量快速求值环境
+type dmlGeomEnv struct {
+	w, h, ss, ls float64
+	inline       [32]dmlGeomVar
+	vars         []dmlGeomVar
+	index        map[string]int
 }
 
 // isDMLFillTag 判断XML本地标签名是否为DrawingML填充元素
@@ -6808,18 +6823,150 @@ func evalDMLGeomArg(tok string, env map[string]float64) float64 {
 	return 0
 }
 
+// dmlSplitFormulaTokens 零堆分配拆分ECMA-376或VML公式指令的最多4个空白分隔词元
+// 入参: fmla 公式字符串
+// 返回: [4]string 词元数组, int 实际词元数
+func dmlSplitFormulaTokens(fmla string) ([4]string, int) {
+	var toks [4]string
+	cnt := 0
+	n := len(fmla)
+	i := 0
+	for i < n && cnt < 4 {
+		for i < n && (fmla[i] == ' ' || fmla[i] == '\t' || fmla[i] == '\n' || fmla[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		st := i
+		for i < n && fmla[i] != ' ' && fmla[i] != '\t' && fmla[i] != '\n' && fmla[i] != '\r' {
+			i++
+		}
+		toks[cnt] = fmla[st:i]
+		cnt++
+	}
+	return toks, cnt
+}
+
+// dmlLookupBuiltinGeomVar 零分配查询ECMA-376全部内置几何常量与形状尺寸变量
+// 入参: tok 变量名, w 图形宽度, h 图形高度, ss 最小边长, ls 最大边长
+// 返回: float64 变量值, bool 是否属于形状级EMU单位, bool 是否命中内置变量
+func dmlLookupBuiltinGeomVar(tok string, w, h, ss, ls float64) (float64, bool, bool) {
+	switch tok {
+	case "w":
+		return w, true, true
+	case "h":
+		return h, true, true
+	case "l":
+		return 0, false, true
+	case "t":
+		return 0, false, true
+	case "r":
+		return w, true, true
+	case "b":
+		return h, true, true
+	case "hc":
+		return w * 0.5, true, true
+	case "vc":
+		return h * 0.5, true, true
+	case "wd2":
+		return w / 2, true, true
+	case "wd3":
+		return w / 3, true, true
+	case "wd4":
+		return w / 4, true, true
+	case "wd5":
+		return w / 5, true, true
+	case "wd6":
+		return w / 6, true, true
+	case "wd8":
+		return w / 8, true, true
+	case "wd10":
+		return w / 10, true, true
+	case "wd12":
+		return w / 12, true, true
+	case "wd32":
+		return w / 32, true, true
+	case "hd2":
+		return h / 2, true, true
+	case "hd3":
+		return h / 3, true, true
+	case "hd4":
+		return h / 4, true, true
+	case "hd5":
+		return h / 5, true, true
+	case "hd6":
+		return h / 6, true, true
+	case "hd8":
+		return h / 8, true, true
+	case "hd10":
+		return h / 10, true, true
+	case "hd12":
+		return h / 12, true, true
+	case "ss":
+		return ss, true, true
+	case "ls":
+		return ls, true, true
+	case "ssd2":
+		return ss / 2, true, true
+	case "ssd4":
+		return ss / 4, true, true
+	case "ssd6":
+		return ss / 6, true, true
+	case "ssd8":
+		return ss / 8, true, true
+	case "ssd16":
+		return ss / 16, true, true
+	case "ssd32":
+		return ss / 32, true, true
+	case "cd2":
+		return 10800000, false, true
+	case "cd4":
+		return 5400000, false, true
+	case "cd8":
+		return 2700000, false, true
+	case "3cd4":
+		return 16200000, false, true
+	case "3cd8":
+		return 8100000, false, true
+	case "5cd8":
+		return 13500000, false, true
+	case "7cd8":
+		return 18900000, false, true
+	}
+	return 0, false, false
+}
+
+// evalDMLCustomGeomEnvFast 在无map与无strings.Fields的快速环境中求值全部调整手柄与导引公式
+// 入参: env 目标几何求值环境指针, geom 自定义几何定义, w 图形宽度(EMU), h 图形高度(EMU)
+func evalDMLCustomGeomEnvFast(env *dmlGeomEnv, geom dmlCustomGeom, w, h float64) {
+	env.init(w, h)
+	for _, g := range geom.AvLst {
+		if g.Name != "" {
+			val, emu := env.evalFormulaAndUnit(g.Formula)
+			env.set(g.Name, val, emu)
+		}
+	}
+	for _, g := range geom.GdLst {
+		if g.Name != "" {
+			val, emu := env.evalFormulaAndUnit(g.Formula)
+			env.set(g.Name, val, emu)
+		}
+	}
+}
+
 // evalDMLGeomFormula 按ECMA-376公式指令求值单个指引表达式并拦截NaN/Inf溢出结果
 // 入参: fmla ECMA-376几何公式表达式, env 几何变量求值环境
 // 返回: float64 公式计算结果（非有限结果归零）
 func evalDMLGeomFormula(fmla string, env map[string]float64) float64 {
-	fields := strings.Fields(fmla)
-	if len(fields) == 0 {
+	toks, cnt := dmlSplitFormulaTokens(fmla)
+	if cnt == 0 {
 		return 0
 	}
-	op := fields[0]
+	op := toks[0]
 	arg := func(i int) float64 {
-		if i < len(fields) {
-			return evalDMLGeomArg(fields[i], env)
+		if i < cnt {
+			return evalDMLGeomArg(toks[i], env)
 		}
 		return 0
 	}
@@ -6955,6 +7102,8 @@ func evalDMLCustomGeomEnv(geom dmlCustomGeom, w, h float64) map[string]float64 {
 // 入参: geom 自定义几何定义, w 图形宽度(EMU), h 图形高度(EMU)
 // 返回: map[string]float64 求值后的几何变量映射表, map[string]bool 形状级EMU导引标识映射表
 func evalDMLCustomGeomEnvWithUnit(geom dmlCustomGeom, w, h float64) (map[string]float64, map[string]bool) {
+	var fast dmlGeomEnv
+	evalDMLCustomGeomEnvFast(&fast, geom, w, h)
 	env := initDMLGeomEnv(w, h)
 	isShapeEMU := map[string]bool{
 		"w": true, "h": true, "r": true, "b": true, "hc": true, "vc": true,
@@ -6962,91 +7111,9 @@ func evalDMLCustomGeomEnvWithUnit(geom dmlCustomGeom, w, h float64) (map[string]
 		"hd2": true, "hd3": true, "hd4": true, "hd5": true, "hd6": true, "hd8": true, "hd10": true, "hd12": true,
 		"ss": true, "ls": true, "ssd2": true, "ssd4": true, "ssd6": true, "ssd8": true, "ssd16": true, "ssd32": true,
 	}
-	formulaUsesShapeEMU := func(fmla string) bool {
-		fields := strings.Fields(fmla)
-		if len(fields) == 0 {
-			return false
-		}
-		tok := func(i int) bool {
-			if i >= len(fields) {
-				return false
-			}
-			return isShapeEMU[fields[i]]
-		}
-		argVal := func(i int) float64 {
-			if i >= len(fields) {
-				return 0
-			}
-			return evalDMLGeomArg(fields[i], env)
-		}
-		switch fields[0] {
-		case "at2":
-			return false
-		case "sin", "cos", "tan", "cat2", "sat2":
-			return tok(1)
-		case "?:":
-			if argVal(1) > 0 {
-				return tok(2)
-			}
-			return tok(3)
-		case "min":
-			if argVal(1) <= argVal(2) {
-				return tok(1)
-			}
-			return tok(2)
-		case "max":
-			if argVal(1) >= argVal(2) {
-				return tok(1)
-			}
-			return tok(2)
-		case "pin":
-			x, y, z := argVal(1), argVal(2), argVal(3)
-			if y < x {
-				return tok(1)
-			}
-			if y > z {
-				return tok(3)
-			}
-			return tok(2)
-		case "*/":
-			numEMU := 0
-			if tok(1) {
-				numEMU++
-			}
-			if tok(2) {
-				numEMU++
-			}
-			denEMU := 0
-			if tok(3) {
-				denEMU++
-			}
-			return numEMU > denEMU
-		case "+/":
-			return (tok(1) || tok(2)) && !tok(3)
-		default:
-			for i := 0; i < len(fields); i++ {
-				if isShapeEMU[fields[i]] {
-					return true
-				}
-			}
-			return false
-		}
-	}
-	for _, g := range geom.AvLst {
-		if g.Name != "" {
-			val := evalDMLGeomFormula(g.Formula, env)
-			emu := formulaUsesShapeEMU(g.Formula)
-			env[g.Name] = val
-			isShapeEMU[g.Name] = emu
-		}
-	}
-	for _, g := range geom.GdLst {
-		if g.Name != "" {
-			val := evalDMLGeomFormula(g.Formula, env)
-			emu := formulaUsesShapeEMU(g.Formula)
-			env[g.Name] = val
-			isShapeEMU[g.Name] = emu
-		}
+	for _, gv := range fast.vars {
+		env[gv.name] = gv.val
+		isShapeEMU[gv.name] = gv.shapeEMU
 	}
 	return env, isShapeEMU
 }
@@ -7059,7 +7126,8 @@ func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPar
 		return nil
 	}
 	wEMU, hEMU := w*emuPerPt, h*emuPerPt
-	baseEnv, isShapeEMU := evalDMLCustomGeomEnvWithUnit(geom, wEMU, hEMU)
+	var baseEnv dmlGeomEnv
+	evalDMLCustomGeomEnvFast(&baseEnv, geom, wEMU, hEMU)
 	const angScale = math.Pi / 10800000.0
 	const invEMU = 1.0 / emuPerPt
 	parts := make([]dmlGeomPathPart, 0, len(geom.Paths))
@@ -7085,22 +7153,14 @@ func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPar
 			if s == "" {
 				return 0
 			}
+			v, isEMU, found := baseEnv.evalArg(s)
 			var res float64
-			if v, ok := baseEnv[s]; ok {
-				if isShapeEMU[s] {
-					res = v * invEMU
-				} else if isX {
-					res = v * sx
-				} else {
-					res = v * sy
-				}
+			if found && isEMU {
+				res = v * invEMU
+			} else if isX {
+				res = v * sx
 			} else {
-				v := evalDMLGeomArg(s, baseEnv)
-				if isX {
-					res = v * sx
-				} else {
-					res = v * sy
-				}
+				res = v * sy
 			}
 			if !isFiniteFloat(res) {
 				return 0
@@ -7155,8 +7215,10 @@ func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPar
 			case dmlCmdArcTo:
 				rx := math.Abs(evalCoord(cmd.WR, true))
 				ry := math.Abs(evalCoord(cmd.HR, false))
-				stRad := evalDMLGeomArg(cmd.StAng, baseEnv) * angScale
-				swRad := evalDMLGeomArg(cmd.SwAng, baseEnv) * angScale
+				stVal, _, _ := baseEnv.evalArg(strings.TrimSpace(cmd.StAng))
+				swVal, _, _ := baseEnv.evalArg(strings.TrimSpace(cmd.SwAng))
+				stRad := stVal * angScale
+				swRad := swVal * angScale
 				if isFiniteFloat(rx) && isFiniteFloat(ry) && isFiniteFloat(stRad) && isFiniteFloat(swRad) && rx > 0 && ry > 0 && math.Abs(swRad) > 1e-9 {
 					effVisSw := normalizeEllipseSweepRad(swRad)
 					stParam := dmlVisualToParamAngle(stRad, rx, ry)
@@ -8877,22 +8939,23 @@ func (g *dmlCustomGeom) textRect(w, h float64) (gfxgo.Rect, bool) {
 		return gfxgo.Rect{}, false
 	}
 	wEMU, hEMU := w*emuPerPt, h*emuPerPt
-	env := evalDMLCustomGeomEnv(*g, wEMU, hEMU)
+	var env dmlGeomEnv
+	evalDMLCustomGeomEnvFast(&env, *g, wEMU, hEMU)
 	l := 0.0
 	if g.TextRect.L != "" {
-		l = evalDMLGeomArg(g.TextRect.L, env)
+		l, _, _ = env.evalArg(strings.TrimSpace(g.TextRect.L))
 	}
 	t := 0.0
 	if g.TextRect.T != "" {
-		t = evalDMLGeomArg(g.TextRect.T, env)
+		t, _, _ = env.evalArg(strings.TrimSpace(g.TextRect.T))
 	}
 	r := wEMU
 	if g.TextRect.R != "" {
-		r = evalDMLGeomArg(g.TextRect.R, env)
+		r, _, _ = env.evalArg(strings.TrimSpace(g.TextRect.R))
 	}
 	b := hEMU
 	if g.TextRect.B != "" {
-		b = evalDMLGeomArg(g.TextRect.B, env)
+		b, _, _ = env.evalArg(strings.TrimSpace(g.TextRect.B))
 	}
 	l = emuToPt(l)
 	t = emuToPt(t)
@@ -8902,4 +8965,208 @@ func (g *dmlCustomGeom) textRect(w, h float64) (gfxgo.Rect, bool) {
 		return gfxgo.Rect{}, false
 	}
 	return gfxgo.Rect{Min: gfxgo.Pt(l, t), Max: gfxgo.Pt(r, b)}, true
+}
+
+// init 初始化零分配几何变量求值环境基础宽高
+// 入参: w 图形宽度, h 图形高度
+func (e *dmlGeomEnv) init(w, h float64) {
+	e.w = w
+	e.h = h
+	e.ss = math.Min(w, h)
+	e.ls = math.Max(w, h)
+	e.vars = e.inline[:0]
+	e.index = nil
+}
+
+// lookup 查询自定义变量或内置变量的值及形状EMU标记
+// 入参: tok 变量名
+// 返回: float64 变量值, bool 是否为形状级EMU, bool 是否存在
+func (e *dmlGeomEnv) lookup(tok string) (float64, bool, bool) {
+	if e.index != nil {
+		if i, ok := e.index[tok]; ok {
+			v := e.vars[i]
+			return v.val, v.shapeEMU, true
+		}
+	} else {
+		for i := len(e.vars) - 1; i >= 0; i-- {
+			if e.vars[i].name == tok {
+				return e.vars[i].val, e.vars[i].shapeEMU, true
+			}
+		}
+	}
+	return dmlLookupBuiltinGeomVar(tok, e.w, e.h, e.ss, e.ls)
+}
+
+// set 写入或覆盖自定义导引变量并在变量数较多时惰性启用哈希索引
+// 入参: name 变量名, val 变量值, shapeEMU 是否依赖形状级EMU单位
+func (e *dmlGeomEnv) set(name string, val float64, shapeEMU bool) {
+	if e.index != nil {
+		if i, ok := e.index[name]; ok {
+			e.vars[i].val = val
+			e.vars[i].shapeEMU = shapeEMU
+			return
+		}
+		e.index[name] = len(e.vars)
+		e.vars = append(e.vars, dmlGeomVar{name: name, val: val, shapeEMU: shapeEMU})
+		return
+	}
+	for i := range e.vars {
+		if e.vars[i].name == name {
+			e.vars[i].val = val
+			e.vars[i].shapeEMU = shapeEMU
+			return
+		}
+	}
+	e.vars = append(e.vars, dmlGeomVar{name: name, val: val, shapeEMU: shapeEMU})
+	if len(e.vars) >= 24 {
+		e.index = make(map[string]int, len(e.vars)*2)
+		for i := range e.vars {
+			e.index[e.vars[i].name] = i
+		}
+	}
+}
+
+// evalArg 从快速几何环境或数字字面量求值单个操作数
+// 入参: tok 操作数字符串
+// 返回: float64 求值结果, bool 是否来自形状级EMU变量, bool 是否命中环境符号
+func (e *dmlGeomEnv) evalArg(tok string) (float64, bool, bool) {
+	if tok == "" {
+		return 0, false, false
+	}
+	if v, emu, ok := e.lookup(tok); ok {
+		if isFiniteFloat(v) {
+			return v, emu, true
+		}
+		return 0, emu, true
+	}
+	if v, err := strconv.ParseFloat(tok, 64); err == nil && isFiniteFloat(v) {
+		return v, false, false
+	}
+	return 0, false, false
+}
+
+// evalFormulaAndUnit 单遍零分配求值单个ECMA-376公式指令并同步返回是否依赖形状级EMU单位
+// 入参: fmla 公式字符串
+// 返回: float64 公式计算结果, bool 是否为形状级EMU单位
+func (e *dmlGeomEnv) evalFormulaAndUnit(fmla string) (float64, bool) {
+	toks, cnt := dmlSplitFormulaTokens(fmla)
+	if cnt == 0 {
+		return 0, false
+	}
+	var a1, a2, a3 float64
+	var e1, e2, e3 bool
+	if cnt > 1 {
+		a1, e1, _ = e.evalArg(toks[1])
+	}
+	if cnt > 2 {
+		a2, e2, _ = e.evalArg(toks[2])
+	}
+	if cnt > 3 {
+		a3, e3, _ = e.evalArg(toks[3])
+	}
+	const angScale = math.Pi / 10800000.0
+	var res float64
+	var isEMU bool
+	switch toks[0] {
+	case "val":
+		res = a1
+		isEMU = e1
+	case "*/":
+		numEMU := 0
+		if e1 {
+			numEMU++
+		}
+		if e2 {
+			numEMU++
+		}
+		denEMU := 0
+		if e3 {
+			denEMU++
+		}
+		isEMU = numEMU > denEMU
+		if a3 == 0 {
+			return 0, isEMU
+		}
+		res = (a1 * a2) / a3
+	case "+-":
+		res = a1 + a2 - a3
+		isEMU = e1 || e2 || e3
+	case "+/":
+		isEMU = (e1 || e2) && !e3
+		if a3 == 0 {
+			return 0, isEMU
+		}
+		res = (a1 + a2) / a3
+	case "?:":
+		if a1 > 0 {
+			res = a2
+			isEMU = e2
+		} else {
+			res = a3
+			isEMU = e3
+		}
+	case "abs":
+		res = math.Abs(a1)
+		isEMU = e1
+	case "min":
+		if a1 <= a2 {
+			res = a1
+			isEMU = e1
+		} else {
+			res = a2
+			isEMU = e2
+		}
+	case "max":
+		if a1 >= a2 {
+			res = a1
+			isEMU = e1
+		} else {
+			res = a2
+			isEMU = e2
+		}
+	case "sin":
+		res = a1 * math.Sin(a2*angScale)
+		isEMU = e1
+	case "cos":
+		res = a1 * math.Cos(a2*angScale)
+		isEMU = e1
+	case "tan":
+		res = a1 * math.Tan(a2*angScale)
+		isEMU = e1
+	case "at2":
+		res = math.Atan2(a2, a1) / angScale
+		isEMU = false
+	case "cat2":
+		res = a1 * math.Cos(math.Atan2(a3, a2))
+		isEMU = e1
+	case "sat2":
+		res = a1 * math.Sin(math.Atan2(a3, a2))
+		isEMU = e1
+	case "sqrt":
+		isEMU = e1
+		if a1 <= 0 {
+			return 0, isEMU
+		}
+		res = math.Sqrt(a1)
+	case "mod":
+		res = math.Sqrt(a1*a1 + a2*a2 + a3*a3)
+		isEMU = e1 || e2 || e3
+	case "pin":
+		if a2 < a1 {
+			res = a1
+			isEMU = e1
+		} else if a2 > a3 {
+			res = a3
+			isEMU = e3
+		} else {
+			res = a2
+			isEMU = e2
+		}
+	default:
+		res, isEMU, _ = e.evalArg(toks[0])
+	}
+	if !isFiniteFloat(res) {
+		return 0, isEMU
+	}
+	return res, isEMU
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -153,6 +153,16 @@ type SlideTimeline struct {
 	TimingRoot       *SlideTimeNode
 	TotalSteps       int
 	InitialHiddenIDs []string
+	sortedMainOrder  []int
+	sortedTrackCount int
+}
+
+// timelineEvalCache 保存单张幻灯片跨帧复用的预排序轨道、目标锚点键与初始隐藏集合
+type timelineEvalCache struct {
+	anchorBounds  map[string]gfxgo.Rect
+	orderedMain   []int
+	trackKeys     [][]string
+	initialHidden []string
 }
 
 // timelineTargetState 保存时间轴求值期间单个目标锚点的瞬时可见性、几何变换、颜色与裁剪状态
@@ -775,10 +785,121 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 		}
 		tl.TotalSteps = maxStep
 	}
+	tl.sortedMainOrder = timelineComputeSortedMainOrder(tl.Tracks)
+	tl.sortedTrackCount = len(tl.Tracks)
 	return tl
 }
 
-// timelineExpandBuildSteps 根据已编译时间轴将单帧基础场景按步进展开为多帧静态场景（未受动画影响的静止图元跨帧共享不可变内容防OOM）
+// timelineComputeSortedMainOrder 按(ClickStep,StartOffsetMs)稳定预排序全部主时间轴轨道下标
+// 入参: tracks 已编译轨道切片
+// 返回: []int 排序后的主时间轴轨道下标切片
+func timelineComputeSortedMainOrder(tracks []SlideTimelineTrack) []int {
+	ordered := make([]int, 0, len(tracks))
+	for ti, tr := range tracks {
+		if tr.ClickStep >= 0 {
+			ordered = append(ordered, ti)
+		}
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := tracks[ordered[i]], tracks[ordered[j]]
+		if a.ClickStep != b.ClickStep {
+			return a.ClickStep < b.ClickStep
+		}
+		sa, sb := a.StartOffsetMs, b.StartOffsetMs
+		if !isFiniteFloat(sa) || sa < 0 {
+			sa = 0
+		}
+		if !isFiniteFloat(sb) || sb < 0 {
+			sb = 0
+		}
+		return sa < sb
+	})
+	return ordered
+}
+
+// timelineResolveSortedMainOrder 复用或按需重建按(ClickStep,StartOffsetMs)排序的主时间轴轨道下标列表
+// 入参: tl 已编译时间轴
+// 返回: []int 有序主时间轴轨道下标切片
+func timelineResolveSortedMainOrder(tl *SlideTimeline) []int {
+	if tl == nil {
+		return nil
+	}
+	if tl.sortedTrackCount == len(tl.Tracks) && tl.sortedMainOrder != nil {
+		valid := true
+		prevStep := -1
+		prevOff := -1.0
+		for _, idx := range tl.sortedMainOrder {
+			if idx < 0 || idx >= len(tl.Tracks) {
+				valid = false
+				break
+			}
+			tr := tl.Tracks[idx]
+			if tr.ClickStep < 0 {
+				valid = false
+				break
+			}
+			off := tr.StartOffsetMs
+			if !isFiniteFloat(off) || off < 0 {
+				off = 0
+			}
+			if tr.ClickStep < prevStep || (tr.ClickStep == prevStep && off < prevOff) {
+				valid = false
+				break
+			}
+			prevStep, prevOff = tr.ClickStep, off
+		}
+		if valid {
+			return tl.sortedMainOrder
+		}
+	}
+	return timelineComputeSortedMainOrder(tl.Tracks)
+}
+
+// timelineBuildEvalCache 为多帧序列求值预建锚点包围盒、预排序主轨道、目标键切片与有效初始隐藏列表
+// 入参: baseScene 基础静态页面场景, tl 已编译时间轴
+// 返回: *timelineEvalCache 可跨帧复用的求值缓存
+func timelineBuildEvalCache(baseScene *PageScene, tl *SlideTimeline) *timelineEvalCache {
+	if baseScene == nil || tl == nil {
+		return nil
+	}
+	anchorBounds := timelineCollectAnchorBounds(baseScene.Elements)
+	orderedMain := timelineResolveSortedMainOrder(tl)
+	trackKeys := make([][]string, len(tl.Tracks))
+	mainEntrKeys := make(map[string]bool)
+	trigEntrKeys := make(map[string]bool)
+	for ti, tr := range tl.Tracks {
+		keys := timelineResolveTrackTargets(tr, anchorBounds)
+		trackKeys[ti] = keys
+		if tr.EffectClass != "entr" {
+			continue
+		}
+		targetSet := trigEntrKeys
+		if tr.ClickStep >= 0 {
+			targetSet = mainEntrKeys
+		}
+		for _, k := range keys {
+			targetSet[k] = true
+		}
+	}
+	var initialHidden []string
+	if len(tl.InitialHiddenIDs) > 0 {
+		initialHidden = make([]string, 0, len(tl.InitialHiddenIDs))
+		for _, hiddenKey := range tl.InitialHiddenIDs {
+			if trigEntrKeys[hiddenKey] && !mainEntrKeys[hiddenKey] {
+				continue
+			}
+			initialHidden = append(initialHidden, hiddenKey)
+		}
+	}
+	return &timelineEvalCache{
+		anchorBounds:  anchorBounds,
+		orderedMain:   orderedMain,
+		trackKeys:     trackKeys,
+		initialHidden: initialHidden,
+	}
+}
+
+// timelineExpandBuildSteps 根据已编译时间轴将单帧基础场景按步进展开为多帧静态场景（跨帧复用预排序与锚点缓存防重复计算）
 // 入参: baseScene 基础静态页面场景, tl 已编译动态时间轴
 // 返回: []*PageScene 按步进终态展开的页面场景切片
 func timelineExpandBuildSteps(baseScene *PageScene, tl *SlideTimeline) []*PageScene {
@@ -803,14 +924,14 @@ func timelineExpandBuildSteps(baseScene *PageScene, tl *SlideTimeline) []*PageSc
 			stepDur[cs.Step] = cs.DurationMs
 		}
 	}
-	anchorBounds := timelineCollectAnchorBounds(baseScene.Elements)
+	evalCache := timelineBuildEvalCache(baseScene, tl)
 	frames := make([]*PageScene, 0, tl.TotalSteps+1)
 	for s := 0; s <= tl.TotalSteps; s++ {
 		endMs := stepDur[s] + 1.0
 		if !isFiniteFloat(endMs) || endMs < 1.0 {
 			endMs = 1.0
 		}
-		frame := timelineEvaluateSlideAt(baseScene, tl, s, endMs, true, anchorBounds)
+		frame := timelineEvaluateSlideAt(baseScene, tl, s, endMs, true, evalCache)
 		frames = append(frames, frame)
 	}
 	return frames
@@ -823,10 +944,10 @@ func EvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, elapsedM
 	return timelineEvaluateSlideAt(baseScene, tl, step, elapsedMs, false, nil)
 }
 
-// timelineEvaluateSlideAt 在给定步进与毫秒时刻求值页面瞬时场景，支持共享不可变静止图元并正确换算嵌套组内局部动画矩阵
-// 入参: baseScene 基础静态页面场景, tl 已编译时间轴, step 目标步进, elapsedMs 步内毫秒数, shareImmutable 为true时复用未改动静态图元, preBounds 可选预计算锚点包围盒
+// timelineEvaluateSlideAt 在给定步进与毫秒时刻求值页面瞬时场景，支持共享不可变静止图元并复用预排序轨道与锚点缓存
+// 入参: baseScene 基础静态页面场景, tl 已编译时间轴, step 目标步进, elapsedMs 步内毫秒数, shareImmutable 为true时复用未改动静态图元, evalCache 可选跨帧求值缓存
 // 返回: *PageScene 求值后的页面场景
-func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, elapsedMs float64, shareImmutable bool, preBounds map[string]gfxgo.Rect) *PageScene {
+func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, elapsedMs float64, shareImmutable bool, evalCache *timelineEvalCache) *PageScene {
 	if baseScene == nil {
 		return nil
 	}
@@ -858,10 +979,10 @@ func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, 
 	if !isFiniteFloat(pageH) || pageH <= 0 {
 		pageH = 540
 	}
-	anchorBounds := preBounds
-	if anchorBounds == nil {
-		anchorBounds = timelineCollectAnchorBounds(baseScene.Elements)
+	if evalCache == nil {
+		evalCache = timelineBuildEvalCache(baseScene, tl)
 	}
+	anchorBounds := evalCache.anchorBounds
 	states := make(map[string]*timelineTargetState, len(anchorBounds)+len(tl.Tracks))
 	getState := func(key string) *timelineTargetState {
 		st, ok := states[key]
@@ -880,55 +1001,21 @@ func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, 
 		}
 		return st
 	}
-	mainEntrKeys := make(map[string]bool)
-	trigEntrKeys := make(map[string]bool)
-	for _, tr := range tl.Tracks {
-		if tr.EffectClass != "entr" {
-			continue
-		}
-		targetSet := trigEntrKeys
-		if tr.ClickStep >= 0 {
-			targetSet = mainEntrKeys
-		}
-		for _, k := range timelineResolveTrackTargets(tr, anchorBounds) {
-			targetSet[k] = true
-		}
-	}
-	for _, hiddenKey := range tl.InitialHiddenIDs {
-		if trigEntrKeys[hiddenKey] && !mainEntrKeys[hiddenKey] {
-			continue
-		}
+	for _, hiddenKey := range evalCache.initialHidden {
 		st := getState(hiddenKey)
 		st.visible = false
 	}
-	orderedTracks := make([]int, 0, len(tl.Tracks))
-	for ti, tr := range tl.Tracks {
-		if tr.ClickStep >= 0 && tr.ClickStep <= step {
-			orderedTracks = append(orderedTracks, ti)
-		}
-	}
-	sort.SliceStable(orderedTracks, func(i, j int) bool {
-		a, b := tl.Tracks[orderedTracks[i]], tl.Tracks[orderedTracks[j]]
-		if a.ClickStep != b.ClickStep {
-			return a.ClickStep < b.ClickStep
-		}
-		sa, sb := a.StartOffsetMs, b.StartOffsetMs
-		if !isFiniteFloat(sa) || sa < 0 {
-			sa = 0
-		}
-		if !isFiniteFloat(sb) || sb < 0 {
-			sb = 0
-		}
-		return sa < sb
-	})
-	for _, ti := range orderedTracks {
+	for _, ti := range evalCache.orderedMain {
 		tr := tl.Tracks[ti]
-		keys := timelineResolveTrackTargets(tr, anchorBounds)
+		if tr.ClickStep > step {
+			break
+		}
+		keys := evalCache.trackKeys[ti]
 		for _, key := range keys {
 			st := getState(key)
 			if tr.ClickStep < step {
 				timelineApplyTrackState(st, tr, 1.0, true, pageW, pageH)
-			} else if tr.ClickStep == step {
+			} else {
 				startOff := tr.StartOffsetMs
 				if !isFiniteFloat(startOff) || startOff < 0 {
 					startOff = 0

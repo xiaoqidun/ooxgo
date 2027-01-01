@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -464,6 +464,26 @@ func (f *Face) HasActiveGSUBForLang(script, lang string, featureTags ...string) 
 	return f.shaping.hasActiveGSUBForLang(script, lang, f.varCoords, featureTags...)
 }
 
+// IsGIDAffectedByGSUBForLang 精确判断单个字形是否在指定脚本、语言与特征集合的活跃GSUB首字形覆盖集中
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, gid 字形编号, featureTags 特征标签列表
+// 返回: bool 该字形是否可能触发GSUB替换
+func (f *Face) IsGIDAffectedByGSUBForLang(script, lang string, gid uint16, featureTags ...string) bool {
+	if f == nil || f.shaping == nil {
+		return false
+	}
+	return f.shaping.isGIDAffectedByGSUBForLang(script, lang, f.varCoords, gid, featureTags...)
+}
+
+// IsAnyGIDAffectedByGSUBForLang 精确判断字形序列中是否有任意字形可能触发指定脚本、语言与特征集合的活跃GSUB查找表
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号切片, featureTags 特征标签列表
+// 返回: bool 序列是否可能发生GSUB替换
+func (f *Face) IsAnyGIDAffectedByGSUBForLang(script, lang string, gids []uint16, featureTags ...string) bool {
+	if f == nil || f.shaping == nil {
+		return false
+	}
+	return f.shaping.isAnyGIDAffectedByGSUBForLang(script, lang, f.varCoords, gids, featureTags...)
+}
+
 // HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表（轻量头扫描不触发子表全量解析，自动感知FeatureVariations）
 // 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, enableKern 是否启用字偶距定位
 // 返回: bool 是否存在可触发的GPOS或kern定位表
@@ -770,6 +790,16 @@ func (f *Face) ColorGlyphWithPalette(gid uint16, paletteIndex int) ([]ColorGlyph
 		return nil, false
 	}
 	return f.color.layersWithOptions(gid, paletteIndex, f.varCoords)
+}
+
+// ColorGlyphWithOptions 按调色板索引与最大图层限额返回COLR彩色字形矢量图层列表（maxLayers为0默认2048，负值不限）
+// 入参: gid 字形编号, paletteIndex CPAL调色板索引, maxLayers COLR v1最大展开图层数
+// 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否为COLR彩色字形
+func (f *Face) ColorGlyphWithOptions(gid uint16, paletteIndex, maxLayers int) ([]ColorGlyphLayer, bool) {
+	if f == nil || f.color == nil {
+		return nil, false
+	}
+	return f.color.layersWithOptionsAndLimit(gid, paletteIndex, f.varCoords, maxLayers)
 }
 
 // ColorGlyphBitmap 按目标像素字号ppem返回CBDT/CBLC、sbix或SVG彩色字形载荷与格式名

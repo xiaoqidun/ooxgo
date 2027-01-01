@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -2399,7 +2399,35 @@ func parseVMLPair(s string) (float64, float64, bool) {
 	return x, y, ok
 }
 
-// parseVMLStyle 解析VML CSS style字符串为结构化vmlStyle
+// vmlLowerASCIIFast 若字符串不含ASCII大写字母则零分配原样返回，否则转为小写ASCII
+// 入参: s 输入字符串
+// 返回: string 小写ASCII字符串
+func vmlLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+// vmlFirstToken 提取字符串首个空白分隔词元且零切片分配
+// 入参: s 输入字符串
+// 返回: string 首个非空词元
+func vmlFirstToken(s string) string {
+	n := len(s)
+	i := 0
+	for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	st := i
+	for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+		i++
+	}
+	return s[st:i]
+}
+
+// parseVMLStyle 解析VML CSS style字符串为结构化vmlStyle（无Split零切片分配）
 // 入参: raw 原始CSS style属性字符串
 // 返回: vmlStyle 解析后的结构化样式
 func parseVMLStyle(raw string) vmlStyle {
@@ -2407,19 +2435,28 @@ func parseVMLStyle(raw string) vmlStyle {
 	if raw == "" {
 		return st
 	}
-	for _, decl := range strings.Split(raw, ";") {
+	rest := raw
+	for len(rest) > 0 {
+		var decl string
+		if semi := strings.IndexByte(rest, ';'); semi >= 0 {
+			decl = rest[:semi]
+			rest = rest[semi+1:]
+		} else {
+			decl = rest
+			rest = ""
+		}
 		colon := strings.IndexByte(decl, ':')
 		if colon <= 0 {
 			continue
 		}
-		k := strings.ToLower(strings.TrimSpace(decl[:colon]))
+		k := vmlLowerASCIIFast(strings.TrimSpace(decl[:colon]))
 		v := strings.TrimSpace(decl[colon+1:])
 		if v == "" {
 			continue
 		}
 		switch k {
 		case "position":
-			st.Position = strings.ToLower(v)
+			st.Position = vmlLowerASCIIFast(v)
 		case "left":
 			if f, hasU, ok := parseVMLLength(v); ok {
 				st.Left = f
@@ -2461,12 +2498,13 @@ func parseVMLStyle(raw string) vmlStyle {
 				st.Rotation = a
 			}
 		case "flip":
-			low := strings.ToLower(v)
-			if strings.ContainsRune(low, 'x') {
-				st.FlipX = true
-			}
-			if strings.ContainsRune(low, 'y') {
-				st.FlipY = true
+			for i := 0; i < len(v); i++ {
+				switch v[i] {
+				case 'x', 'X':
+					st.FlipX = true
+				case 'y', 'Y':
+					st.FlipY = true
+				}
 			}
 		case "z-index":
 			if zi, err := strconv.Atoi(v); err == nil {
@@ -2474,21 +2512,21 @@ func parseVMLStyle(raw string) vmlStyle {
 				st.HasZIndex = true
 			}
 		case "visibility":
-			if strings.EqualFold(v, "hidden") {
+			if equalFoldASCII(v, "hidden") {
 				st.Hidden = true
 			}
 		case "display":
-			if strings.EqualFold(v, "none") {
+			if equalFoldASCII(v, "none") {
 				st.Hidden = true
 			}
 		case "mso-position-horizontal":
-			st.HorizAlign = strings.ToLower(v)
+			st.HorizAlign = vmlLowerASCIIFast(v)
 		case "mso-position-vertical":
-			st.VertAlign = strings.ToLower(v)
+			st.VertAlign = vmlLowerASCIIFast(v)
 		case "mso-position-horizontal-relative":
-			st.HorizRel = strings.ToLower(v)
+			st.HorizRel = vmlLowerASCIIFast(v)
 		case "mso-position-vertical-relative":
-			st.VertRel = strings.ToLower(v)
+			st.VertRel = vmlLowerASCIIFast(v)
 		case "mso-wrap-distance-left":
 			if f, _, ok := parseVMLLength(v); ok {
 				st.WrapDistLeft = f
@@ -2523,36 +2561,50 @@ func parseVMLStyle(raw string) vmlStyle {
 // 返回: gfxgo.Color 解析后的非预乘颜色, bool 是否解析成功
 func parseVMLColor(raw string, opacity float64) (gfxgo.Color, bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.EqualFold(s, "none") || strings.EqualFold(s, "transparent") {
+	if s == "" || equalFoldASCII(s, "none") || equalFoldASCII(s, "transparent") {
 		return gfxgo.Color{}, false
 	}
 	if idx := strings.IndexByte(s, '['); idx > 0 {
 		s = strings.TrimSpace(s[:idx])
 	}
-	low := strings.ToLower(s)
+	low := vmlLowerASCIIFast(s)
 	var base gfxgo.Color
 	found := false
 	if strings.HasPrefix(low, "#") {
 		hex := low[1:]
 		if len(hex) == 3 {
-			hex = string([]byte{hex[0], hex[0], hex[1], hex[1], hex[2], hex[2]})
-		}
-		if c, ok := parseHexRGB(hex); ok {
+			var h6 [6]byte
+			h6[0], h6[1] = hex[0], hex[0]
+			h6[2], h6[3] = hex[1], hex[1]
+			h6[4], h6[5] = hex[2], hex[2]
+			if c, ok := parseHexRGB(string(h6[:])); ok {
+				base, found = c, true
+			}
+		} else if c, ok := parseHexRGB(hex); ok {
 			base, found = c, true
 		}
 	} else if strings.HasPrefix(low, "rgb(") && strings.HasSuffix(low, ")") {
-		parts := strings.Split(low[4:len(low)-1], ",")
-		if len(parts) >= 3 {
-			r, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
-			g, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
-			b, err3 := strconv.Atoi(strings.TrimSpace(parts[2]))
-			if err1 == nil && err2 == nil && err3 == nil {
-				base = rgb8Color(uint8(max(0, min(255, r))), uint8(max(0, min(255, g))), uint8(max(0, min(255, b))))
-				found = true
+		inner := low[4 : len(low)-1]
+		c1 := strings.IndexByte(inner, ',')
+		if c1 > 0 {
+			rest1 := inner[c1+1:]
+			c2 := strings.IndexByte(rest1, ',')
+			if c2 > 0 {
+				p3 := rest1[c2+1:]
+				if c3 := strings.IndexByte(p3, ','); c3 >= 0 {
+					p3 = p3[:c3]
+				}
+				r, err1 := strconv.Atoi(strings.TrimSpace(inner[:c1]))
+				g, err2 := strconv.Atoi(strings.TrimSpace(rest1[:c2]))
+				b, err3 := strconv.Atoi(strings.TrimSpace(p3))
+				if err1 == nil && err2 == nil && err3 == nil {
+					base = rgb8Color(uint8(max(0, min(255, r))), uint8(max(0, min(255, g))), uint8(max(0, min(255, b))))
+					found = true
+				}
 			}
 		}
 	} else {
-		first := strings.Fields(low)[0]
+		first := vmlFirstToken(low)
 		if rgb, ok := dmlPresetColors[first]; ok {
 			base, found = rgb8Color(rgb[0], rgb[1], rgb[2]), true
 		} else if rgb, ok := dmlSystemColors[first]; ok {
@@ -2619,13 +2671,26 @@ func evalVMLFormulas(formulas []vmlFormula, adjStr string, coordW, coordH, wPt, 
 	if !isFiniteFloat(hPt) {
 		hPt = 0
 	}
-	var adj []float64
+	var adjBuf [16]float64
+	adj := adjBuf[:0]
 	if adjStr != "" {
-		for _, tok := range strings.Split(adjStr, ",") {
+		rest := adjStr
+		for {
+			var tok string
+			comma := strings.IndexByte(rest, ',')
+			if comma >= 0 {
+				tok = rest[:comma]
+				rest = rest[comma+1:]
+			} else {
+				tok = rest
+			}
 			if v, err := strconv.ParseFloat(strings.TrimSpace(tok), 64); err == nil && isFiniteFloat(v) {
 				adj = append(adj, v)
 			} else {
 				adj = append(adj, 0)
+			}
+			if comma < 0 {
+				break
 			}
 		}
 	}
@@ -2675,20 +2740,20 @@ func evalVMLFormulas(formulas []vmlFormula, adjStr string, coordW, coordH, wPt, 
 		return v
 	}
 	for i, f := range formulas {
-		fields := strings.Fields(f.Eqn)
-		if len(fields) == 0 {
+		toks, cnt := dmlSplitFormulaTokens(f.Eqn)
+		if cnt == 0 {
 			continue
 		}
-		op := fields[0]
+		op := toks[0]
 		var p1, p2, p3 float64
-		if len(fields) > 1 {
-			p1 = resolveArg(fields[1])
+		if cnt > 1 {
+			p1 = resolveArg(toks[1])
 		}
-		if len(fields) > 2 {
-			p2 = resolveArg(fields[2])
+		if cnt > 2 {
+			p2 = resolveArg(toks[2])
 		}
-		if len(fields) > 3 {
-			p3 = resolveArg(fields[3])
+		if cnt > 3 {
+			p3 = resolveArg(toks[3])
 		}
 		switch op {
 		case "val":

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -888,22 +888,9 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 		}
 		return bestScale, bestRed
 	}
-	fitsHorz := func(ls []pptxVisualLine, th float64) bool {
-		if !wrap && colW > 4.0 {
-			for _, vl := range ls {
-				if vl.indent+vl.width+vl.indentRight > colW+0.5 {
-					return false
-				}
-			}
-		}
-		if numCol > 1 {
-			return pptxFitsColumns(ls, innerH, numCol)
-		}
-		return th <= innerH+0.5
-	}
 	baseParas := pptxBuildBaseParas(paras, fonts)
-	lines0, totalH0 := pptxLayoutParagraphsFromCache(paras, baseParas, 1.0, 0.0, colW, wrap, spcFirstLast, fonts)
-	if fitsHorz(lines0, totalH0) {
+	var scratch pptxAutofitMeasureScratch
+	if pptxMeasureParagraphsFitFromCache(paras, baseParas, 1.0, 0.0, colW, innerH, numCol, wrap, spcFirstLast, false, false, fonts, &scratch) {
 		return 1.0, 0.0
 	}
 	lo, hi := 0.02, 1.0
@@ -914,8 +901,7 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 		}
 		mid := 0.5 * (lo + hi)
 		red := math.Min(0.20, (1.0-mid)*0.20)
-		cl, ch := pptxLayoutParagraphsFromCache(paras, baseParas, mid, red, colW, wrap, spcFirstLast, fonts)
-		if fitsHorz(cl, ch) {
+		if pptxMeasureParagraphsFitFromCache(paras, baseParas, mid, red, colW, innerH, numCol, wrap, spcFirstLast, false, false, fonts, &scratch) {
 			bestScale, bestRed = mid, red
 			lo = mid
 		} else {

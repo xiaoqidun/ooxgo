@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 package ooxgo
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto"
@@ -26,6 +27,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -112,6 +114,11 @@ var (
 	openReaderSpillLimit    int64 = openReaderMemLimit
 	openReaderMaxMemBytes   int64 = openReaderMaxMemBytesDefault
 	openReaderMaxTotalBytes int64 = openReaderMaxTotalBytesDefault
+	openReaderBufWriterPool       = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, 64*1024)
+		},
+	}
 )
 
 // 编译期校验WordDocument、Workbook、Presentation与OPCPackage均实现io.WriterTo
@@ -1247,6 +1254,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	} else {
 		fonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
 	}
+	fonts.applyContainerLimits(cfg.limits)
 	cfg.sharedFonts = fonts
 	var provider documentProvider
 	switch format {
@@ -1379,13 +1387,36 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 	if maxMemBytes > 0 && (spillLimit <= 0 || maxMemBytes < spillLimit) {
 		spillLimit = maxMemBytes
 	}
+	if br, ok := r.(*bytes.Reader); ok && br != nil {
+		rem := int64(br.Len())
+		if maxTotalBytes > 0 && rem > maxTotalBytes {
+			return nil, fmt.Errorf("%w: reader input size exceeds limit %d", ErrLimitExceeded, maxTotalBytes)
+		}
+		if (spillLimit <= 0 || rem <= spillLimit) && (maxMemBytes <= 0 || rem <= maxMemBytes) {
+			pos := br.Size() - rem
+			var ra io.ReaderAt = br
+			if pos > 0 {
+				ra = io.NewSectionReader(br, pos, rem)
+			}
+			return OpenContext(ctx, ra, rem, opts...)
+		}
+	}
 	var memBuf bytes.Buffer
 	var tmpFile *os.File
+	var tmpBW *bufio.Writer
 	var tmpPath string
 	var totalSize int64
 	spillFailed := false
 	nextMemWarn := streamMemWarnLimit
+	releaseBW := func() {
+		if tmpBW != nil {
+			tmpBW.Reset(io.Discard)
+			openReaderBufWriterPool.Put(tmpBW)
+			tmpBW = nil
+		}
+	}
 	cleanupTmp := func() {
+		releaseBW()
 		if tmpFile != nil {
 			_ = tmpFile.Close()
 			tmpFile = nil
@@ -1423,8 +1454,10 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 					} else {
 						tmpFile = f
 						tmpPath = f.Name()
+						tmpBW = openReaderBufWriterPool.Get().(*bufio.Writer)
+						tmpBW.Reset(tmpFile)
 						if memBuf.Len() > 0 {
-							if _, werr := tmpFile.Write(memBuf.Bytes()); werr != nil {
+							if _, werr := tmpBW.Write(memBuf.Bytes()); werr != nil {
 								cleanupTmp()
 								return nil, werr
 							}
@@ -1433,8 +1466,8 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 					}
 				}
 			}
-			if tmpFile != nil {
-				if _, werr := tmpFile.Write(data); werr != nil {
+			if tmpBW != nil {
+				if _, werr := tmpBW.Write(data); werr != nil {
 					cleanupTmp()
 					return nil, werr
 				}
@@ -1466,6 +1499,13 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 		}
 	}
 	if tmpFile != nil {
+		if tmpBW != nil {
+			if err := tmpBW.Flush(); err != nil {
+				cleanupTmp()
+				return nil, err
+			}
+			releaseBW()
+		}
 		rd, err := OpenContext(ctx, tmpFile, totalSize, opts...)
 		if err != nil {
 			cleanupTmp()
@@ -1515,7 +1555,9 @@ func openStandaloneSlideProvider(pkg *opcPackage, cfg *readerConfig) documentPro
 		themeOverrides:   make(map[string]*pptxThemeStyle),
 		masters:          make(map[string]*pptxMaster),
 		layouts:          make(map[string]*pptxLayout),
-		slides:           make([]*pptxParsedSlide, 1),
+		slideCache:       make(map[int]*pptxParsedSlide),
+		bgCache:          make(map[pptxMasterBgCacheKey]*pptxCachedBgResult),
+		decorCache:       make(map[pptxDecorCacheKey]*pptxResolvedElement),
 		fontInitCatalog:  make(map[weak.Pointer[fontCatalog]]*pptxFontInitState),
 	}
 }
@@ -3930,6 +3972,67 @@ func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions
 	}
 	var matches []SearchMatch
 	nextIdx := 0
+	pageSpan := endPage - startPage
+	workers := min(runtime.GOMAXPROCS(0), pageSpan, 8)
+	if pageSpan >= 4 && workers >= 2 {
+		type pageSearchResult struct {
+			matches []SearchMatch
+			err     error
+		}
+		for batchStart := startPage; batchStart < endPage; batchStart += workers {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if opt.MaxMatches > 0 && len(matches) >= opt.MaxMatches {
+				break
+			}
+			batchEnd := min(batchStart+workers, endPage)
+			batchLen := batchEnd - batchStart
+			results := make([]pageSearchResult, batchLen)
+			var wg sync.WaitGroup
+			wg.Add(batchLen)
+			for i := 0; i < batchLen; i++ {
+				go func(slot, page int) {
+					defer wg.Done()
+					if err := ctx.Err(); err != nil {
+						results[slot].err = err
+						return
+					}
+					scene, serr := r.provider.pageScene(ctx, page, r.fonts)
+					if serr != nil {
+						results[slot].err = serr
+						return
+					}
+					localIdx := 0
+					var localMatches []SearchMatch
+					pageOpt := opt
+					if opt.MaxMatches > 0 {
+						pageOpt.MaxMatches = opt.MaxMatches - len(matches)
+					}
+					searchPageScene(scene, r.fonts, page, qRunes, re, pageOpt, &localIdx, &localMatches)
+					results[slot].matches = localMatches
+				}(i, batchStart+i)
+			}
+			wg.Wait()
+			for i := 0; i < batchLen; i++ {
+				if opt.MaxMatches > 0 && len(matches) >= opt.MaxMatches {
+					return matches, nil
+				}
+				if results[i].err != nil {
+					return nil, results[i].err
+				}
+				for _, m := range results[i].matches {
+					if opt.MaxMatches > 0 && len(matches) >= opt.MaxMatches {
+						return matches, nil
+					}
+					m.MatchIndex = nextIdx
+					nextIdx++
+					matches = append(matches, m)
+				}
+			}
+		}
+		return matches, nil
+	}
 	for page := startPage; page < endPage; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -4618,7 +4721,7 @@ func (r *Reader) wordLocked(ctx context.Context) (*WordDocument, error) {
 	return cloned, nil
 }
 
-// presentationLocked 在调用方已持有活跃读计数的前提下解析并返回Presentation模型，避免嵌套acquireRead被并发Close截断
+// presentationLocked 在调用方已持有活跃读计数的前提下解析并返回Presentation模型（启用WithZeroCopyReadOnly时复用共享只读滑片并避免冗余克隆），避免嵌套acquireRead被并发Close截断
 // 入参: ctx 取消上下文
 // 返回: *Presentation 结构化演示文稿模型, error 解析或取消错误
 func (r *Reader) presentationLocked(ctx context.Context) (*Presentation, error) {
@@ -4636,7 +4739,7 @@ func (r *Reader) presentationLocked(ctx context.Context) (*Presentation, error) 
 	if err != nil {
 		return nil, err
 	}
-	return prov.pptxBuildPresentationContext(ctx, props)
+	return prov.pptxBuildPresentationContextWithOpts(ctx, props, r.zeroCopyReadOnly)
 }
 
 // acquireRead 登记一次活跃读操作并在阅读器已关闭或未初始化时返回false

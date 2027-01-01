@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15452,6 +15452,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	wctx.slideIDByNorm = make(map[string]int64, len(p.Slides))
 	wctx.origSlideIDToFinal = make(map[int64]int64, len(p.Slides))
 	wctx.deadOrigSlideIDs = make(map[int64]bool)
+	fpCache := newPPTXMediaDigestCache()
 	slideNum := 0
 	for _, sl := range p.Slides {
 		if sl == nil {
@@ -15462,7 +15463,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		origSlide, hasOrigSlide := origMeta.slidesByNorm[normSrc]
 		canPassthrough := preserve && !notesMasterDirty && !(p.personalInfoStripped && len(sl.Comments) > 0) && sl.hasOrigSnap && normSrc != "" &&
 			p.srcPkg.hasPart(sl.srcPartPath) && !usedOrigSlideParts[normSrc] &&
-			pptxSlideFingerprint(sl) == sl.origSnap
+			pptxSlideFingerprintWithCache(sl, fpCache) == sl.origSnap
 		var slidePart string
 		var notesPart string
 		var prefID int64

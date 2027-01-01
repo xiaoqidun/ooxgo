@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -855,18 +855,17 @@ func applyAvarSegments(segs []avarSegment, coord float64) float64 {
 }
 
 // findCompositeMetricsGID 在TrueType复合字形组件链中查找带USE_MY_METRICS(0x0200)标志的最终度量来源字形编号
-// 入参: glyf glyf表原始字节, loca 字形偏移表, gid 复合字形编号, depth 当前递归深度
+// 入参: sf SFNT表视图, gid 复合字形编号, depth 当前递归深度
 // 返回: uint16 度量来源子组件字形编号, bool 是否存在带USE_MY_METRICS的子组件
-func findCompositeMetricsGID(glyf []byte, loca []uint32, gid uint16, depth int) (uint16, bool) {
-	if depth >= ttMaxDepth || int(gid)+1 >= len(loca) {
+func findCompositeMetricsGID(sf *sfntFace, gid uint16, depth int) (uint16, bool) {
+	if sf == nil || depth >= ttMaxDepth {
 		return 0, false
 	}
-	start := loca[gid]
-	end := loca[gid+1]
-	if end <= start || uint64(end) > uint64(len(glyf)) || end-start < 10 {
+	start, end, ok := sf.glyphRange(gid)
+	if !ok || end <= start || uint64(end) > uint64(len(sf.glyf)) || end-start < 10 {
 		return 0, false
 	}
-	raw := glyf[start:end]
+	raw := sf.glyf[start:end]
 	if int16(binary.BigEndian.Uint16(raw[0:2])) >= 0 {
 		return 0, false
 	}
@@ -893,7 +892,7 @@ func findCompositeMetricsGID(glyf []byte, loca []uint32, gid uint16, depth int) 
 		}
 		if flags&0x0200 != 0 {
 			if subGID != gid {
-				if deepGID, ok := findCompositeMetricsGID(glyf, loca, subGID, depth+1); ok {
+				if deepGID, ok := findCompositeMetricsGID(sf, subGID, depth+1); ok {
 					return deepGID, true
 				}
 			}
@@ -1314,6 +1313,37 @@ func (g *gvarTable) glyphLSBShift(glyf []byte, loca []uint32, gid uint16, coords
 	return lsbShift
 }
 
+// glyphLSBShiftSFNT 零分配直读原始loca表计算指定字形在当前归一化轴坐标下gvar左幽灵点水平偏移量
+// 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标
+// 返回: float64 左幽灵点phantom[0].x水平偏移量
+func (g *gvarTable) glyphLSBShiftSFNT(sf *sfntFace, gid uint16, coords []float64) float64 {
+	if g == nil || sf == nil || len(coords) == 0 {
+		return 0
+	}
+	start, end, ok := sf.glyphRange(gid)
+	if !ok || end <= start || uint64(end) > uint64(len(sf.glyf)) || end-start < 10 {
+		return 0
+	}
+	raw := sf.glyf[start:end]
+	nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+	var pointCount int
+	if nc > 0 {
+		if 10+nc*2 > len(raw) {
+			return 0
+		}
+		pointCount = int(binary.BigEndian.Uint16(raw[10+(nc-1)*2:])) + 1
+	} else if nc < 0 {
+		pointCount = sf.compositeComponentCount(gid)
+	} else {
+		return 0
+	}
+	_, lsbShift, _, ok := g.compositeDeltasRaw(gid, pointCount, coords)
+	if !ok {
+		return 0
+	}
+	return lsbShift
+}
+
 // normalizeCoords 按fvar范围钳制与avar分段映射将用户空间轴值集合转为[-1,1]归一化坐标切片
 // 入参: userAxes 轴标签到用户空间值的映射（如wght->700）
 // 返回: []float64 归一化轴坐标切片, bool 是否存在任一非零偏移
@@ -1386,11 +1416,13 @@ func (v *sfntVariation) advanceDelta(sf *sfntFace, gid uint16, coords []float64)
 // 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片, depth 当前递归深度
 // 返回: float64 设计单位水平前进宽度增量, bool 是否命中有效增量
 func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []float64, depth int) (float64, bool) {
-	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || depth >= ttMaxDepth || int(gid)+1 >= len(sf.loca) {
+	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || depth >= ttMaxDepth {
 		return 0, false
 	}
-	start := sf.loca[gid]
-	end := sf.loca[gid+1]
+	start, end, ok := sf.glyphRange(gid)
+	if !ok {
+		return 0, false
+	}
 	if end > start && uint64(end) <= uint64(len(sf.glyf)) && end-start >= 10 {
 		raw := sf.glyf[start:end]
 		nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
@@ -1404,7 +1436,7 @@ func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []fl
 			return 0, false
 		}
 		if nc < 0 {
-			if metricGID, hasUMM := findCompositeMetricsGID(sf.glyf, sf.loca, gid, depth); hasUMM && metricGID != gid {
+			if metricGID, hasUMM := findCompositeMetricsGID(sf, gid, depth); hasUMM && metricGID != gid {
 				subDelta, _ := v.advanceDeltaNoHVAR(sf, metricGID, coords, depth+1)
 				baseAdv, ok1 := sf.advance(gid)
 				subAdv, ok2 := sf.advance(metricGID)
@@ -1413,7 +1445,7 @@ func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []fl
 				}
 				return subDelta, true
 			}
-			compCnt := len(collectCompositeComponentGIDs(sf.glyf, sf.loca, gid))
+			compCnt := sf.compositeComponentCount(gid)
 			if _, d, ok := v.gvar.compositeDeltas(gid, compCnt, coords); ok {
 				return d, true
 			}
@@ -1453,7 +1485,7 @@ func (v *sfntVariation) lsbDeltaForGlyph(sf *sfntFace, gid uint16, coords []floa
 	if v.gvar == nil || sf == nil {
 		return 0, false
 	}
-	metricGID, hasUMM := findCompositeMetricsGID(sf.glyf, sf.loca, gid, 0)
+	metricGID, hasUMM := findCompositeMetricsGID(sf, gid, 0)
 	if !hasUMM || metricGID == gid {
 		return 0, false
 	}
@@ -1470,12 +1502,12 @@ func (v *sfntVariation) lsbDeltaForGlyph(sf *sfntFace, gid uint16, coords []floa
 // 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片
 // 返回: float64 设计单位左侧边距变化量
 func (v *sfntVariation) gvarGlyphLSBDelta(sf *sfntFace, gid uint16, coords []float64) float64 {
-	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || int(gid)+1 >= len(sf.loca) {
+	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || int(gid)+1 >= sf.locaCount {
 		return 0
 	}
 	origXMin, _, _, _, okOrig := sf.glyphBBox(gid)
 	if !okOrig {
-		return -math.Round(v.gvar.glyphLSBShift(sf.glyf, sf.loca, gid, coords))
+		return -math.Round(v.gvar.glyphLSBShiftSFNT(sf, gid, coords))
 	}
 	var budget ttBudget
 	pts, _, err := sf.decodeGlyphPoints(gid, [6]float64{1, 0, 0, 1, 0, 0}, 0, &budget, v, coords)

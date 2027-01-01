@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,7 +52,7 @@ const (
 	xlsxErrField              = "#FIELD!"
 	xlsxMaxRowIdx             = 1048575
 	xlsxMaxColIdx             = 16383
-	xlsxMaxEvalDepth          = 256
+	xlsxMaxEvalDepth          = 4096
 	xlsxMaxParseDepth         = 512
 	xlsxMaxASTWalkDepth       = 256
 	xlsxMaxArrayCells         = 16000000
@@ -4660,7 +4660,16 @@ func xlsxEvalDAGNode(we *xlsxFormulaEval, nd *xlsxDAGNode) xlsxFormulaValue {
 // 入参: ctx 取消上下文, ev 主公式求值器, sheets 工作表列表, date1904 是否启用1904日期历法, forceAll 是否强制全量重算
 // 返回: bool 是否已完成全部公式求值（false表示检测到动态引用需回退串行）, error 上下文取消错误
 func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, sheets []*Sheet, date1904, forceAll bool) (bool, error) {
-	var nodes []xlsxDAGNode
+	estNodes := 0
+	for _, s := range sheets {
+		if s != nil && s.hasFormula && len(s.Rows) > 0 {
+			estNodes += len(s.Rows) * 4
+		}
+	}
+	if estNodes > 1048576 {
+		estNodes = 1048576
+	}
+	nodes := make([]xlsxDAGNode, 0, estNodes)
 	fidx := make([]xlsxSheetFormulaIndex, len(sheets))
 	for si, s := range sheets {
 		ev.ensureSharedTemplates(si)
@@ -5251,7 +5260,7 @@ func xlsxCollectDAGDeps(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaIndex, node 
 		case xlsxExprRef:
 			if cur.sheetRef == "" && !strings.ContainsAny(cur.refText, "$:") {
 				if dn := ev.lookupDefinedName(cur.refText, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if activeNames[dn] || len(activeNames) >= xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); activeNames[dn] || (dLim > 0 && len(activeNames) >= dLim) {
 						return false
 					}
 					ast := ev.parseCached(dn.Formula)
@@ -5308,7 +5317,7 @@ func xlsxCollectDAGDeps(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaIndex, node 
 				return false
 			}
 			if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-				if activeNames[dn] || len(activeNames) >= xlsxMaxEvalDepth {
+				if dLim := ev.evalDepthLimit(); activeNames[dn] || (dLim > 0 && len(activeNames) >= dLim) {
 					return false
 				}
 				ast := ev.parseCached(dn.Formula)
@@ -5323,7 +5332,7 @@ func xlsxCollectDAGDeps(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaIndex, node 
 			if dotIdx := strings.IndexByte(cur.name, '.'); dotIdx > 0 {
 				head := cur.name[:dotIdx]
 				if dn := ev.lookupDefinedName(head, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if activeNames[dn] || len(activeNames) >= xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); activeNames[dn] || (dLim > 0 && len(activeNames) >= dLim) {
 						return false
 					}
 					ast := ev.parseCached(dn.Formula)
@@ -7819,7 +7828,7 @@ func xlsxCollectExprDepsIndexed(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaInde
 		case xlsxExprRef:
 			if cur.sheetRef == "" && !strings.ContainsAny(cur.refText, "$:") {
 				if dn := ev.lookupDefinedName(cur.refText, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, depWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 						stack = append(stack, depWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
@@ -7844,7 +7853,7 @@ func xlsxCollectExprDepsIndexed(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaInde
 				continue
 			}
 			if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-				if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+				if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 					activeNames[dn] = true
 					stack = append(stack, depWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 					stack = append(stack, depWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
@@ -7858,7 +7867,7 @@ func xlsxCollectExprDepsIndexed(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaInde
 			if dotIdx := strings.IndexByte(cur.name, '.'); dotIdx > 0 {
 				head := cur.name[:dotIdx]
 				if dn := ev.lookupDefinedName(head, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, depWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 						stack = append(stack, depWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
@@ -7912,7 +7921,7 @@ func xlsxCollectExprDepsIndexed(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaInde
 				stack = append(stack, depWalkItem{node: cur.args[i], dr: it.dr, dc: it.dc, inDN: it.inDN})
 			}
 			if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-				if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+				if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 					activeNames[dn] = true
 					stack = append(stack, depWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 					stack = append(stack, depWalkItem{node: ev.parseCached(dn.Formula), dr: 0, dc: 0, inDN: it.inDN})
@@ -10975,7 +10984,7 @@ func xlsxExprHasDynamicRef(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, depth 
 			}
 			if ev != nil {
 				if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, dynItem{namePop: dn}, dynItem{node: ev.parseCached(dn.Formula)})
 					}
@@ -10984,7 +10993,7 @@ func xlsxExprHasDynamicRef(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, depth 
 		case xlsxExprRef:
 			if ev != nil && cur.sheetRef == "" && !strings.ContainsAny(cur.refText, "$:") {
 				if dn := ev.lookupDefinedName(cur.refText, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, dynItem{namePop: dn}, dynItem{node: ev.parseCached(dn.Formula)})
 					}
@@ -10993,7 +11002,7 @@ func xlsxExprHasDynamicRef(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, depth 
 		case xlsxExprName:
 			if ev != nil && strings.IndexByte(cur.name, '[') < 0 {
 				if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, dynItem{namePop: dn}, dynItem{node: ev.parseCached(dn.Formula)})
 					}
@@ -11102,7 +11111,7 @@ func xlsxExprMaySpill(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx int) bool {
 		case xlsxExprRef:
 			if ev != nil && cur.sheetRef == "" && !strings.ContainsAny(cur.refText, "$:") {
 				if dn := ev.lookupDefinedName(cur.refText, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						ast := ev.parseCached(dn.Formula)
 						if isMultiRef(ast, 0) || xlsxExprIsDynamicArray(ast) {
 							return true
@@ -11115,7 +11124,7 @@ func xlsxExprMaySpill(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx int) bool {
 		case xlsxExprName:
 			if ev != nil && strings.IndexByte(cur.name, '[') < 0 {
 				if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						ast := ev.parseCached(dn.Formula)
 						if isMultiRef(ast, 0) || xlsxExprIsDynamicArray(ast) {
 							return true
@@ -11193,7 +11202,7 @@ func xlsxWalkExprDepRanges(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, curRow
 		case xlsxExprRef:
 			if cur.sheetRef == "" && !strings.ContainsAny(cur.refText, "$:") {
 				if dn := ev.lookupDefinedName(cur.refText, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, spillWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 						stack = append(stack, spillWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
@@ -11218,7 +11227,7 @@ func xlsxWalkExprDepRanges(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, curRow
 				continue
 			}
 			if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-				if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+				if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 					activeNames[dn] = true
 					stack = append(stack, spillWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 					stack = append(stack, spillWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
@@ -11232,7 +11241,7 @@ func xlsxWalkExprDepRanges(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, curRow
 			if dotIdx := strings.IndexByte(cur.name, '.'); dotIdx > 0 {
 				head := cur.name[:dotIdx]
 				if dn := ev.lookupDefinedName(head, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, spillWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 						stack = append(stack, spillWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
@@ -11286,7 +11295,7 @@ func xlsxWalkExprDepRanges(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, curRow
 				stack = append(stack, spillWalkItem{node: cur.args[i], dr: it.dr, dc: it.dc, inDN: it.inDN})
 			}
 			if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-				if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+				if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 					activeNames[dn] = true
 					stack = append(stack, spillWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 					stack = append(stack, spillWalkItem{node: ev.parseCached(dn.Formula), dr: 0, dc: 0, inDN: it.inDN})
@@ -12501,7 +12510,7 @@ func xlsxExprIsVolatileWithEval(ev *xlsxFormulaEval, expr *xlsxExpr, sheetIdx in
 			}
 			if ev != nil {
 				if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, volItem{namePop: dn}, volItem{node: ev.parseCached(dn.Formula)})
 					}
@@ -12510,7 +12519,7 @@ func xlsxExprIsVolatileWithEval(ev *xlsxFormulaEval, expr *xlsxExpr, sheetIdx in
 		case xlsxExprName:
 			if ev != nil && strings.IndexByte(cur.name, '[') < 0 {
 				if dn := ev.lookupDefinedName(cur.name, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, volItem{namePop: dn}, volItem{node: ev.parseCached(dn.Formula)})
 					}
@@ -12519,7 +12528,7 @@ func xlsxExprIsVolatileWithEval(ev *xlsxFormulaEval, expr *xlsxExpr, sheetIdx in
 		case xlsxExprRef:
 			if ev != nil && cur.sheetRef == "" && !strings.ContainsAny(cur.refText, "$:") {
 				if dn := ev.lookupDefinedName(cur.refText, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
-					if !activeNames[dn] && len(activeNames) < xlsxMaxEvalDepth {
+					if dLim := ev.evalDepthLimit(); !activeNames[dn] && (dLim == 0 || len(activeNames) < dLim) {
 						activeNames[dn] = true
 						stack = append(stack, volItem{namePop: dn}, volItem{node: ev.parseCached(dn.Formula)})
 					}

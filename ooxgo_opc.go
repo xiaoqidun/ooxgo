@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ package ooxgo
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"context"
@@ -34,7 +35,6 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash"
@@ -188,6 +188,7 @@ const (
 	opcParallelCompBytesPerWorker         = 64 << 10
 	opcParallelCompMaxWorkers             = 8
 	opcFlateScratchMaxCap                 = 256 << 10
+	opcBufWriterSize                      = 128 * 1024
 	asn1MaxOctetDepth                     = 64
 	xmlScannerMaxDepth                    = 4096
 	xmlScannerMaxNSStack                  = 8192
@@ -339,6 +340,11 @@ var (
 		"oblob":    true,
 		"empty":    true,
 		"null":     true,
+	}
+	opcBufWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, opcBufWriterSize)
+		},
 	}
 )
 
@@ -5861,9 +5867,9 @@ func extractCertsFromCertPool(pool *x509.CertPool) []*x509.Certificate {
 }
 
 // findCMSSignerCerts 根据SignerIdentifier从证书集合中查找所有匹配的TSA签名者证书
-// 入参: sid SignerInfo中的SignerIdentifier原始值, certs SignedData携带的X.509证书列表
+// 入参: sid SignerInfo中的SignerIdentifier原始值, certs SignedData携带的X.509证书列表, maxDepth ASN.1最大嵌套深度
 // 返回: []*x509.Certificate 匹配的候选证书列表
-func findCMSSignerCerts(sid asn1.RawValue, certs []*x509.Certificate) []*x509.Certificate {
+func findCMSSignerCerts(sid asn1.RawValue, certs []*x509.Certificate, maxDepth int) []*x509.Certificate {
 	if len(certs) == 0 {
 		return nil
 	}
@@ -5883,7 +5889,7 @@ func findCMSSignerCerts(sid asn1.RawValue, certs []*x509.Certificate) []*x509.Ce
 	if sid.Class == asn1.ClassContextSpecific && sid.Tag == 0 {
 		ski := sid.Bytes
 		if sid.IsCompound {
-			if unpacked, err := extractASN1OctetBytes(sid); err == nil {
+			if unpacked, err := extractASN1OctetBytesWithMaxDepth(sid, maxDepth); err == nil {
 				ski = unpacked
 			}
 		}
@@ -6027,10 +6033,17 @@ func verifyCMSTSACert(tsaCert *x509.Certificate, embeddedCerts []*x509.Certifica
 	return err == nil
 }
 
-// verifyCMSSignerInfo 校验单条RFC 5652 SignerInfo对TSTInfo的摘要、密码学签名及TSA证书合法性（内嵌证书缺失时回退外部候选证书池）
+// verifyCMSSignerInfo 校验单条RFC 5652 SignerInfo对TSTInfo的摘要、密码学签名及TSA证书合法性
 // 入参: siBytes SignerInfo SEQUENCE内部字节, tstInfoDER 原始TSTInfo DER字节, tsaCerts SignedData证书列表, genTime 时间戳签发时间, opts 可选X.509验证选项, extraCerts 外部候选证书列表
 // 返回: bool 该条SignerInfo是否完整校验通过
 func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificate, genTime time.Time, opts *x509.VerifyOptions, extraCerts ...*x509.Certificate) bool {
+	return verifyCMSSignerInfoWithDepth(siBytes, tstInfoDER, tsaCerts, genTime, opts, 0, extraCerts...)
+}
+
+// verifyCMSSignerInfoWithDepth 携带ASN.1嵌套深度上限校验单条RFC 5652 SignerInfo对TSTInfo的摘要、密码学签名及TSA证书合法性
+// 入参: siBytes SignerInfo SEQUENCE内部字节, tstInfoDER 原始TSTInfo DER字节, tsaCerts SignedData证书列表, genTime 时间戳签发时间, opts 可选X.509验证选项, maxDepth ASN.1最大嵌套深度, extraCerts 外部候选证书列表
+// 返回: bool 该条SignerInfo是否完整校验通过
+func verifyCMSSignerInfoWithDepth(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificate, genTime time.Time, opts *x509.VerifyOptions, maxDepth int, extraCerts ...*x509.Certificate) bool {
 	var siVer int
 	rest, err := asn1.Unmarshal(siBytes, &siVer)
 	if err != nil {
@@ -6068,14 +6081,14 @@ func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificat
 	if _, err = asn1.Unmarshal(rest, &sigOctet); err != nil {
 		return false
 	}
-	sigBytes, err := extractASN1OctetBytes(sigOctet)
+	sigBytes, err := extractASN1OctetBytesWithMaxDepth(sigOctet, maxDepth)
 	if err != nil || len(sigBytes) == 0 {
 		return false
 	}
 	var candidates []*x509.Certificate
 	seenCand := make(map[string]bool)
 	appendCands := func(pool []*x509.Certificate) {
-		for _, c := range findCMSSignerCerts(sid, pool) {
+		for _, c := range findCMSSignerCerts(sid, pool, maxDepth) {
 			if c == nil || len(c.Raw) == 0 {
 				continue
 			}
@@ -6134,7 +6147,7 @@ func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificat
 				if vErr != nil || len(vRest) != 0 {
 					return false
 				}
-				mdVal, mErr := extractASN1OctetBytes(mdRaw)
+				mdVal, mErr := extractASN1OctetBytesWithMaxDepth(mdRaw, maxDepth)
 				if mErr != nil || len(mdVal) == 0 {
 					return false
 				}
@@ -6185,19 +6198,25 @@ func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificat
 	return false
 }
 
-// extractASN1OctetBytes 从ASN.1原始值中解包基础或构造型OCTET STRING字节内容并限制递归深度防栈溢出
-// 入参: raw ASN.1原始值
+// extractASN1OctetBytesWithMaxDepth 按指定最大深度解包基础或构造型ASN.1 OCTET STRING字节内容（<0不限，0采用默认64）
+// 入参: raw ASN.1原始值, maxDepth 最大嵌套深度上限
 // 返回: []byte 提取出的八位字节串, error 解析或递归超限错误
-func extractASN1OctetBytes(raw asn1.RawValue) ([]byte, error) {
-	return extractASN1OctetBytesDepth(raw, 0)
+func extractASN1OctetBytesWithMaxDepth(raw asn1.RawValue, maxDepth int) ([]byte, error) {
+	lim := asn1MaxOctetDepth
+	if maxDepth < 0 {
+		lim = 0
+	} else if maxDepth > 0 {
+		lim = maxDepth
+	}
+	return extractASN1OctetBytesDepth(raw, 0, lim)
 }
 
-// extractASN1OctetBytesDepth 携带递归深度上限解包基础或构造型ASN.1 OCTET STRING字节内容
-// 入参: raw ASN.1原始值, depth 当前嵌套深度
+// extractASN1OctetBytesDepth 携带递归深度上限解包基础或构造型ASN.1 OCTET STRING字节内容（maxDepth<=0表示不限）
+// 入参: raw ASN.1原始值, depth 当前嵌套深度, maxDepth 最大嵌套深度上限
 // 返回: []byte 提取出的八位字节串, error 解析或递归超限错误
-func extractASN1OctetBytesDepth(raw asn1.RawValue, depth int) ([]byte, error) {
-	if depth > asn1MaxOctetDepth {
-		return nil, fmt.Errorf("%w: asn1 octet string nesting depth exceeds limit %d", ErrLimitExceeded, asn1MaxOctetDepth)
+func extractASN1OctetBytesDepth(raw asn1.RawValue, depth, maxDepth int) ([]byte, error) {
+	if maxDepth > 0 && depth > maxDepth {
+		return nil, fmt.Errorf("%w: asn1 octet string nesting depth exceeds limit %d", ErrLimitExceeded, maxDepth)
 	}
 	cur := raw
 	if cur.Class == asn1.ClassContextSpecific && cur.Tag == 0 {
@@ -6220,7 +6239,7 @@ func extractASN1OctetBytesDepth(raw asn1.RawValue, depth int) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			part, perr := extractASN1OctetBytesDepth(chunk, depth+1)
+			part, perr := extractASN1OctetBytesDepth(chunk, depth+1, maxDepth)
 			if perr != nil {
 				return nil, perr
 			}
@@ -6238,6 +6257,13 @@ func extractASN1OctetBytesDepth(raw asn1.RawValue, depth int) ([]byte, error) {
 // 入参: tsB64 Base64编码时间戳令牌, matchImprint 校验消息摘要匹配回调, opts 可选X.509验证选项, extraCerts 外部候选TSA证书列表
 // 返回: bool 是否全部有效, string 提取出的UTC RFC3339时间戳, time.Time 原始UTC签发时间
 func verifyRFC3161TimestampTokenDetailWithHash(tsB64 string, matchImprint func(hashID crypto.Hash, hashNew func() hash.Hash, want []byte) bool, opts *x509.VerifyOptions, extraCerts ...*x509.Certificate) (bool, string, time.Time) {
+	return verifyRFC3161TimestampTokenDetailWithHashDepth(tsB64, matchImprint, opts, 0, extraCerts...)
+}
+
+// verifyRFC3161TimestampTokenDetailWithHashDepth 按指定ASN.1嵌套深度上限解析并校验RFC 3161时间戳令牌
+// 入参: tsB64 Base64编码时间戳令牌, matchImprint 校验消息摘要匹配回调, opts 可选X.509验证选项, maxDepth ASN.1最大嵌套深度, extraCerts 外部候选TSA证书列表
+// 返回: bool 是否全部有效, string 提取出的UTC RFC3339时间戳, time.Time 原始UTC签发时间
+func verifyRFC3161TimestampTokenDetailWithHashDepth(tsB64 string, matchImprint func(hashID crypto.Hash, hashNew func() hash.Hash, want []byte) bool, opts *x509.VerifyOptions, maxDepth int, extraCerts ...*x509.Certificate) (bool, string, time.Time) {
 	if matchImprint == nil {
 		return false, "", time.Time{}
 	}
@@ -6286,7 +6312,7 @@ func verifyRFC3161TimestampTokenDetailWithHash(tsB64 string, matchImprint func(h
 	if rest, err = asn1.Unmarshal(rest, &eci); err != nil || !eci.EContentType.Equal(oidTSTInfo) {
 		return false, "", time.Time{}
 	}
-	tstInfoDER, err := extractASN1OctetBytes(eci.EContent)
+	tstInfoDER, err := extractASN1OctetBytesWithMaxDepth(eci.EContent, maxDepth)
 	if err != nil || len(tstInfoDER) == 0 {
 		return false, "", time.Time{}
 	}
@@ -6367,7 +6393,7 @@ func verifyRFC3161TimestampTokenDetailWithHash(tsB64 string, matchImprint func(h
 			return false, tsTime, genUTC
 		}
 		if siRaw.Class == asn1.ClassUniversal && siRaw.Tag == asn1.TagSequence {
-			if verifyCMSSignerInfo(siRaw.Bytes, tstInfoDER, tsaCerts, genUTC, opts, extraCerts...) {
+			if verifyCMSSignerInfoWithDepth(siRaw.Bytes, tstInfoDER, tsaCerts, genUTC, opts, maxDepth, extraCerts...) {
 				cmsOK = true
 				break
 			}
@@ -7794,12 +7820,32 @@ func acquireXMLScannerWithDepth(data []byte, maxDepth int) *xmlScanner {
 	return s
 }
 
+// acquireStrictXMLScannerWithDepth 从sync.Pool借出启用严格XML 1.0校验且按指定最大深度配置的XML扫描器
+// 入参: data XML原始字节切片, maxDepth 最大嵌套深度上限
+// 返回: *xmlScanner 池化严格XML扫描器实例
+func acquireStrictXMLScannerWithDepth(data []byte, maxDepth int) *xmlScanner {
+	s := xmlScannerPool.Get().(*xmlScanner)
+	s.strict = true
+	s.emitComments = false
+	s.emitPI = false
+	s.maxDepth = 0
+	s.maxNSStack = 0
+	s.applyMaxDepth(maxDepth)
+	s.reset(data)
+	return s
+}
+
 // releaseXMLScanner 清空内部字节切片引用并将XML扫描器归还sync.Pool
 // 入参: s 待归还的XML扫描器实例
 func releaseXMLScanner(s *xmlScanner) {
 	if s == nil {
 		return
 	}
+	s.strict = false
+	s.emitComments = false
+	s.emitPI = false
+	s.maxDepth = 0
+	s.maxNSStack = 0
 	s.data = nil
 	s.rawName = nil
 	s.local = nil
@@ -7820,6 +7866,9 @@ func releaseXMLScanner(s *xmlScanner) {
 		s.strictStack = s.strictStack[:0]
 	}
 	s.strictErr = nil
+	s.strictSeenRoot = false
+	s.strictRootDone = false
+	s.strictSeenDoctype = false
 	s.nsMaxDepth = 0
 	xmlScannerPool.Put(s)
 }
@@ -11058,28 +11107,24 @@ func parseRelsXMLBytesCheckedWithDepth(data []byte, maxDepth int) ([]opcRel, err
 	return out, nil
 }
 
-// checkOPCXMLWellFormed 使用标准库严格XML解码器校验字节流是否为语法合法XML文档
+// checkOPCXMLWellFormed 使用池化严格XML扫描器校验字节流是否为语法合法XML文档
 // 入参: data 待校验XML原始字节切片
 // 返回: error 语法或空文档错误
 func checkOPCXMLWellFormed(data []byte) error {
-	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	trimmed := stripUTF8BOM(data)
 	if len(bytes.TrimSpace(trimmed)) == 0 {
 		return fmt.Errorf("%w: empty xml part", ErrUnsupportedFormat)
 	}
-	dec := xml.NewDecoder(bytes.NewReader(trimmed))
-	dec.Strict = true
+	sc := acquireStrictXMLScannerWithDepth(trimmed, -1)
+	defer releaseXMLScanner(sc)
 	hasRoot := false
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("%w: malformed xml: %v", ErrUnsupportedFormat, err)
-		}
-		if _, ok := tok.(xml.StartElement); ok {
+	for sc.next() {
+		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
 			hasRoot = true
 		}
+	}
+	if sc.strictErr != nil {
+		return fmt.Errorf("%w: malformed xml: %v", ErrUnsupportedFormat, sc.strictErr)
 	}
 	if !hasRoot {
 		return fmt.Errorf("%w: missing xml root element", ErrUnsupportedFormat)
@@ -12963,8 +13008,8 @@ func applyOPCRelationshipTransformCheckedWithLimit(relsData []byte, sourceIDs, s
 	} else if maxNodesLimit > 0 {
 		maxNodes = maxNodesLimit
 	}
-	dec := xml.NewDecoder(bytes.NewReader(trimmed))
-	dec.Strict = true
+	sc := acquireStrictXMLScannerWithDepth(trimmed, -1)
+	defer releaseXMLScanner(sc)
 	var kept []opcRel
 	seenIDs := make(map[string]bool)
 	hasRoot := false
@@ -12975,94 +13020,114 @@ func applyOPCRelationshipTransformCheckedWithLimit(relsData []byte, sourceIDs, s
 		space string
 		local string
 	}
-	checkNoDupAttrs := func(attrs []xml.Attr) error {
-		if len(attrs) <= 1 {
+	checkNoDupExpandedAttrs := func() error {
+		if len(sc.attrs) <= 1 {
 			return nil
 		}
-		if len(attrs) <= xmlStrictAttrLinearLimit {
-			for i := 1; i < len(attrs); i++ {
-				ai := attrs[i].Name
-				for j := 0; j < i; j++ {
-					aj := attrs[j].Name
-					if ai.Space == aj.Space && ai.Local == aj.Local {
-						return fmt.Errorf("%w: duplicate xml attribute %q", ErrUnsupportedFormat, ai.Local)
-					}
+		var keys [xmlStrictAttrLinearLimit]attrKey
+		var seen map[attrKey]struct{}
+		if len(sc.attrs) > xmlStrictAttrLinearLimit {
+			seen = make(map[attrKey]struct{}, len(sc.attrs))
+		}
+		n := 0
+		for _, a := range sc.attrs {
+			pfx := xmlPrefixBytes(a.name)
+			loc := string(xmlLocalNameBytes(a.name))
+			space := ""
+			if len(pfx) == 5 && string(pfx) == "xmlns" {
+				space = "xmlns"
+			} else if len(pfx) > 0 {
+				space = sc.resolvePrefixBytes(pfx)
+				if space == "" {
+					return fmt.Errorf("%w: unbound xml attribute prefix %q", ErrUnsupportedFormat, string(pfx))
 				}
 			}
-			return nil
-		}
-		seen := make(map[attrKey]struct{}, len(attrs))
-		for _, a := range attrs {
-			k := attrKey{space: a.Name.Space, local: a.Name.Local}
-			if _, dup := seen[k]; dup {
-				return fmt.Errorf("%w: duplicate xml attribute %q", ErrUnsupportedFormat, a.Name.Local)
+			k := attrKey{space: space, local: loc}
+			if seen != nil {
+				if _, dup := seen[k]; dup {
+					return fmt.Errorf("%w: duplicate xml attribute %q", ErrUnsupportedFormat, loc)
+				}
+				seen[k] = struct{}{}
+			} else {
+				for j := 0; j < n; j++ {
+					if keys[j] == k {
+						return fmt.Errorf("%w: duplicate xml attribute %q", ErrUnsupportedFormat, loc)
+					}
+				}
+				keys[n] = k
+				n++
 			}
-			seen[k] = struct{}{}
 		}
 		return nil
 	}
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: malformed relationships xml: %v", ErrUnsupportedFormat, err)
-		}
-		switch t := tok.(type) {
-		case xml.Directive:
+	for sc.next() {
+		if sc.strictSeenDoctype {
 			return nil, fmt.Errorf("%w: unexpected xml directive in relationships", ErrUnsupportedFormat)
-		case xml.CharData:
-			if len(bytes.TrimSpace(t)) != 0 {
-				return nil, fmt.Errorf("%w: unexpected text content in relationships xml", ErrUnsupportedFormat)
+		}
+		switch sc.kind {
+		case xmlText:
+			for _, b := range sc.text {
+				if !isXMLSpace(b) {
+					return nil, fmt.Errorf("%w: unexpected text content in relationships xml", ErrUnsupportedFormat)
+				}
 			}
-		case xml.StartElement:
+		case xmlStart, xmlSelfClose:
 			nodeCount++
 			if maxNodes > 0 && nodeCount > maxNodes {
 				return nil, fmt.Errorf("%w: relationships xml node count exceeds limit", ErrLimitExceeded)
 			}
-			if err := checkNoDupAttrs(t.Attr); err != nil {
+			if err := checkNoDupExpandedAttrs(); err != nil {
 				return nil, err
 			}
+			ns := sc.namespaceURI()
+			local := string(sc.local)
 			switch depth {
 			case 0:
 				if rootClosed || hasRoot {
 					return nil, fmt.Errorf("%w: multiple root elements in relationships xml", ErrUnsupportedFormat)
 				}
-				if t.Name.Local != "Relationships" || t.Name.Space != relsNS {
-					return nil, fmt.Errorf("%w: invalid relationships root element {%s}%s", ErrUnsupportedFormat, t.Name.Space, t.Name.Local)
+				if local != "Relationships" || ns != relsNS {
+					return nil, fmt.Errorf("%w: invalid relationships root element {%s}%s", ErrUnsupportedFormat, ns, local)
 				}
 				hasRoot = true
-				depth = 1
+				if sc.kind == xmlSelfClose {
+					rootClosed = true
+				} else {
+					depth = 1
+				}
 			case 1:
-				if t.Name.Local != "Relationship" || t.Name.Space != relsNS {
-					return nil, fmt.Errorf("%w: invalid relationship child element {%s}%s", ErrUnsupportedFormat, t.Name.Space, t.Name.Local)
+				if local != "Relationship" || ns != relsNS {
+					return nil, fmt.Errorf("%w: invalid relationship child element {%s}%s", ErrUnsupportedFormat, ns, local)
 				}
 				var r opcRel
 				hasID := false
 				hasType := false
 				hasTarget := false
-				for _, a := range t.Attr {
-					if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
+				for _, a := range sc.attrs {
+					pfx := xmlPrefixBytes(a.name)
+					aloc := string(xmlLocalNameBytes(a.name))
+					if (len(pfx) == 5 && string(pfx) == "xmlns") || (len(pfx) == 0 && aloc == "xmlns") {
 						continue
 					}
-					if a.Name.Space != "" {
-						return nil, fmt.Errorf("%w: unexpected namespaced attribute {%s}%s on Relationship", ErrUnsupportedFormat, a.Name.Space, a.Name.Local)
+					if len(pfx) > 0 {
+						aspace := sc.resolvePrefixBytes(pfx)
+						return nil, fmt.Errorf("%w: unexpected namespaced attribute {%s}%s on Relationship", ErrUnsupportedFormat, aspace, aloc)
 					}
-					switch a.Name.Local {
+					val := decodeXMLText(a.value)
+					switch aloc {
 					case "Id":
 						hasID = true
-						r.ID = a.Value
+						r.ID = val
 					case "Type":
 						hasType = true
-						r.Type = a.Value
+						r.Type = val
 					case "Target":
 						hasTarget = true
-						r.Target = a.Value
+						r.Target = val
 					case "TargetMode":
-						r.TargetMode = a.Value
+						r.TargetMode = val
 					default:
-						return nil, fmt.Errorf("%w: unexpected attribute %q on Relationship", ErrUnsupportedFormat, a.Name.Local)
+						return nil, fmt.Errorf("%w: unexpected attribute %q on Relationship", ErrUnsupportedFormat, aloc)
 					}
 				}
 				if !hasID || r.ID == "" || !hasType || r.Type == "" || !hasTarget {
@@ -13080,11 +13145,13 @@ func applyOPCRelationshipTransformCheckedWithLimit(relsData []byte, sourceIDs, s
 				if sourceIDs[r.ID] || sourceTypes[r.Type] {
 					kept = append(kept, r)
 				}
-				depth = 2
+				if sc.kind == xmlStart {
+					depth = 2
+				}
 			default:
-				return nil, fmt.Errorf("%w: unexpected nested element %q inside Relationship", ErrUnsupportedFormat, t.Name.Local)
+				return nil, fmt.Errorf("%w: unexpected nested element %q inside Relationship", ErrUnsupportedFormat, local)
 			}
-		case xml.EndElement:
+		case xmlEnd:
 			if depth <= 0 {
 				return nil, fmt.Errorf("%w: unexpected end element in relationships xml", ErrUnsupportedFormat)
 			}
@@ -13093,6 +13160,12 @@ func applyOPCRelationshipTransformCheckedWithLimit(relsData []byte, sourceIDs, s
 				rootClosed = true
 			}
 		}
+	}
+	if sc.strictErr != nil {
+		return nil, fmt.Errorf("%w: malformed relationships xml: %v", ErrUnsupportedFormat, sc.strictErr)
+	}
+	if sc.strictSeenDoctype {
+		return nil, fmt.Errorf("%w: unexpected xml directive in relationships", ErrUnsupportedFormat)
 	}
 	if !hasRoot || !rootClosed || depth != 0 {
 		return nil, fmt.Errorf("%w: incomplete relationships xml", ErrUnsupportedFormat)
@@ -13672,6 +13745,124 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 		return r
 	}, s)
 	return base64.StdEncoding.DecodeString(cleaned)
+}
+
+// opcParallelPrecompress 对内存Deflate条目并发预压缩并直接写入独立目标缓冲消除冗余bytes.Clone，同时响应上下文取消
+// 入参: ctx 可选取消上下文, entries 待写出归档条目切片, level DEFLATE压缩级别
+// 返回: error 上下文取消错误
+func opcParallelPrecompress(ctx context.Context, entries []opcPreparedEntry, level int) error {
+	if level == flate.NoCompression || runtime.GOMAXPROCS(0) <= 1 {
+		return nil
+	}
+	var totalDeflateBytes int64
+	for i := range entries {
+		if entries[i].rawZip == nil && entries[i].rawFile == nil && entries[i].method == zip.Deflate {
+			totalDeflateBytes += int64(len(entries[i].payload))
+		}
+	}
+	if totalDeflateBytes < opcParallelCompMinBytes {
+		return nil
+	}
+	compJobs := make([]int, 0, len(entries))
+	for i := range entries {
+		if entries[i].rawZip == nil && entries[i].rawFile == nil && entries[i].method == zip.Deflate {
+			compJobs = append(compJobs, i)
+		}
+	}
+	if len(compJobs) < opcParallelCompMinEntries {
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(compJobs), int(totalDeflateBytes/opcParallelCompBytesPerWorker), opcParallelCompMaxWorkers)
+	if workers < 2 {
+		return nil
+	}
+	var nextJob atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := 0; wi < workers; wi++ {
+		go func() {
+			defer wg.Done()
+			fw := gfxgo.AcquireFlateWriter(io.Discard, level)
+			defer gfxgo.ReleaseFlateWriter(fw)
+			for {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				ji := int(nextJob.Add(1) - 1)
+				if ji >= len(compJobs) {
+					return
+				}
+				ent := &entries[compJobs[ji]]
+				ent.crc = crc32.ChecksumIEEE(ent.payload)
+				preCap := len(ent.payload)/2 + 64
+				if preCap > opcFlateScratchMaxCap {
+					preCap = opcFlateScratchMaxCap
+				}
+				buf := bytes.NewBuffer(make([]byte, 0, preCap))
+				fw.Reset(buf)
+				_, werr := fw.Write(ent.payload)
+				cerr := fw.Close()
+				if werr != nil {
+					ent.err = werr
+				} else if cerr != nil {
+					ent.err = cerr
+				} else {
+					ent.comp = buf.Bytes()
+				}
+				ent.compDone = true
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+// opcWritePrecompressedEntry 将已并发预压缩完成的内存条目通过CreateRaw直接写入目标zip.Writer
+// 入参: zw 目标ZIP写出器, ent 已预压缩条目指针, deterministic 是否启用确定性修改时间, detMod 确定性修改时间
+// 返回: error 压缩错误或写出错误
+func opcWritePrecompressedEntry(zw *zip.Writer, ent *opcPreparedEntry, deterministic bool, detMod time.Time) error {
+	if ent.err != nil {
+		return ent.err
+	}
+	compLen := uint64(len(ent.comp))
+	uncompLen := uint64(len(ent.payload))
+	ver := uint16(20)
+	if compLen >= opcZipUint32Max || uncompLen >= opcZipUint32Max {
+		ver = 45
+	}
+	fh := &zip.FileHeader{
+		Name:               ent.name,
+		CreatorVersion:     ver,
+		ReaderVersion:      ver,
+		Method:             zip.Deflate,
+		CRC32:              ent.crc,
+		CompressedSize64:   compLen,
+		UncompressedSize64: uncompLen,
+	}
+	if compLen < opcZipUint32Max {
+		fh.CompressedSize = uint32(compLen)
+	}
+	if uncompLen < opcZipUint32Max {
+		fh.UncompressedSize = uint32(uncompLen)
+	}
+	if deterministic {
+		fh.Modified = detMod
+	}
+	if opcNeedsZIPUTF8Flag(ent.name) {
+		fh.Flags |= 0x800
+	}
+	rw, err := zw.CreateRaw(fh)
+	if err != nil {
+		return err
+	}
+	if _, err := rw.Write(ent.comp); err != nil {
+		return err
+	}
+	ent.comp = nil
+	return nil
 }
 
 // rawName 返回指定条目下标在中央目录中的原始文件名视图（零分配）
@@ -18837,7 +19028,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 							sigTSAllOK = false
 							break
 						}
-						ok, tsTime, genTime := verifyRFC3161TimestampTokenDetailWithHash(tok, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
+						ok, tsTime, genTime := verifyRFC3161TimestampTokenDetailWithHashDepth(tok, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
 							if !tsC14NOK || ctx.Err() != nil {
 								return false
 							}
@@ -18857,7 +19048,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 								}
 							}
 							return false
-						}, tsaVerifyOpts, tsaCertCandidates...)
+						}, tsaVerifyOpts, p.maxDepth, tsaCertCandidates...)
 						if err := ctx.Err(); err != nil {
 							return DigitalSignatureInfo{}, err
 						}
@@ -18990,7 +19181,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 							sigAndRefsTSAllOK = false
 							break
 						}
-						ok, _, genTime := verifyRFC3161TimestampTokenDetailWithHash(tok, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
+						ok, _, genTime := verifyRFC3161TimestampTokenDetailWithHashDepth(tok, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
 							if ctx.Err() != nil {
 								return false
 							}
@@ -19018,7 +19209,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 								}
 							}
 							return subtle.ConstantTimeCompare(h.Sum(nil), want) == 1
-						}, tsaVerifyOpts, tsaCertCandidates...)
+						}, tsaVerifyOpts, p.maxDepth, tsaCertCandidates...)
 						if err := ctx.Err(); err != nil {
 							return DigitalSignatureInfo{}, err
 						}
@@ -19058,7 +19249,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 							archiveTSAllOK = false
 							break
 						}
-						ok, _, genTime := verifyRFC3161TimestampTokenDetailWithHash(tok, func(hashID crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
+						ok, _, genTime := verifyRFC3161TimestampTokenDetailWithHashDepth(tok, func(hashID crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
 							if ctx.Err() != nil {
 								return false
 							}
@@ -19087,7 +19278,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 								h.Write(cachedC14N(rch, objCtx, tsSpec, tsInc))
 							}
 							return subtle.ConstantTimeCompare(h.Sum(nil), want) == 1
-						}, tsaVerifyOpts, tsaCertCandidates...)
+						}, tsaVerifyOpts, p.maxDepth, tsaCertCandidates...)
 						if err := ctx.Err(); err != nil {
 							return DigitalSignatureInfo{}, err
 						}
@@ -20249,7 +20440,17 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 	if !isValidCompressionLevel(level) {
 		level = gfxgo.FlateDefaultCompression
 	}
-	zw := zip.NewWriter(out)
+	var ctx context.Context
+	if cw, ok := out.(*cryptoCtxWriter); ok && cw != nil {
+		ctx = cw.ctx
+	}
+	bw := opcBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(out)
+	defer func() {
+		bw.Reset(io.Discard)
+		opcBufWriterPool.Put(bw)
+	}()
+	zw := zip.NewWriter(bw)
 	zw.RegisterCompressor(zip.Deflate, func(dst io.Writer) (io.WriteCloser, error) {
 		return &pooledFlateWriteCloser{fw: gfxgo.AcquireFlateWriter(dst, level)}, nil
 	})
@@ -20379,64 +20580,17 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 		}
 		appendMemEntry(relsPath, buildRelsXML(rels))
 	}
-	var compJobs []int
-	var totalDeflateBytes int64
-	if level != flate.NoCompression && runtime.GOMAXPROCS(0) > 1 {
-		for i := range entries {
-			if entries[i].rawZip == nil && entries[i].rawFile == nil && entries[i].method == zip.Deflate {
-				totalDeflateBytes += int64(len(entries[i].payload))
-			}
-		}
-		if totalDeflateBytes >= opcParallelCompMinBytes {
-			compJobs = make([]int, 0, len(entries))
-			for i := range entries {
-				if entries[i].rawZip == nil && entries[i].rawFile == nil && entries[i].method == zip.Deflate {
-					compJobs = append(compJobs, i)
-				}
-			}
-		}
-	}
-	if len(compJobs) >= opcParallelCompMinEntries && totalDeflateBytes >= opcParallelCompMinBytes {
-		workers := min(runtime.GOMAXPROCS(0), len(compJobs), int(totalDeflateBytes/opcParallelCompBytesPerWorker), opcParallelCompMaxWorkers)
-		if workers >= 2 {
-			var nextJob atomic.Int64
-			var wg sync.WaitGroup
-			wg.Add(workers)
-			for wi := 0; wi < workers; wi++ {
-				go func() {
-					defer wg.Done()
-					var buf bytes.Buffer
-					fw := gfxgo.AcquireFlateWriter(io.Discard, level)
-					defer gfxgo.ReleaseFlateWriter(fw)
-					for {
-						ji := int(nextJob.Add(1) - 1)
-						if ji >= len(compJobs) {
-							return
-						}
-						ent := &entries[compJobs[ji]]
-						ent.crc = crc32.ChecksumIEEE(ent.payload)
-						buf.Reset()
-						fw.Reset(&buf)
-						_, werr := fw.Write(ent.payload)
-						cerr := fw.Close()
-						if werr != nil {
-							ent.err = werr
-						} else if cerr != nil {
-							ent.err = cerr
-						} else {
-							ent.comp = bytes.Clone(buf.Bytes())
-						}
-						ent.compDone = true
-						if buf.Cap() > opcFlateScratchMaxCap {
-							buf = bytes.Buffer{}
-						}
-					}
-				}()
-			}
-			wg.Wait()
-		}
+	if err := opcParallelPrecompress(ctx, entries, level); err != nil {
+		_ = zw.Close()
+		return err
 	}
 	for i := range entries {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				_ = zw.Close()
+				return err
+			}
+		}
 		ent := &entries[i]
 		if ent.rawZip != nil && ent.rawIdx >= 0 {
 			norm := normalizeOPCPartName(ent.name)
@@ -20555,47 +20709,10 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 			continue
 		}
 		if ent.compDone {
-			if ent.err != nil {
-				_ = zw.Close()
-				return ent.err
-			}
-			compLen := uint64(len(ent.comp))
-			uncompLen := uint64(len(ent.payload))
-			ver := uint16(20)
-			if compLen >= opcZipUint32Max || uncompLen >= opcZipUint32Max {
-				ver = 45
-			}
-			fh := &zip.FileHeader{
-				Name:               ent.name,
-				CreatorVersion:     ver,
-				ReaderVersion:      ver,
-				Method:             zip.Deflate,
-				CRC32:              ent.crc,
-				CompressedSize64:   compLen,
-				UncompressedSize64: uncompLen,
-			}
-			if compLen < opcZipUint32Max {
-				fh.CompressedSize = uint32(compLen)
-			}
-			if uncompLen < opcZipUint32Max {
-				fh.UncompressedSize = uint32(uncompLen)
-			}
-			if w.deterministic {
-				fh.Modified = detMod
-			}
-			if opcNeedsZIPUTF8Flag(ent.name) {
-				fh.Flags |= 0x800
-			}
-			rw, err := zw.CreateRaw(fh)
-			if err != nil {
+			if err := opcWritePrecompressedEntry(zw, ent, w.deterministic, detMod); err != nil {
 				_ = zw.Close()
 				return err
 			}
-			if _, err := rw.Write(ent.comp); err != nil {
-				_ = zw.Close()
-				return err
-			}
-			ent.comp = nil
 			continue
 		}
 		if err := writeEntry(ent.name, ent.payload); err != nil {
@@ -20603,7 +20720,10 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 			return err
 		}
 	}
-	return zw.Close()
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // depthLimit 返回扫描器最大元素嵌套深度上限（0表示不限）
@@ -21418,12 +21538,14 @@ func (s *xmlScanner) skipElement() {
 	}
 }
 
-// readElementText 读取当前已进入开始标签内的全部合并解码文本并消耗至对应结束标签
+// readElementText 读取当前已进入开始标签内的全部合并解码文本并消耗至对应结束标签（单段零Builder快路）
 // 返回: string 合并解码后的文本内容
 func (s *xmlScanner) readElementText() string {
 	if s.kind != xmlStart {
 		return ""
 	}
+	var first string
+	hasFirst := false
 	var sb strings.Builder
 	depth := 1
 	for depth > 0 && s.next() {
@@ -21433,10 +21555,23 @@ func (s *xmlScanner) readElementText() string {
 		case xmlEnd:
 			depth--
 		case xmlText:
-			sb.WriteString(s.textValue())
+			seg := s.textValue()
+			if sb.Len() > 0 {
+				sb.WriteString(seg)
+			} else if !hasFirst {
+				first = seg
+				hasFirst = true
+			} else {
+				sb.Grow(len(first) + len(seg))
+				sb.WriteString(first)
+				sb.WriteString(seg)
+			}
 		}
 	}
-	return sb.String()
+	if sb.Len() > 0 {
+		return sb.String()
+	}
+	return first
 }
 
 // warmFromPackage 登记源OPC容器指针以延后至首次分配媒体部件时惰性预热最大imageN序号与哈希索引
@@ -23630,7 +23765,13 @@ func (p *OPCPackage) writePlainZipWithConfigLocked(ctx context.Context, w io.Wri
 	if deterministic && modTime.IsZero() {
 		modTime = defaultDeterministicModTime
 	}
-	zw := zip.NewWriter(w)
+	bw := opcBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	defer func() {
+		bw.Reset(io.Discard)
+		opcBufWriterPool.Put(bw)
+	}()
+	zw := zip.NewWriter(bw)
 	zw.RegisterCompressor(zip.Deflate, func(dst io.Writer) (io.WriteCloser, error) {
 		return &pooledFlateWriteCloser{fw: gfxgo.AcquireFlateWriter(dst, level)}, nil
 	})
@@ -23810,94 +23951,64 @@ func (p *OPCPackage) writePlainZipWithConfigLocked(ctx context.Context, w io.Wri
 		}
 		return closeErr
 	}
-	if p.preserveRawCT && p.srcPkg != nil {
-		if hasRawCT {
-			if rawCTFZ != nil && rawCTIdx >= 0 {
-				if err := copyOrRecompressFast(rawCTFZ, rawCTIdx, rawCTName); err != nil {
-					_ = zw.Close()
-					return err
-				}
-			} else if rawCTZF != nil {
-				if err := copyOrRecompress(rawCTZF, rawCTName); err != nil {
-					_ = zw.Close()
-					return err
-				}
-			} else if rawBytes, rerr := p.srcPkg.readPart("[Content_Types].xml"); rerr == nil {
-				if err := writeBytesEntry(rawCTName, rawBytes); err != nil {
-					_ = zw.Close()
-					return err
-				}
-			}
-		}
-	} else {
-		if err := writeBytesEntry("[Content_Types].xml", p.buildContentTypesXML()); err != nil {
-			_ = zw.Close()
-			return err
-		}
-	}
 	partKeys := make([]string, 0, len(p.parts))
 	for k := range p.parts {
 		partKeys = append(partKeys, k)
 	}
 	sort.Strings(partKeys)
-	for _, k := range partKeys {
-		if err := ctx.Err(); err != nil {
-			_ = zw.Close()
-			return err
-		}
-		pt := p.parts[k]
-		if !pt.modified && pt.rawZip != nil && pt.rawIdx >= 0 {
-			if err := copyOrRecompressFast(pt.rawZip, pt.rawIdx, pt.name); err != nil {
-				_ = zw.Close()
-				return err
-			}
-			continue
-		}
-		if !pt.modified && pt.rawFile != nil {
-			if err := copyOrRecompress(pt.rawFile, pt.name); err != nil {
-				_ = zw.Close()
-				return err
-			}
-			continue
-		}
-		if err := writeBytesEntry(pt.name, pt.data); err != nil {
-			_ = zw.Close()
-			return err
-		}
-	}
 	relKeys := make([]string, 0, len(p.rels))
 	for k := range p.rels {
 		relKeys = append(relKeys, k)
 	}
 	sort.Strings(relKeys)
-	for _, k := range relKeys {
-		if err := ctx.Err(); err != nil {
-			_ = zw.Close()
-			return err
+	entries := make([]opcPreparedEntry, 0, 1+len(partKeys)+len(relKeys)+len(invalidRels))
+	appendMemEntry := func(name string, payload []byte) {
+		method := zip.Deflate
+		if level == flate.NoCompression || opcShouldStorePart(name) {
+			method = zip.Store
 		}
+		entries = append(entries, opcPreparedEntry{name: name, payload: payload, method: method})
+	}
+	if p.preserveRawCT && p.srcPkg != nil {
+		if hasRawCT {
+			if rawCTFZ != nil && rawCTIdx >= 0 {
+				entries = append(entries, opcPreparedEntry{name: rawCTName, rawZip: rawCTFZ, rawIdx: rawCTIdx})
+			} else if rawCTZF != nil {
+				entries = append(entries, opcPreparedEntry{name: rawCTName, rawFile: rawCTZF, rawIdx: -1})
+			} else if rawBytes, rerr := p.srcPkg.readPart("[Content_Types].xml"); rerr == nil {
+				appendMemEntry(rawCTName, rawBytes)
+			}
+		}
+	} else {
+		appendMemEntry("[Content_Types].xml", p.buildContentTypesXML())
+	}
+	for _, k := range partKeys {
+		pt := p.parts[k]
+		if !pt.modified && pt.rawZip != nil && pt.rawIdx >= 0 {
+			entries = append(entries, opcPreparedEntry{name: pt.name, rawZip: pt.rawZip, rawIdx: pt.rawIdx})
+			continue
+		}
+		if !pt.modified && pt.rawFile != nil {
+			entries = append(entries, opcPreparedEntry{name: pt.name, rawFile: pt.rawFile, rawIdx: -1})
+			continue
+		}
+		appendMemEntry(pt.name, pt.data)
+	}
+	for _, k := range relKeys {
 		rs := p.rels[k]
 		if !rs.isActive() {
 			continue
 		}
 		relsPath := opcRelsPathFor(rs.sourcePart)
 		if !rs.modified && rs.rawZip != nil && rs.rawIdx >= 0 {
-			if err := copyOrRecompressFast(rs.rawZip, rs.rawIdx, relsPath); err != nil {
-				_ = zw.Close()
-				return err
-			}
+			entries = append(entries, opcPreparedEntry{name: relsPath, rawZip: rs.rawZip, rawIdx: rs.rawIdx})
 			continue
 		}
 		if !rs.modified && rs.rawFile != nil {
-			if err := copyOrRecompress(rs.rawFile, relsPath); err != nil {
-				_ = zw.Close()
-				return err
-			}
+			entries = append(entries, opcPreparedEntry{name: relsPath, rawFile: rs.rawFile, rawIdx: -1})
 			continue
 		}
-		if err := writeBytesEntry(relsPath, buildRelsXML(rs.rels)); err != nil {
-			_ = zw.Close()
-			return err
-		}
+		appendMemEntry(relsPath, buildRelsXML(rs.rels))
 	}
 	for _, rp := range invalidRels {
 		if err := ctx.Err(); err != nil {
@@ -23909,17 +24020,11 @@ func (p *OPCPackage) writePlainZipWithConfigLocked(ctx context.Context, w io.Wri
 			continue
 		}
 		if fz != nil && fidx >= 0 {
-			if err := copyOrRecompressFast(fz, fidx, origName); err != nil {
-				_ = zw.Close()
-				return err
-			}
+			entries = append(entries, opcPreparedEntry{name: origName, rawZip: fz, rawIdx: fidx})
 			continue
 		}
 		if zf != nil {
-			if err := copyOrRecompress(zf, origName); err != nil {
-				_ = zw.Close()
-				return err
-			}
+			entries = append(entries, opcPreparedEntry{name: origName, rawFile: zf, rawIdx: -1})
 			continue
 		}
 		rawBytes, rerr := p.srcPkg.readRelsPart(rp)
@@ -23927,12 +24032,48 @@ func (p *OPCPackage) writePlainZipWithConfigLocked(ctx context.Context, w io.Wri
 			_ = zw.Close()
 			return rerr
 		}
-		if err := writeBytesEntry(origName, rawBytes); err != nil {
+		appendMemEntry(origName, rawBytes)
+	}
+	if err := opcParallelPrecompress(ctx, entries, level); err != nil {
+		_ = zw.Close()
+		return err
+	}
+	for i := range entries {
+		if err := ctx.Err(); err != nil {
+			_ = zw.Close()
+			return err
+		}
+		ent := &entries[i]
+		if ent.rawZip != nil && ent.rawIdx >= 0 {
+			if err := copyOrRecompressFast(ent.rawZip, ent.rawIdx, ent.name); err != nil {
+				_ = zw.Close()
+				return err
+			}
+			continue
+		}
+		if ent.rawFile != nil {
+			if err := copyOrRecompress(ent.rawFile, ent.name); err != nil {
+				_ = zw.Close()
+				return err
+			}
+			continue
+		}
+		if ent.compDone {
+			if err := opcWritePrecompressedEntry(zw, ent, deterministic, modTime); err != nil {
+				_ = zw.Close()
+				return err
+			}
+			continue
+		}
+		if err := writeBytesEntry(ent.name, ent.payload); err != nil {
 			_ = zw.Close()
 			return err
 		}
 	}
-	return zw.Close()
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // WriteTo 将独立OPC容器写出至目标io.Writer并实现io.WriterTo接口

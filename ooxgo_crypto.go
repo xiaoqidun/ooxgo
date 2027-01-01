@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 package ooxgo
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto"
@@ -73,6 +74,33 @@ const (
 	irmDRMContentPrefixLimit     = int64(64 * 1024)
 	irmMaxStreamScanBytes        = int64(4 << 20)
 	irmStreamScanChunkSize       = 64 * 1024
+	offCryptoBatchSegs           = 16
+	offCryptoBatchSize           = offCryptoBatchSegs * offCryptoSegmentSize
+	offCryptoBufWriterSize       = 64 * 1024
+)
+
+// cryptoSeg4KPool 等对象池复用加解密热点4KB段缓冲、64KB批缓冲、32KB校验缓冲与64KB落盘缓冲写入器
+var (
+	cryptoSeg4KPool = sync.Pool{
+		New: func() any {
+			return new([offCryptoSegmentSize]byte)
+		},
+	}
+	cryptoBatch64KPool = sync.Pool{
+		New: func() any {
+			return new([offCryptoBatchSize]byte)
+		},
+	}
+	cryptoVerifyBufPool = sync.Pool{
+		New: func() any {
+			return new([32768]byte)
+		},
+	}
+	cryptoBufWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, offCryptoBufWriterSize)
+		},
+	}
 )
 
 // MS-OFFCRYPTO解密与容器探测预定义错误
@@ -225,6 +253,7 @@ type segmentCacheSlot struct {
 	valid  bool
 	tick   uint64
 	data   []byte
+	raw    *[offCryptoSegmentSize]byte
 }
 
 // decryptSegmentReaderAt 实现4KB分块按需随机解密io.ReaderAt与高并发细粒度LRU块缓存
@@ -237,6 +266,7 @@ type decryptSegmentReaderAt struct {
 	agile     bool
 	chaining  string
 	hashNew   func() hash.Hash
+	hashPool  sync.Pool
 	salt      []byte
 	mu        sync.Mutex
 	tick      uint64
@@ -331,6 +361,8 @@ type parsedAgileEncryptionDoc struct {
 	pwEncryptors         []parsedAgilePasswordEncryptor
 	certEncryptors       []*agileEncryptedKeyXML
 	hasCertEncryptorDecl bool
+	spinCountExceeded    int64
+	maxSpinCount         int64
 }
 
 // newSealedSecret 构造不留存明文的随机掩码口令容器并在回收时自动擦除底层缓冲
@@ -444,7 +476,7 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64, lim
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
-	return parseEncryptionInfoStream(encInfo)
+	return parseEncryptionInfoStreamWithLimits(encInfo, lim)
 }
 
 // DetectEncryptionBytes 探测字节切片是否经MS-OFFCRYPTO加密并返回加密元数据（未加密返回nil,nil，IRM返回ErrIRMProtected）
@@ -475,10 +507,20 @@ func readAtExact(r io.ReaderAt, buf []byte, off int64) error {
 	return nil
 }
 
-// parseAgileEncryptionDoc 统一解析并容错筛选Agile加密描述中的全部有效口令加密器与证书加密器
-// 入参: xmlRaw EncryptionInfo流中偏移8字节起的XML原始字节切片
-// 返回: *parsedAgileEncryptionDoc 规范化后的Agile加密文档结构, error 不支持的加密算法或无有效加密器错误
-func parseAgileEncryptionDoc(xmlRaw []byte) (*parsedAgileEncryptionDoc, error) {
+// resolveCryptoMaxSpinCount 按容器限额计算MS-OFFCRYPTO与保护哈希允许的最大迭代轮数（0表示放开至uint32上限）
+// 入参: limits 容器安全限额配置
+// 返回: int64 最大允许spinCount，0表示不限
+func resolveCryptoMaxSpinCount(limits ContainerLimits) int64 {
+	if limits.MaxDepth < 0 || limits.MaxPartBytes < 0 || limits.MaxTotalBytes < 0 {
+		return 0
+	}
+	return offCryptoMaxSpinCount
+}
+
+// parseAgileEncryptionDocWithLimits 按容器限额统一解析并筛选Agile加密描述中的全部有效口令加密器与证书加密器
+// 入参: xmlRaw EncryptionInfo流中偏移8字节起的XML原始字节切片, limits 容器安全限额配置
+// 返回: *parsedAgileEncryptionDoc 规范化后的Agile加密文档结构, error 不支持的加密算法或超限错误
+func parseAgileEncryptionDocWithLimits(xmlRaw []byte, limits ContainerLimits) (*parsedAgileEncryptionDoc, error) {
 	trimmed := bytes.TrimRight(xmlRaw, "\x00")
 	var doc agileEncryptionXML
 	if err := xml.Unmarshal(trimmed, &doc); err != nil {
@@ -502,16 +544,24 @@ func parseAgileEncryptionDoc(xmlRaw []byte) (*parsedAgileEncryptionDoc, error) {
 		return nil, ErrUnsupportedFormat
 	}
 	kdKeyLen := agileCipherKeyLen(cipherAlg, doc.KeyData.KeyBits)
+	maxSpin := resolveCryptoMaxSpinCount(limits)
 	var pwEncryptors []parsedAgilePasswordEncryptor
 	var certEncryptors []*agileEncryptedKeyXML
 	hasCertEncryptorDecl := false
+	var spinExceeded int64
 	for i := range doc.KeyEncryptors {
 		ke := doc.KeyEncryptors[i].EncryptedKey
 		if ke == nil {
 			continue
 		}
 		if doc.KeyEncryptors[i].URI == offCryptoPasswordURI {
-			if ke.SpinCount < 0 || ke.SpinCount > offCryptoMaxSpinCount {
+			if ke.SpinCount < 0 || ke.SpinCount > math.MaxUint32 {
+				continue
+			}
+			if maxSpin > 0 && ke.SpinCount > maxSpin {
+				if spinExceeded == 0 {
+					spinExceeded = ke.SpinCount
+				}
 				continue
 			}
 			keHashNew, keHashSize, herr := offCryptoHashFunc(ke.HashAlgorithm)
@@ -583,13 +633,15 @@ func parseAgileEncryptionDoc(xmlRaw []byte) (*parsedAgileEncryptionDoc, error) {
 		pwEncryptors:         pwEncryptors,
 		certEncryptors:       certEncryptors,
 		hasCertEncryptorDecl: hasCertEncryptorDecl,
+		spinCountExceeded:    spinExceeded,
+		maxSpinCount:         maxSpin,
 	}, nil
 }
 
-// parseEncryptionInfoStream 仅解析MS-OFFCRYPTO EncryptionInfo流元数据而不执行解密
-// 入参: encInfo EncryptionInfo流原始字节
-// 返回: *EncryptionInfo 解析出的完整加密元数据, error 不支持的加密版本或结构错误
-func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
+// parseEncryptionInfoStreamWithLimits 携带容器限额解析MS-OFFCRYPTO EncryptionInfo流元数据而不执行解密
+// 入参: encInfo EncryptionInfo流原始字节, limits 容器安全限额配置
+// 返回: *EncryptionInfo 解析出的完整加密元数据, error 不支持的加密版本、超限或结构错误
+func parseEncryptionInfoStreamWithLimits(encInfo []byte, limits ContainerLimits) (*EncryptionInfo, error) {
 	if len(encInfo) < 8 {
 		return nil, ErrUnsupportedFormat
 	}
@@ -597,11 +649,14 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 	minor := binary.LittleEndian.Uint16(encInfo[2:4])
 	switch {
 	case major == 4 && minor == 4:
-		parsed, err := parseAgileEncryptionDoc(encInfo[8:])
+		parsed, err := parseAgileEncryptionDocWithLimits(encInfo[8:], limits)
 		if err != nil {
 			return nil, err
 		}
 		if len(parsed.pwEncryptors) == 0 && len(parsed.certEncryptors) == 0 {
+			if parsed.spinCountExceeded > 0 {
+				return nil, fmt.Errorf("%w: agile encryption spinCount %d exceeds limit %d", ErrLimitExceeded, parsed.spinCountExceeded, parsed.maxSpinCount)
+			}
 			return nil, ErrUnsupportedFormat
 		}
 		spinCount := 0
@@ -1592,7 +1647,7 @@ func decryptOOXMLWithKeyContextWithLimits(ctx context.Context, r io.ReaderAt, si
 	dispatch := func(pw []byte, key crypto.Decrypter) (io.ReaderAt, int64, *EncryptionInfo, error) {
 		switch {
 		case major == 4 && minor == 4:
-			return decryptAgileOOXMLWithKey(ctx, encInfo[8:], pkgRA, pkgSize, pw, key, skipIntegrity)
+			return decryptAgileOOXMLWithKeyLimits(ctx, encInfo[8:], pkgRA, pkgSize, pw, key, skipIntegrity, limits)
 		case (major == 2 || major == 3 || major == 4) && minor == 2:
 			if len(encInfo) < 12 {
 				return nil, 0, nil, ErrUnsupportedFormat
@@ -1675,8 +1730,11 @@ func encryptAgileOOXMLStreamContextWithConfig(ctx context.Context, w io.Writer, 
 	if err := validateEncryptionCredentials(opts); err != nil {
 		return err
 	}
-	if opts.SpinCount < 0 || opts.SpinCount > offCryptoMaxSpinCount {
+	if opts.SpinCount < 0 || int64(opts.SpinCount) > math.MaxUint32 {
 		return ErrInvalidArgument
+	}
+	if opts.SpinCount > offCryptoMaxSpinCount {
+		return fmt.Errorf("%w: agile encryption spinCount %d exceeds limit %d", ErrLimitExceeded, opts.SpinCount, offCryptoMaxSpinCount)
 	}
 	for _, cert := range opts.Certificates {
 		if cert == nil || len(cert.Raw) == 0 {
@@ -1703,33 +1761,33 @@ func encryptAgileOOXMLStreamContextWithConfig(ctx context.Context, w io.Writer, 
 		return err
 	}
 	keyLen := keyBits / 8
+	hasPassword := len(opts.Password) > 0
+	var randBuf [160]byte
+	defer clear(randBuf[:])
+	totalRand := 16 + keyLen + hashSize
+	if hasPassword {
+		totalRand += 32
+	}
+	if _, err := rand.Read(randBuf[:totalRand]); err != nil {
+		return err
+	}
+	off := 0
 	var keyDataSalt [16]byte
-	secretKey := make([]byte, keyLen)
-	hmacKey := make([]byte, hashSize)
-	defer clear(secretKey)
-	defer clear(hmacKey)
-	if _, err := rand.Read(keyDataSalt[:]); err != nil {
-		return err
-	}
-	if _, err := rand.Read(secretKey); err != nil {
-		return err
-	}
-	if _, err := rand.Read(hmacKey); err != nil {
-		return err
-	}
+	copy(keyDataSalt[:], randBuf[off:off+16])
+	off += 16
+	secretKey := randBuf[off : off+keyLen]
+	off += keyLen
+	hmacKey := randBuf[off : off+hashSize]
+	off += hashSize
 	b64 := base64.StdEncoding.EncodeToString
 	var keyEncBuf bytes.Buffer
-	hasPassword := len(opts.Password) > 0
 	if hasPassword {
 		var keyEncSalt [16]byte
 		var verifierInput [16]byte
 		defer clear(verifierInput[:])
-		if _, err := rand.Read(keyEncSalt[:]); err != nil {
-			return err
-		}
-		if _, err := rand.Read(verifierInput[:]); err != nil {
-			return err
-		}
+		copy(keyEncSalt[:], randBuf[off:off+16])
+		off += 16
+		copy(verifierInput[:], randBuf[off:off+16])
 		pwUTF16 := passwordToUTF16LE(opts.Password)
 		defer clear(pwUTF16)
 		hSpin, err := agileSpinHash(ctx, hashNew, keyEncSalt[:], pwUTF16, int64(spinCount))
@@ -1811,6 +1869,7 @@ func encryptAgileOOXMLStreamContextWithConfig(ctx context.Context, w io.Writer, 
 	encPkgLen := int64(8) + fullSegs*offCryptoSegmentSize + ((tailPlain + 15) &^ 15)
 	var memBuf *bytes.Buffer
 	var tmpFile *os.File
+	var tmpBW *bufio.Writer
 	var pkgSink io.Writer
 	if encPkgLen <= offCryptoStreamMemLimit {
 		memBuf = bytes.NewBuffer(make([]byte, 0, int(encPkgLen)))
@@ -1843,7 +1902,15 @@ func encryptAgileOOXMLStreamContextWithConfig(ctx context.Context, w io.Writer, 
 				_ = tmpFile.Close()
 				_ = os.Remove(tmpPath)
 			}()
-			pkgSink = tmpFile
+			tmpBW = cryptoBufWriterPool.Get().(*bufio.Writer)
+			tmpBW.Reset(tmpFile)
+			defer func() {
+				if tmpBW != nil {
+					tmpBW.Reset(io.Discard)
+					cryptoBufWriterPool.Put(tmpBW)
+				}
+			}()
+			pkgSink = tmpBW
 		}
 	}
 	mac := hmac.New(hashNew, hmacKey)
@@ -1853,38 +1920,92 @@ func encryptAgileOOXMLStreamContextWithConfig(ctx context.Context, w io.Writer, 
 		return err
 	}
 	mac.Write(szHdr[:])
-	var plainBuf [offCryptoSegmentSize]byte
-	var cipherBuf [offCryptoSegmentSize]byte
-	defer clear(plainBuf[:])
-	defer clear(cipherBuf[:])
+	batchPtr := cryptoBatch64KPool.Get().(*[offCryptoBatchSize]byte)
+	maxBatchUsed := 0
+	defer func() {
+		if maxBatchUsed > 0 {
+			clear(batchPtr[:maxBatchUsed])
+		}
+		cryptoBatch64KPool.Put(batchPtr)
+	}()
+	isCFB := chaining == "ChainingModeCFB"
+	ivHash := hashNew()
 	rem := plainSize
 	segIdx := uint32(0)
+	maxProcs := runtime.GOMAXPROCS(0)
 	for rem > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		segPlain := int(min(int64(offCryptoSegmentSize), rem))
-		if _, err := io.ReadFull(plain, plainBuf[:segPlain]); err != nil {
+		batchPlain := int(min(int64(offCryptoBatchSize), rem))
+		if _, err := io.ReadFull(plain, batchPtr[:batchPlain]); err != nil {
+			if batchPlain > maxBatchUsed {
+				maxBatchUsed = batchPlain
+			}
 			return err
 		}
-		paddedLen := (segPlain + 15) &^ 15
-		if paddedLen > segPlain {
-			clear(plainBuf[segPlain:paddedLen])
+		segCount := (batchPlain + offCryptoSegmentSize - 1) / offCryptoSegmentSize
+		lastPlain := batchPlain - (segCount-1)*offCryptoSegmentSize
+		lastPadded := (lastPlain + 15) &^ 15
+		if lastPadded > lastPlain {
+			clear(batchPtr[(segCount-1)*offCryptoSegmentSize+lastPlain : (segCount-1)*offCryptoSegmentSize+lastPadded])
 		}
-		var idxLE [4]byte
-		binary.LittleEndian.PutUint32(idxLE[:], segIdx)
-		iv := agileDeriveIV(hashNew, keyDataSalt[:], idxLE[:], aes.BlockSize)
-		if chaining == "ChainingModeCFB" {
-			aesCFB8Encrypt(block, iv, cipherBuf[:paddedLen], plainBuf[:paddedLen])
+		batchCipherLen := (segCount-1)*offCryptoSegmentSize + lastPadded
+		if batchCipherLen > maxBatchUsed {
+			maxBatchUsed = batchCipherLen
+		}
+		encryptRange := func(h hash.Hash, lo, hi int) {
+			var idxLE [4]byte
+			var ivBuf [aes.BlockSize]byte
+			var sumBuf [64]byte
+			for s := lo; s < hi; s++ {
+				off := s * offCryptoSegmentSize
+				segLen := offCryptoSegmentSize
+				if s == segCount-1 {
+					segLen = lastPadded
+				}
+				binary.LittleEndian.PutUint32(idxLE[:], segIdx+uint32(s))
+				iv := agileDeriveIVInto(h, keyDataSalt[:], idxLE[:], ivBuf[:], sumBuf[:0])
+				segSlice := batchPtr[off : off+segLen]
+				if isCFB {
+					aesCFB8Encrypt(block, iv, segSlice, segSlice)
+				} else {
+					cipher.NewCBCEncrypter(block, iv).CryptBlocks(segSlice, segSlice)
+				}
+			}
+			clear(ivBuf[:])
+			clear(sumBuf[:])
+		}
+		if segCount >= 8 && maxProcs > 1 {
+			workers := min(maxProcs, segCount/2, 8)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for wi := 0; wi < workers; wi++ {
+				lo := wi * segCount / workers
+				hi := (wi + 1) * segCount / workers
+				go func(start, end int) {
+					defer wg.Done()
+					encryptRange(hashNew(), start, end)
+				}(lo, hi)
+			}
+			wg.Wait()
 		} else {
-			cipher.NewCBCEncrypter(block, iv).CryptBlocks(cipherBuf[:paddedLen], plainBuf[:paddedLen])
+			encryptRange(ivHash, 0, segCount)
 		}
-		if _, err := pkgSink.Write(cipherBuf[:paddedLen]); err != nil {
+		if _, err := pkgSink.Write(batchPtr[:batchCipherLen]); err != nil {
 			return err
 		}
-		mac.Write(cipherBuf[:paddedLen])
-		rem -= int64(segPlain)
-		segIdx++
+		mac.Write(batchPtr[:batchCipherLen])
+		rem -= int64(batchPlain)
+		segIdx += uint32(segCount)
+	}
+	if tmpBW != nil {
+		if err := tmpBW.Flush(); err != nil {
+			return err
+		}
+		tmpBW.Reset(io.Discard)
+		cryptoBufWriterPool.Put(tmpBW)
+		tmpBW = nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2051,20 +2172,23 @@ func encryptStandardOOXMLStreamContextWithReader(ctx context.Context, w io.Write
 	})
 }
 
-// decryptAgileOOXMLWithKey 解析Agile Encryption XML并支持多口令、扩展算法与多X.509证书容错解密后构造4KB随机解密读取器
-// 入参: ctx 取消上下文, xmlRaw EncryptionInfo中的XML字节切片, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度, password 解密口令字节切片, decKey 可选私钥解密器, skipIntegrity 是否跳过完整性校验
-// 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密、校验或取消错误
-func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.ReaderAt, pkgSize int64, password []byte, decKey crypto.Decrypter, skipIntegrity bool) (io.ReaderAt, int64, *EncryptionInfo, error) {
+// decryptAgileOOXMLWithKeyLimits 按容器限额解析Agile Encryption XML并支持多口令、扩展算法与多X.509证书容错解密
+// 入参: ctx 取消上下文, xmlRaw EncryptionInfo中的XML字节切片, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度, password 解密口令字节切片, decKey 可选私钥解密器, skipIntegrity 是否跳过完整性校验, limits 容器安全限额配置
+// 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密、限额、校验或取消错误
+func decryptAgileOOXMLWithKeyLimits(ctx context.Context, xmlRaw []byte, pkgRA io.ReaderAt, pkgSize int64, password []byte, decKey crypto.Decrypter, skipIntegrity bool, limits ContainerLimits) (io.ReaderAt, int64, *EncryptionInfo, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, nil, err
 		}
 	}
-	parsed, err := parseAgileEncryptionDoc(xmlRaw)
+	parsed, err := parseAgileEncryptionDocWithLimits(xmlRaw, limits)
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	if len(parsed.pwEncryptors) == 0 && len(parsed.certEncryptors) == 0 {
+		if parsed.spinCountExceeded > 0 {
+			return nil, 0, nil, fmt.Errorf("%w: agile encryption spinCount %d exceeds limit %d", ErrLimitExceeded, parsed.spinCountExceeded, parsed.maxSpinCount)
+		}
 		if parsed.hasCertEncryptorDecl && decKey != nil && len(password) == 0 {
 			return nil, 0, nil, ErrInvalidKey
 		}
@@ -2143,8 +2267,12 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 		return nil, 0, nil, ErrInvalidKey
 	}
 	if len(pwEncryptors) == 0 {
+		if parsed.spinCountExceeded > 0 {
+			return nil, 0, nil, fmt.Errorf("%w: agile encryption spinCount %d exceeds limit %d", ErrLimitExceeded, parsed.spinCountExceeded, parsed.maxSpinCount)
+		}
 		return nil, 0, nil, ErrEncrypted
 	}
+	maxSpin := resolveCryptoMaxSpinCount(limits)
 	pwUTF16 := passwordToUTF16LE(password)
 	defer clear(pwUTF16)
 	var buildErr error
@@ -2155,7 +2283,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			}
 		}
 		pe := &pwEncryptors[i]
-		hSpin, serr := agileSpinHash(ctx, pe.hashNew, pe.salt, pwUTF16, int64(pe.spinCount))
+		hSpin, serr := agileSpinHashWithLimit(ctx, pe.hashNew, pe.salt, pwUTF16, int64(pe.spinCount), maxSpin)
 		if serr != nil {
 			return nil, 0, nil, serr
 		}
@@ -2447,6 +2575,22 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 	return nil, false, ErrInvalidPassword
 }
 
+// isInMemoryReaderAt 判断随机读取器是否完全基于内存切片支持零磁盘I/O重读
+// 入参: ra 待检测随机读取器
+// 返回: bool 是否为内存数据源
+func isInMemoryReaderAt(ra io.ReaderAt) bool {
+	switch v := ra.(type) {
+	case *bytes.Reader:
+		return true
+	case *cfbSectorReaderAt:
+		return v != nil && isInMemoryReaderAt(v.r)
+	case *cfbMiniReaderAt:
+		return v != nil && isInMemoryReaderAt(v.r)
+	default:
+		return false
+	}
+}
+
 // verifyAgileIntegrity 单趟流式校验EncryptedPackage整体HMAC完整性并兼容hashSize与saltSize两种HMAC Key长度
 // 入参: ctx 取消上下文, di XML数据完整性节点, cipherAlg 对称加密算法名, keyBits 密钥位宽, secretKey 主解密密钥, kdSalt 密文包盐值, saltSize 声明盐值长度, blockSize 分组字节大小, hashSize 摘要字节大小, chaining 分组链接模式, hashNew 哈希构造器, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度
 // 返回: error 完整性校验或取消错误
@@ -2474,18 +2618,77 @@ func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg 
 	if len(decHmacVal) < hashSize {
 		return fmt.Errorf("%w: truncated data integrity hmac", ErrIntegrity)
 	}
-	var macs []hash.Hash
-	if len(decHmacKey) >= hashSize {
-		macs = append(macs, hmac.New(hashNew, decHmacKey[:hashSize]))
-	}
-	if saltSize > 0 && saltSize != hashSize && len(decHmacKey) >= saltSize {
-		macs = append(macs, hmac.New(hashNew, decHmacKey[:saltSize]))
-	}
-	if len(macs) == 0 {
+	hasHashKey := len(decHmacKey) >= hashSize
+	hasSaltKey := saltSize > 0 && saltSize != hashSize && len(decHmacKey) >= saltSize
+	if !hasHashKey && !hasSaltKey {
 		return fmt.Errorf("%w: truncated data integrity hmac", ErrIntegrity)
 	}
-	buf := make([]byte, 32768)
-	defer clear(buf)
+	wantVal := decHmacVal[:hashSize]
+	bufPtr := cryptoVerifyBufPool.Get().(*[32768]byte)
+	buf := bufPtr[:]
+	maxRead := 0
+	defer func() {
+		if maxRead > 0 {
+			clear(buf[:maxRead])
+		}
+		cryptoVerifyBufPool.Put(bufPtr)
+	}()
+	checkSingle := func(key []byte) (bool, error) {
+		m := hmac.New(hashNew, key)
+		for off := int64(0); off < pkgSize; {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			n := len(buf)
+			if int64(n) > pkgSize-off {
+				n = int(pkgSize - off)
+			}
+			got, rerr := pkgRA.ReadAt(buf[:n], off)
+			if got > 0 {
+				if got > maxRead {
+					maxRead = got
+				}
+				m.Write(buf[:got])
+				off += int64(got)
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) && off == pkgSize {
+					break
+				}
+				return false, rerr
+			}
+		}
+		var sumBuf [64]byte
+		calc := m.Sum(sumBuf[:0])
+		ok := subtle.ConstantTimeCompare(calc, wantVal) == 1
+		clear(calc)
+		return ok, nil
+	}
+	if !hasSaltKey || !hasHashKey || isInMemoryReaderAt(pkgRA) {
+		if hasHashKey {
+			ok, cerr := checkSingle(decHmacKey[:hashSize])
+			if cerr != nil {
+				return cerr
+			}
+			if ok {
+				return nil
+			}
+		}
+		if hasSaltKey {
+			ok, cerr := checkSingle(decHmacKey[:saltSize])
+			if cerr != nil {
+				return cerr
+			}
+			if ok {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: hmac mismatch", ErrIntegrity)
+	}
+	macHash := hmac.New(hashNew, decHmacKey[:hashSize])
+	macSalt := hmac.New(hashNew, decHmacKey[:saltSize])
 	for off := int64(0); off < pkgSize; {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -2498,9 +2701,11 @@ func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg 
 		}
 		got, rerr := pkgRA.ReadAt(buf[:n], off)
 		if got > 0 {
-			for _, m := range macs {
-				m.Write(buf[:got])
+			if got > maxRead {
+				maxRead = got
 			}
+			macHash.Write(buf[:got])
+			macSalt.Write(buf[:got])
 			off += int64(got)
 		}
 		if rerr != nil {
@@ -2510,14 +2715,18 @@ func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg 
 			return rerr
 		}
 	}
-	wantVal := decHmacVal[:hashSize]
-	for _, m := range macs {
-		calc := m.Sum(nil)
-		ok := subtle.ConstantTimeCompare(calc, wantVal) == 1
-		clear(calc)
-		if ok {
-			return nil
-		}
+	var sumBuf [64]byte
+	calc1 := macHash.Sum(sumBuf[:0])
+	ok1 := subtle.ConstantTimeCompare(calc1, wantVal) == 1
+	clear(calc1)
+	if ok1 {
+		return nil
+	}
+	calc2 := macSalt.Sum(sumBuf[:0])
+	ok2 := subtle.ConstantTimeCompare(calc2, wantVal) == 1
+	clear(calc2)
+	if ok2 {
+		return nil
 	}
 	return fmt.Errorf("%w: hmac mismatch", ErrIntegrity)
 }
@@ -2832,14 +3041,25 @@ func hashProtectionPasswordContext(ctx context.Context, password []byte, algorit
 // 入参: ctx 取消上下文, password 待校验口令字节切片, ph 保护哈希记录
 // 返回: bool 口令是否匹配, error 超限、不支持算法或取消错误
 func verifyProtectionPasswordContext(ctx context.Context, password []byte, ph ProtectionHash) (bool, error) {
+	return verifyProtectionPasswordContextWithLimits(ctx, password, ph, ContainerLimits{})
+}
+
+// verifyProtectionPasswordContextWithLimits 按容器限额携带上下文校验口令是否匹配ECMA-376 Agile迭代保护哈希或经典16位XOR口令哈希
+// 入参: ctx 取消上下文, password 待校验口令字节切片, ph 保护哈希记录, limits 容器安全限额配置
+// 返回: bool 口令是否匹配, error 超限、不支持算法或取消错误
+func verifyProtectionPasswordContextWithLimits(ctx context.Context, password []byte, ph ProtectionHash, limits ContainerLimits) (bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 	}
 	if len(ph.Hash) > 0 {
-		if ph.SpinCount < 0 || ph.SpinCount > offCryptoMaxSpinCount {
-			return false, ErrUnsupportedFormat
+		if ph.SpinCount < 0 {
+			return false, ErrInvalidArgument
+		}
+		maxSpin := resolveCryptoMaxSpinCount(limits)
+		if maxSpin > 0 && int64(ph.SpinCount) > maxSpin {
+			return false, fmt.Errorf("%w: protection spinCount %d exceeds limit %d", ErrLimitExceeded, ph.SpinCount, maxSpin)
 		}
 		_, hashNew, err := protectionHashFunc(ph.Algorithm)
 		if err != nil {
@@ -2847,7 +3067,7 @@ func verifyProtectionPasswordContext(ctx context.Context, password []byte, ph Pr
 		}
 		pwUTF16 := passwordToUTF16LE(password)
 		defer clear(pwUTF16)
-		calc, err := protectionSpinHashContext(ctx, hashNew, ph.Salt, pwUTF16, ph.SpinCount)
+		calc, err := protectionSpinHashContextWithLimit(ctx, hashNew, ph.Salt, pwUTF16, ph.SpinCount, maxSpin)
 		if err != nil {
 			return false, err
 		}
@@ -2946,13 +3166,23 @@ func protectionHashFunc(name string) (string, func() hash.Hash, error) {
 // 入参: ctx 取消上下文, hashNew 哈希构造器, salt 随机盐字节切片, pwUTF16 UTF-16LE口令字节切片, spinCount 迭代轮数
 // 返回: []byte 最终迭代摘要字节切片, error 超限或取消错误
 func protectionSpinHashContext(ctx context.Context, hashNew func() hash.Hash, salt, pwUTF16 []byte, spinCount int) ([]byte, error) {
+	return protectionSpinHashContextWithLimit(ctx, hashNew, salt, pwUTF16, spinCount, offCryptoMaxSpinCount)
+}
+
+// protectionSpinHashContextWithLimit 按指定轮数上限执行ECMA-376迭代保护哈希并定期检测取消（maxSpin<=0表示不限）
+// 入参: ctx 取消上下文, hashNew 哈希构造器, salt 随机盐字节切片, pwUTF16 UTF-16LE口令字节切片, spinCount 迭代轮数, maxSpin 最大迭代轮数上限
+// 返回: []byte 最终迭代摘要字节切片, error 超限或取消错误
+func protectionSpinHashContextWithLimit(ctx context.Context, hashNew func() hash.Hash, salt, pwUTF16 []byte, spinCount int, maxSpin int64) ([]byte, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
-	if spinCount < 0 || spinCount > offCryptoMaxSpinCount {
-		return nil, ErrUnsupportedFormat
+	if spinCount < 0 {
+		return nil, ErrInvalidArgument
+	}
+	if maxSpin > 0 && int64(spinCount) > maxSpin {
+		return nil, fmt.Errorf("%w: protection spinCount %d exceeds limit %d", ErrLimitExceeded, spinCount, maxSpin)
 	}
 	h := hashNew()
 	h.Write(salt)
@@ -3344,19 +3574,51 @@ func newAgileCipherBlock(alg string, key []byte, keyBits int) (cipher.Block, err
 
 // agileSpinHash 按MS-OFFCRYPTO第2.3.4.11节执行口令加盐及spinCount轮迭代哈希并每4096轮响应上下文取消
 // 入参: ctx 取消上下文, hashNew 哈希构造器, salt 随机盐字节切片, pwUTF16 UTF-16LE口令字节切片, spinCount 迭代轮数
-// 返回: []byte 最终迭代摘要字节切片, error 取消错误
+// 返回: []byte 最终迭代摘要字节切片, error 超限或取消错误
 func agileSpinHash(ctx context.Context, hashNew func() hash.Hash, salt, pwUTF16 []byte, spinCount int64) ([]byte, error) {
+	return agileSpinHashWithLimit(ctx, hashNew, salt, pwUTF16, spinCount, offCryptoMaxSpinCount)
+}
+
+// agileSpinHashWithLimit 按指定轮数上限执行MS-OFFCRYPTO第2.3.4.11节口令迭代哈希并每4096轮响应上下文取消（maxSpin<=0表示不限）
+// 入参: ctx 取消上下文, hashNew 哈希构造器, salt 随机盐字节切片, pwUTF16 UTF-16LE口令字节切片, spinCount 迭代轮数, maxSpin 最大迭代轮数上限
+// 返回: []byte 最终迭代摘要字节切片, error 超限或取消错误
+func agileSpinHashWithLimit(ctx context.Context, hashNew func() hash.Hash, salt, pwUTF16 []byte, spinCount, maxSpin int64) ([]byte, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
-	if spinCount < 0 || spinCount > offCryptoMaxSpinCount {
-		return nil, ErrUnsupportedFormat
+	if spinCount < 0 || spinCount > math.MaxUint32 {
+		return nil, ErrInvalidArgument
+	}
+	if maxSpin > 0 && spinCount > maxSpin {
+		return nil, fmt.Errorf("%w: agile spinCount %d exceeds limit %d", ErrLimitExceeded, spinCount, maxSpin)
 	}
 	h := hashNew()
 	h.Write(salt)
 	h.Write(pwUTF16)
+	hSize := h.Size()
+	var frame [4 + 64]byte
+	if hSize <= 64 {
+		h.Sum(frame[4:4])
+		frameSlice := frame[:4+hSize]
+		for i := int64(0); i < spinCount; i++ {
+			if ctx != nil && i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					clear(frame[:])
+					return nil, err
+				}
+			}
+			binary.LittleEndian.PutUint32(frameSlice[:4], uint32(i))
+			h.Reset()
+			h.Write(frameSlice)
+			h.Sum(frame[4:4])
+		}
+		out := make([]byte, hSize)
+		copy(out, frame[4:4+hSize])
+		clear(frame[:])
+		return out, nil
+	}
 	digest := h.Sum(nil)
 	var iterLE [4]byte
 	for i := int64(0); i < spinCount; i++ {
@@ -3387,15 +3649,28 @@ func agileDeriveKey(hashNew func() hash.Hash, hSpin, blockKey []byte, keyLen int
 	return padOrTruncate(raw, keyLen, 0x36)
 }
 
+// agileDeriveIVInto 复用哈希实例与调用方目标缓冲按MS-OFFCRYPTO第2.3.4.12节零堆分配派生初始化向量
+// 入参: h 可复用哈希实例, salt 盐值字节切片, blockKey 段编号或块密钥字节切片, dst 目标IV缓冲切片, sumScratch 摘要复用切片
+// 返回: []byte 派生后的初始化向量切片视图
+func agileDeriveIVInto(h hash.Hash, salt, blockKey, dst, sumScratch []byte) []byte {
+	h.Reset()
+	h.Write(salt)
+	h.Write(blockKey)
+	raw := h.Sum(sumScratch[:0])
+	n := copy(dst, raw)
+	for i := n; i < len(dst); i++ {
+		dst[i] = 0x36
+	}
+	return dst
+}
+
 // agileDeriveIV 按MS-OFFCRYPTO第2.3.4.12节派生段或完整性校验初始化向量
 // 入参: hashNew 哈希构造器, salt 盐值字节切片, blockKey 段编号或块密钥字节切片, blockSize 分组字节大小
 // 返回: []byte 派生后的初始化向量
 func agileDeriveIV(hashNew func() hash.Hash, salt, blockKey []byte, blockSize int) []byte {
-	h := hashNew()
-	h.Write(salt)
-	h.Write(blockKey)
-	raw := h.Sum(nil)
-	return padOrTruncate(raw, blockSize, 0x36)
+	var sumBuf [64]byte
+	out := make([]byte, blockSize)
+	return agileDeriveIVInto(hashNew(), salt, blockKey, out, sumBuf[:0])
 }
 
 // standardDeriveKeyContext 携带上下文按MS-OFFCRYPTO第2.3.4.7节执行Standard Encryption密钥派生
@@ -3602,6 +3877,13 @@ func (p ProtectionHash) VerifyPassword(password []byte) bool {
 // 返回: bool 口令是否匹配, error 超限、不支持算法或取消错误
 func (p ProtectionHash) VerifyPasswordContext(ctx context.Context, password []byte) (bool, error) {
 	return verifyProtectionPasswordContext(ctx, password, p)
+}
+
+// VerifyPasswordContextWithLimits 携带上下文与容器限额校验给定口令是否匹配当前ECMA-376保护哈希
+// 入参: ctx 取消上下文, password 待校验口令字节切片, limits 容器安全限额配置
+// 返回: bool 口令是否匹配, error 超限、不支持算法或取消错误
+func (p ProtectionHash) VerifyPasswordContextWithLimits(ctx context.Context, password []byte, limits ContainerLimits) (bool, error) {
+	return verifyProtectionPasswordContextWithLimits(ctx, password, p, limits)
 }
 
 // Error 返回IRM保护错误文本
@@ -3829,7 +4111,25 @@ func (w *cryptoCtxWriter) Write(p []byte) (int, error) {
 	return w.w.Write(p)
 }
 
-// ReadAt 按4KB分段按需解密并支持高并发任意偏移随机读取与精确明文截断
+// acquireHash 从实例对象池借出或新建Agile段IV派生用hash.Hash
+// 返回: hash.Hash 哈希实例
+func (r *decryptSegmentReaderAt) acquireHash() hash.Hash {
+	if v := r.hashPool.Get(); v != nil {
+		return v.(hash.Hash)
+	}
+	return r.hashNew()
+}
+
+// releaseHash 重置并将Agile段IV派生用hash.Hash归还实例对象池
+// 入参: h 待归还的哈希实例
+func (r *decryptSegmentReaderAt) releaseHash(h hash.Hash) {
+	if h != nil {
+		h.Reset()
+		r.hashPool.Put(h)
+	}
+}
+
+// ReadAt 按4KB分段按需解密并支持高并发任意偏移随机读取、跨段合并批读与精确明文截断
 // 入参: p 目标接收缓冲区, off 明文读取起始偏移
 // 返回: int 实际读取字节数, error 读取或EOF错误
 func (r *decryptSegmentReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -3848,21 +4148,275 @@ func (r *decryptSegmentReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		want = int(r.plainSize - off)
 		eof = true
 	}
-	done := 0
-	for done < want {
-		cur := off + int64(done)
-		segIdx := uint32(cur / offCryptoSegmentSize)
-		segOff := int(cur % offCryptoSegmentSize)
-		n, err := r.copyFromSegment(p[done:want], segIdx, segOff)
-		done += n
-		if err != nil {
-			return done, err
-		}
+	firstSeg := uint32(off / offCryptoSegmentSize)
+	lastSeg := uint32((off + int64(want) - 1) / offCryptoSegmentSize)
+	var done int
+	var err error
+	if lastSeg > firstSeg {
+		done, err = r.readMultiSegments(p[:want], off)
+	} else {
+		segOff := int(off % offCryptoSegmentSize)
+		done, err = r.copyFromSegment(p[:want], firstSeg, segOff)
+	}
+	if err != nil {
+		return done, err
 	}
 	if eof {
 		return done, io.EOF
 	}
 	return done, nil
+}
+
+// readMultiSegments 对跨多4KB分段读请求优先命中缓存前缀，并将连续未命中段合并为单次连续ReadAt批量解密
+// 入参: dst 目标接收切片, off 明文读取起始偏移
+// 返回: int 实际读取字节数, error 读取、关闭或截断错误
+func (r *decryptSegmentReaderAt) readMultiSegments(dst []byte, off int64) (int, error) {
+	done := 0
+	want := len(dst)
+	for done < want {
+		cur := off + int64(done)
+		startSeg := uint32(cur / offCryptoSegmentSize)
+		endSeg := uint32((off + int64(want) - 1) / offCryptoSegmentSize)
+		if endSeg-startSeg+1 > offCryptoBatchSegs {
+			endSeg = startSeg + offCryptoBatchSegs - 1
+		}
+		var saltStack [64]byte
+		var saltCopy []byte
+		var rc2Copy rc2Cipher
+		isRC2 := false
+		var blk cipher.Block
+		bs := r.blockSize
+		r.mu.Lock()
+		if r.closed || r.block == nil {
+			r.mu.Unlock()
+			return done, os.ErrClosed
+		}
+		hitCached := false
+		for done < want {
+			cPos := off + int64(done)
+			sIdx := uint32(cPos / offCryptoSegmentSize)
+			if sIdx > endSeg {
+				break
+			}
+			sOff := int(cPos % offCryptoSegmentSize)
+			found := -1
+			for i := range r.cache {
+				if r.cache[i].valid && r.cache[i].segIdx == sIdx {
+					found = i
+					break
+				}
+			}
+			if found < 0 {
+				break
+			}
+			hitCached = true
+			r.tick++
+			r.cache[found].tick = r.tick
+			data := r.cache[found].data
+			if sOff >= len(data) {
+				r.mu.Unlock()
+				return done, io.ErrUnexpectedEOF
+			}
+			done += copy(dst[done:want], data[sOff:])
+		}
+		if done >= want {
+			r.mu.Unlock()
+			return done, nil
+		}
+		if hitCached {
+			r.mu.Unlock()
+			continue
+		}
+		missStart := startSeg
+		missEnd := missStart
+		for seg := missStart + 1; seg <= endSeg; seg++ {
+			cached := false
+			for i := range r.cache {
+				if r.cache[i].valid && r.cache[i].segIdx == seg {
+					cached = true
+					break
+				}
+			}
+			if cached {
+				break
+			}
+			missEnd = seg
+		}
+		if missEnd == missStart {
+			r.mu.Unlock()
+			n, err := r.copyFromSegment(dst[done:want], missStart, int(cur%offCryptoSegmentSize))
+			done += n
+			if err != nil {
+				return done, err
+			}
+			continue
+		}
+		blk = r.block
+		if rc2, ok := blk.(*rc2Cipher); ok {
+			rc2Copy = *rc2
+			blk = &rc2Copy
+			isRC2 = true
+		}
+		if r.agile {
+			if len(r.salt) <= len(saltStack) {
+				saltCopy = saltStack[:len(r.salt)]
+				copy(saltCopy, r.salt)
+			} else {
+				saltCopy = bytes.Clone(r.salt)
+			}
+		}
+		r.mu.Unlock()
+		segCount := int(missEnd - missStart + 1)
+		lastSegStart := int64(missEnd) * offCryptoSegmentSize
+		lastSegPlain := int(min(int64(offCryptoSegmentSize), r.plainSize-lastSegStart))
+		lastPadded := ((lastSegPlain + bs - 1) / bs) * bs
+		totalPadded := (segCount-1)*offCryptoSegmentSize + lastPadded
+		pkgOff := 8 + int64(missStart)*offCryptoSegmentSize
+		if pkgOff+int64(totalPadded) > r.pkgSize {
+			clear(saltCopy)
+			if isRC2 {
+				clear(rc2Copy.xkey[:])
+			}
+			return done, io.ErrUnexpectedEOF
+		}
+		batchPtr := cryptoBatch64KPool.Get().(*[offCryptoBatchSize]byte)
+		batch := batchPtr[:totalPadded]
+		n, rerr := r.pkg.ReadAt(batch, pkgOff)
+		if (rerr != nil && (!errors.Is(rerr, io.EOF) || n < totalPadded)) || n < totalPadded {
+			clear(batch)
+			cryptoBatch64KPool.Put(batchPtr)
+			clear(saltCopy)
+			if isRC2 {
+				clear(rc2Copy.xkey[:])
+			}
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return done, rerr
+			}
+			return done, io.ErrUnexpectedEOF
+		}
+		var h hash.Hash
+		if r.agile {
+			h = r.acquireHash()
+		}
+		isCFB := r.agile && strings.TrimSpace(r.chaining) == "ChainingModeCFB"
+		var ivStack [aes.BlockSize]byte
+		var ivSlice []byte
+		if r.agile {
+			if bs <= len(ivStack) {
+				ivSlice = ivStack[:bs]
+			} else {
+				ivSlice = make([]byte, bs)
+			}
+		}
+		var idxLE [4]byte
+		var sumBuf [64]byte
+		var lastRaw *[offCryptoSegmentSize]byte
+		var lastPlainLen int
+		for s := 0; s < segCount && done < want; s++ {
+			segIdx := missStart + uint32(s)
+			segStart := int64(segIdx) * offCryptoSegmentSize
+			segPlain := int(min(int64(offCryptoSegmentSize), r.plainSize-segStart))
+			segPadded := offCryptoSegmentSize
+			if s == segCount-1 {
+				segPadded = lastPadded
+			}
+			segBuf := batch[s*offCryptoSegmentSize : s*offCryptoSegmentSize+segPadded]
+			if r.agile {
+				binary.LittleEndian.PutUint32(idxLE[:], segIdx)
+				iv := agileDeriveIVInto(h, saltCopy, idxLE[:], ivSlice, sumBuf[:0])
+				if isCFB {
+					aesCFB8Decrypt(blk, iv, segBuf, segBuf)
+				} else {
+					cipher.NewCBCDecrypter(blk, iv).CryptBlocks(segBuf, segBuf)
+				}
+			} else {
+				aesECBDecrypt(blk, segBuf, segBuf)
+			}
+			segOff := int((off + int64(done)) - segStart)
+			if segOff < 0 || segOff >= segPlain {
+				clear(ivSlice)
+				clear(sumBuf[:])
+				r.releaseHash(h)
+				clear(batch)
+				cryptoBatch64KPool.Put(batchPtr)
+				clear(saltCopy)
+				if isRC2 {
+					clear(rc2Copy.xkey[:])
+				}
+				return done, io.ErrUnexpectedEOF
+			}
+			done += copy(dst[done:want], segBuf[segOff:segPlain])
+			if s == segCount-1 {
+				lastRaw = cryptoSeg4KPool.Get().(*[offCryptoSegmentSize]byte)
+				copy(lastRaw[:segPlain], segBuf[:segPlain])
+				lastPlainLen = segPlain
+			}
+		}
+		clear(ivSlice)
+		clear(sumBuf[:])
+		r.releaseHash(h)
+		clear(batch)
+		cryptoBatch64KPool.Put(batchPtr)
+		clear(saltCopy)
+		if isRC2 {
+			clear(rc2Copy.xkey[:])
+		}
+		if lastRaw != nil {
+			r.insertCacheSlot(missEnd, lastRaw, lastPlainLen)
+		}
+	}
+	return done, nil
+}
+
+// insertCacheSlot 将新解密的4KB分段放入LRU缓存并将被淘汰或重复槽位底层缓冲清零归还对象池
+// 入参: segIdx 分段索引, raw 池化4KB明文数组指针, plainLen 有效明文字节长度
+func (r *decryptSegmentReaderAt) insertCacheSlot(segIdx uint32, raw *[offCryptoSegmentSize]byte, plainLen int) {
+	var oldRaw *[offCryptoSegmentSize]byte
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		clear(raw[:])
+		cryptoSeg4KPool.Put(raw)
+		return
+	}
+	r.tick++
+	oldestIdx := 0
+	oldestTick := ^uint64(0)
+	exists := false
+	for i := range r.cache {
+		if r.cache[i].valid && r.cache[i].segIdx == segIdx {
+			r.cache[i].tick = r.tick
+			exists = true
+			break
+		}
+		if !r.cache[i].valid {
+			oldestIdx = i
+			oldestTick = 0
+		} else if r.cache[i].tick < oldestTick {
+			oldestTick = r.cache[i].tick
+			oldestIdx = i
+		}
+	}
+	if !exists {
+		oldRaw = r.cache[oldestIdx].raw
+		if oldRaw == nil && cap(r.cache[oldestIdx].data) > 0 {
+			clear(r.cache[oldestIdx].data[:cap(r.cache[oldestIdx].data)])
+		}
+		r.cache[oldestIdx] = segmentCacheSlot{
+			segIdx: segIdx,
+			valid:  true,
+			tick:   r.tick,
+			data:   raw[:plainLen],
+			raw:    raw,
+		}
+	} else {
+		oldRaw = raw
+	}
+	r.mu.Unlock()
+	if oldRaw != nil {
+		clear(oldRaw[:])
+		cryptoSeg4KPool.Put(oldRaw)
+	}
 }
 
 // Close 清零解密分段缓存中的明文缓冲、盐值与分组密码密钥状态并标记读取器已关闭
@@ -3871,9 +4425,11 @@ func (r *decryptSegmentReaderAt) Close() error {
 	if r == nil {
 		return nil
 	}
+	var toRelease [offCryptoCacheSlots]*[offCryptoSegmentSize]byte
+	relCnt := 0
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
@@ -3884,15 +4440,23 @@ func (r *decryptSegmentReaderAt) Close() error {
 	clear(r.salt)
 	r.salt = nil
 	for i := range r.cache {
-		if cap(r.cache[i].data) > 0 {
+		if r.cache[i].raw != nil {
+			toRelease[relCnt] = r.cache[i].raw
+			relCnt++
+		} else if cap(r.cache[i].data) > 0 {
 			clear(r.cache[i].data[:cap(r.cache[i].data)])
 		}
 		r.cache[i] = segmentCacheSlot{}
 	}
+	r.mu.Unlock()
+	for i := 0; i < relCnt; i++ {
+		clear(toRelease[i][:])
+		cryptoSeg4KPool.Put(toRelease[i])
+	}
 	return nil
 }
 
-// copyFromSegment 先短锁查缓存，未命中时无锁执行底层I/O与分组解密后再短锁更新LRU槽位
+// copyFromSegment 先短锁查缓存，未命中时在锁外派生IV并执行底层I/O与分组解密后再短锁更新LRU槽位
 // 入参: dst 目标接收切片, segIdx 4KB分段索引, segOff 段内字节偏移
 // 返回: int 实际拷贝字节数, error 读取或截断错误
 func (r *decryptSegmentReaderAt) copyFromSegment(dst []byte, segIdx uint32, segOff int) (int, error) {
@@ -3915,7 +4479,6 @@ func (r *decryptSegmentReaderAt) copyFromSegment(dst []byte, segIdx uint32, segO
 			return n, nil
 		}
 	}
-	var iv []byte
 	bs := r.blockSize
 	blk := r.block
 	var rc2Copy rc2Cipher
@@ -3925,15 +4488,22 @@ func (r *decryptSegmentReaderAt) copyFromSegment(dst []byte, segIdx uint32, segO
 		blk = &rc2Copy
 		isRC2 = true
 	}
+	var saltStack [64]byte
+	var saltCopy []byte
 	if r.agile {
-		var idxLE [4]byte
-		binary.LittleEndian.PutUint32(idxLE[:], segIdx)
-		iv = agileDeriveIV(r.hashNew, r.salt, idxLE[:], bs)
+		if len(r.salt) <= len(saltStack) {
+			saltCopy = saltStack[:len(r.salt)]
+			copy(saltCopy, r.salt)
+		} else {
+			saltCopy = bytes.Clone(r.salt)
+		}
 	}
 	r.mu.Unlock()
-	defer clear(iv)
 	if isRC2 {
 		defer clear(rc2Copy.xkey[:])
+	}
+	if len(saltCopy) > 0 {
+		defer clear(saltCopy)
 	}
 	segStart := int64(segIdx) * offCryptoSegmentSize
 	segPlain := int(min(int64(offCryptoSegmentSize), r.plainSize-segStart))
@@ -3942,20 +4512,40 @@ func (r *decryptSegmentReaderAt) copyFromSegment(dst []byte, segIdx uint32, segO
 	if pkgOff+int64(paddedLen) > r.pkgSize {
 		return 0, io.ErrUnexpectedEOF
 	}
-	buf := make([]byte, paddedLen)
+	raw := cryptoSeg4KPool.Get().(*[offCryptoSegmentSize]byte)
+	buf := raw[:paddedLen]
 	n, err := r.pkg.ReadAt(buf, pkgOff)
 	if err != nil && (!errors.Is(err, io.EOF) || n < paddedLen) {
+		clear(buf)
+		cryptoSeg4KPool.Put(raw)
 		return 0, err
 	}
 	if n < paddedLen {
+		clear(buf)
+		cryptoSeg4KPool.Put(raw)
 		return 0, io.ErrUnexpectedEOF
 	}
 	if r.agile {
+		var idxLE [4]byte
+		var ivStack [aes.BlockSize]byte
+		var sumBuf [64]byte
+		var ivSlice []byte
+		if bs <= len(ivStack) {
+			ivSlice = ivStack[:bs]
+		} else {
+			ivSlice = make([]byte, bs)
+		}
+		binary.LittleEndian.PutUint32(idxLE[:], segIdx)
+		h := r.acquireHash()
+		iv := agileDeriveIVInto(h, saltCopy, idxLE[:], ivSlice, sumBuf[:0])
+		r.releaseHash(h)
 		if strings.TrimSpace(r.chaining) == "ChainingModeCFB" {
 			aesCFB8Decrypt(blk, iv, buf, buf)
 		} else {
 			cipher.NewCBCDecrypter(blk, iv).CryptBlocks(buf, buf)
 		}
+		clear(ivSlice)
+		clear(sumBuf[:])
 	} else {
 		aesECBDecrypt(blk, buf, buf)
 	}
@@ -3964,48 +4554,12 @@ func (r *decryptSegmentReaderAt) copyFromSegment(dst []byte, segIdx uint32, segO
 	}
 	segData := buf[:segPlain]
 	if segOff >= len(segData) {
-		clear(buf)
+		clear(raw[:])
+		cryptoSeg4KPool.Put(raw)
 		return 0, io.ErrUnexpectedEOF
 	}
 	copied := copy(dst, segData[segOff:])
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		clear(buf)
-		return 0, os.ErrClosed
-	}
-	r.tick++
-	oldestIdx := 0
-	oldestTick := ^uint64(0)
-	exists := false
-	for i := range r.cache {
-		if r.cache[i].valid && r.cache[i].segIdx == segIdx {
-			r.cache[i].tick = r.tick
-			exists = true
-			break
-		}
-		if !r.cache[i].valid {
-			oldestIdx = i
-			oldestTick = 0
-		} else if r.cache[i].tick < oldestTick {
-			oldestTick = r.cache[i].tick
-			oldestIdx = i
-		}
-	}
-	if !exists {
-		if cap(r.cache[oldestIdx].data) > 0 {
-			clear(r.cache[oldestIdx].data[:cap(r.cache[oldestIdx].data)])
-		}
-		r.cache[oldestIdx] = segmentCacheSlot{
-			segIdx: segIdx,
-			valid:  true,
-			tick:   r.tick,
-			data:   segData,
-		}
-	} else {
-		clear(buf)
-	}
-	r.mu.Unlock()
+	r.insertCacheSlot(segIdx, raw, segPlain)
 	return copied, nil
 }
 

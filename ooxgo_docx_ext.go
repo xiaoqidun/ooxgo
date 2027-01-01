@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -167,18 +167,27 @@ type docxFieldParsed struct {
 	formatSwitches []string
 }
 
+// docxFormulaCellRange 表示公式依赖扫描提取的表格单元格矩形坐标闭区间[r0..r1,c0..c1]
+type docxFormulaCellRange struct {
+	r0 int
+	r1 int
+	c0 int
+	c1 int
+}
+
 // docxFormulaNode 表示全文档公式依赖图中的单个表格或正文公式求值节点
 type docxFormulaNode struct {
-	tblIdx    int
-	row       int
-	col       int
-	run       *WordRun
-	expr      string
-	numFmt    string
-	textFmt   string
-	bookmarks []string
-	cellDeps  [][2]int
-	varDeps   []string
+	tblIdx     int
+	row        int
+	col        int
+	run        *WordRun
+	expr       string
+	numFmt     string
+	textFmt    string
+	bookmarks  []string
+	cellDeps   [][2]int
+	cellRanges []docxFormulaCellRange
+	varDeps    []string
 }
 
 // docxFormulaGridCtx 传递动态域求值时所属表格的真实文本网格与单元格坐标
@@ -4918,44 +4927,44 @@ func docxExtractFormulaDeps(expr string, numRows, numCols, curR, curC int) ([][2
 	return docxExtractFormulaDepsContext(context.Background(), expr, numRows, numCols, curR, curC)
 }
 
-// docxExtractFormulaDepsContext 携带上下文并按表格边界与步数上限安全扫描Word公式依赖单元格与书签变量集合
+// docxExtractFormulaDepsRangesContext 携带上下文以O(|expr|)时间提取公式依赖的单元格矩形区间与书签变量名，彻底消除步数截断
 // 入参: ctx 取消上下文, expr 公式主体表达式, numRows 所属表格行数（正文公式为0）, numCols 所属表格列数, curR 当前行索引, curC 当前列索引
-// 返回: [][2]int 依赖单元格行列坐标切片, []string 依赖书签变量名切片
-func docxExtractFormulaDepsContext(ctx context.Context, expr string, numRows, numCols, curR, curC int) ([][2]int, []string) {
-	var cells [][2]int
+// 返回: []docxFormulaCellRange 依赖单元格矩形区间切片, []string 依赖书签变量名切片
+func docxExtractFormulaDepsRangesContext(ctx context.Context, expr string, numRows, numCols, curR, curC int) ([]docxFormulaCellRange, []string) {
+	var ranges []docxFormulaCellRange
 	var varNames []string
-	seenCell := make(map[[2]int]bool)
+	seenRange := make(map[docxFormulaCellRange]bool)
 	seenVar := make(map[string]bool)
-	steps := 0
-	aborted := false
-	checkStep := func() bool {
-		if aborted {
-			return false
+	addRange := func(r0, r1, c0, c1 int) {
+		if numRows <= 0 || numCols <= 0 {
+			return
 		}
-		steps++
-		if steps > docxMaxFormulaDepSteps {
-			aborted = true
-			return false
+		if r0 > r1 {
+			r0, r1 = r1, r0
 		}
-		if ctx != nil && (steps&0xFF) == 0 && ctx.Err() != nil {
-			aborted = true
-			return false
+		if c0 > c1 {
+			c0, c1 = c1, c0
 		}
-		return true
-	}
-	addCell := func(r, c int) bool {
-		if !checkStep() {
-			return false
+		if r1 < 0 || c1 < 0 || r0 >= numRows || c0 >= numCols {
+			return
 		}
-		if r < 0 || c < 0 || r >= numRows || c >= numCols || (r == curR && c == curC) {
-			return true
+		if r0 < 0 {
+			r0 = 0
 		}
-		k := [2]int{r, c}
-		if !seenCell[k] {
-			seenCell[k] = true
-			cells = append(cells, k)
+		if r1 >= numRows {
+			r1 = numRows - 1
 		}
-		return true
+		if c0 < 0 {
+			c0 = 0
+		}
+		if c1 >= numCols {
+			c1 = numCols - 1
+		}
+		rg := docxFormulaCellRange{r0: r0, r1: r1, c0: c0, c1: c1}
+		if !seenRange[rg] {
+			seenRange[rg] = true
+			ranges = append(ranges, rg)
+		}
 	}
 	addVar := func(name string) {
 		low := strings.ToLower(strings.TrimSpace(name))
@@ -4966,7 +4975,7 @@ func docxExtractFormulaDepsContext(ctx context.Context, expr string, numRows, nu
 		varNames = append(varNames, low)
 	}
 	s := expr
-	for i := 0; i < len(s) && !aborted; {
+	for i := 0; i < len(s); {
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
@@ -5024,31 +5033,7 @@ func docxExtractFormulaDepsContext(ctx context.Context, expr string, numRows, nu
 			r0, c0, ok0 := docxParseTableCellRefEx(ident, curR, curC)
 			r1, c1, ok1 := docxParseTableCellRefEx(ident2, curR, curC)
 			if ok0 && ok1 {
-				if r0 > r1 {
-					r0, r1 = r1, r0
-				}
-				if c0 > c1 {
-					c0, c1 = c1, c0
-				}
-				if r0 < 0 {
-					r0 = 0
-				}
-				if r1 >= numRows {
-					r1 = numRows - 1
-				}
-				if c0 < 0 {
-					c0 = 0
-				}
-				if c1 >= numCols {
-					c1 = numCols - 1
-				}
-				for r := r0; r <= r1 && !aborted; r++ {
-					for c := c0; c <= c1 && !aborted; c++ {
-						if !addCell(r, c) {
-							break
-						}
-					}
-				}
+				addRange(r0, r1, c0, c1)
 				i = k
 				continue
 			}
@@ -5057,44 +5042,64 @@ func docxExtractFormulaDepsContext(ctx context.Context, expr string, numRows, nu
 		if numRows > 0 && numCols > 0 {
 			switch up {
 			case "ABOVE":
-				if curC >= 0 && curC < numCols {
-					limitR := min(curR, numRows)
-					for r := 0; r < limitR && !aborted; r++ {
-						addCell(r, curC)
-					}
+				if curC >= 0 && curC < numCols && curR > 0 {
+					addRange(0, curR-1, curC, curC)
 				}
 				continue
 			case "BELOW":
-				if curC >= 0 && curC < numCols {
-					startR := max(curR+1, 0)
-					for r := startR; r < numRows && !aborted; r++ {
-						addCell(r, curC)
-					}
+				if curC >= 0 && curC < numCols && curR+1 < numRows {
+					addRange(curR+1, numRows-1, curC, curC)
 				}
 				continue
 			case "LEFT":
-				if curR >= 0 && curR < numRows {
-					limitC := min(curC, numCols)
-					for c := 0; c < limitC && !aborted; c++ {
-						addCell(curR, c)
-					}
+				if curR >= 0 && curR < numRows && curC > 0 {
+					addRange(curR, curR, 0, curC-1)
 				}
 				continue
 			case "RIGHT":
-				if curR >= 0 && curR < numRows {
-					startC := max(curC+1, 0)
-					for c := startC; c < numCols && !aborted; c++ {
-						addCell(curR, c)
-					}
+				if curR >= 0 && curR < numRows && curC+1 < numCols {
+					addRange(curR, curR, curC+1, numCols-1)
 				}
 				continue
 			}
 			if r, c, ok := docxParseTableCellRefEx(ident, curR, curC); ok && r >= 0 && r < numRows && c >= 0 && c < numCols {
-				addCell(r, c)
+				addRange(r, r, c, c)
 				continue
 			}
 		}
 		addVar(ident)
+	}
+	return ranges, varNames
+}
+
+// docxExtractFormulaDepsContext 携带上下文并按表格边界安全扫描Word公式依赖单元格与书签变量集合
+// 入参: ctx 取消上下文, expr 公式主体表达式, numRows 所属表格行数（正文公式为0）, numCols 所属表格列数, curR 当前行索引, curC 当前列索引
+// 返回: [][2]int 依赖单元格行列坐标切片, []string 依赖书签变量名切片
+func docxExtractFormulaDepsContext(ctx context.Context, expr string, numRows, numCols, curR, curC int) ([][2]int, []string) {
+	ranges, varNames := docxExtractFormulaDepsRangesContext(ctx, expr, numRows, numCols, curR, curC)
+	if len(ranges) == 0 {
+		return nil, varNames
+	}
+	var cells [][2]int
+	seenCell := make(map[[2]int]bool)
+	steps := 0
+	for _, rg := range ranges {
+		for r := rg.r0; r <= rg.r1; r++ {
+			for c := rg.c0; c <= rg.c1; c++ {
+				steps++
+				if ctx != nil && (steps&0xFF) == 0 && ctx.Err() != nil {
+					return cells, varNames
+				}
+				if r == curR && c == curC {
+					continue
+				}
+				k := [2]int{r, c}
+				if !seenCell[k] {
+					seenCell[k] = true
+					cells = append(cells, k)
+				}
+			}
+		}
 	}
 	return cells, varNames
 }
@@ -5238,12 +5243,14 @@ func docxEvalFormulaNodesTopoWithBMGrids(grids [][][]string, bmGrids map[string]
 		c   int
 	}
 	cellProducers := make(map[cellKey][]int, len(nodes))
+	tblNodes := make(map[int][]int)
 	varProducers := make(map[string][]int)
 	for i := range nodes {
 		nd := &nodes[i]
 		if nd.tblIdx >= 0 {
 			ck := cellKey{tbl: nd.tblIdx, r: nd.row, c: nd.col}
 			cellProducers[ck] = append(cellProducers[ck], i)
+			tblNodes[nd.tblIdx] = append(tblNodes[nd.tblIdx], i)
 		}
 		for _, bm := range nd.bookmarks {
 			low := strings.ToLower(strings.TrimSpace(bm))
@@ -5268,6 +5275,25 @@ func docxEvalFormulaNodesTopoWithBMGrids(grids [][][]string, bmGrids map[string]
 			for _, rc := range nodes[i].cellDeps {
 				for _, prod := range cellProducers[cellKey{tbl: nodes[i].tblIdx, r: rc[0], c: rc[1]}] {
 					addEdge(prod)
+				}
+			}
+			if len(nodes[i].cellRanges) > 0 {
+				sameTbl := tblNodes[nodes[i].tblIdx]
+				for _, rg := range nodes[i].cellRanges {
+					if rg.r0 == rg.r1 && rg.c0 == rg.c1 {
+						if rg.r0 != nodes[i].row || rg.c0 != nodes[i].col {
+							for _, prod := range cellProducers[cellKey{tbl: nodes[i].tblIdx, r: rg.r0, c: rg.c0}] {
+								addEdge(prod)
+							}
+						}
+						continue
+					}
+					for _, prod := range sameTbl {
+						pnd := &nodes[prod]
+						if pnd.row >= rg.r0 && pnd.row <= rg.r1 && pnd.col >= rg.c0 && pnd.col <= rg.c1 && (pnd.row != nodes[i].row || pnd.col != nodes[i].col) {
+							addEdge(prod)
+						}
+					}
 				}
 			}
 		}
@@ -5310,8 +5336,12 @@ func docxEvalFormulaNodesTopoWithBMGrids(grids [][][]string, bmGrids map[string]
 		}
 	}
 	visited := make([]bool, len(nodes))
+	inCycle := make([]bool, len(nodes))
 	for head := 0; head < len(queue); head++ {
 		u := queue[head]
+		if visited[u] {
+			continue
+		}
 		visited[u] = true
 		evalOne(u)
 		for _, v := range adj[u] {
@@ -5323,6 +5353,12 @@ func docxEvalFormulaNodesTopoWithBMGrids(grids [][][]string, bmGrids map[string]
 	}
 	for i := range nodes {
 		if !visited[i] {
+			inCycle[i] = true
+		}
+	}
+	for i := range nodes {
+		if inCycle[i] && !visited[i] {
+			visited[i] = true
 			evalOne(i)
 		}
 	}
@@ -5349,23 +5385,23 @@ func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
 					if textFmt == "" {
 						textFmt = run.FieldFormat
 					}
-					cDeps, vDeps := docxExtractFormulaDeps(expr, numRows, maxCols, ri, col)
+					cRanges, vDeps := docxExtractFormulaDepsRangesContext(context.Background(), expr, numRows, maxCols, ri, col)
 					var bms []string
 					if bp != nil {
 						bms = append(bms, bp.Bookmarks...)
 					}
 					bms = append(bms, run.BookmarkNames...)
 					nodes = append(nodes, docxFormulaNode{
-						tblIdx:    0,
-						row:       ri,
-						col:       col,
-						run:       run,
-						expr:      expr,
-						numFmt:    numFmt,
-						textFmt:   textFmt,
-						bookmarks: bms,
-						cellDeps:  cDeps,
-						varDeps:   vDeps,
+						tblIdx:     0,
+						row:        ri,
+						col:        col,
+						run:        run,
+						expr:       expr,
+						numFmt:     numFmt,
+						textFmt:    textFmt,
+						bookmarks:  bms,
+						cellRanges: cRanges,
+						varDeps:    vDeps,
 					})
 				}
 			}
@@ -5475,20 +5511,20 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 					if textFmt == "" {
 						textFmt = r.FieldFormat
 					}
-					cDeps, vDeps := docxExtractFormulaDepsContext(ctx, expr, numRows, numCols, curR, curC)
+					cRanges, vDeps := docxExtractFormulaDepsRangesContext(ctx, expr, numRows, numCols, curR, curC)
 					bms := append([]string(nil), p.Bookmarks...)
 					bms = append(bms, r.BookmarkNames...)
 					nodes = append(nodes, docxFormulaNode{
-						tblIdx:    tblIdx,
-						row:       curR,
-						col:       curC,
-						run:       r,
-						expr:      expr,
-						numFmt:    numFmt,
-						textFmt:   textFmt,
-						bookmarks: bms,
-						cellDeps:  cDeps,
-						varDeps:   vDeps,
+						tblIdx:     tblIdx,
+						row:        curR,
+						col:        curC,
+						run:        r,
+						expr:       expr,
+						numFmt:     numFmt,
+						textFmt:    textFmt,
+						bookmarks:  bms,
+						cellRanges: cRanges,
+						varDeps:    vDeps,
 					})
 				}
 			}
@@ -6196,10 +6232,31 @@ func docxBuildTabLeaderElements(fonts *fontCatalog, leader string, x0, x1, baseY
 	if math.IsNaN(rawCount) || math.IsInf(rawCount, 0) || rawCount <= 0 {
 		return nil
 	}
-	count := docxMaxTabLeaderCount
-	if rawCount < float64(docxMaxTabLeaderCount) {
-		count = int(rawCount)
+	if rawCount > float64(docxMaxTabLeaderCount) {
+		ly := baseY - fontSize*0.08
+		strokeW := math.Max(fontSize*0.09, 0.6)
+		dashOn := math.Max(chW*0.45, strokeW)
+		capStyle := gfxgo.CapRound
+		switch strings.ToLower(leader) {
+		case "hyphen":
+			ly = baseY - fontSize*0.30
+			dashOn = math.Max(chW*0.75, strokeW)
+			capStyle = gfxgo.CapButt
+		case "middledot":
+			ly = baseY - fontSize*0.32
+		}
+		dashOff := math.Max(step-dashOn, 0.5)
+		return []SceneElement{{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:    docxLinePath(gridStart, ly, endLimit, ly),
+				Stroke:  &SceneStroke{Paint: SolidScenePaint(color), Width: strokeW, Cap: capStyle, Join: gfxgo.JoinMiter, Dash: []float64{dashOn, dashOff}},
+				Matrix:  gfxgo.Identity(),
+				Opacity: 1,
+			},
+		}}
 	}
+	count := int(rawCount)
 	txt := strings.Repeat(ch, count)
 	st := buildSceneText(fonts, gridStart, baseY-fontSize*0.8, fontSize, "Calibri", false, false, color, txt)
 	st.Baseline = baseY

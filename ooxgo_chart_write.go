@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -2875,26 +2875,30 @@ func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcP
 		return nil, merr
 	}
 	data = processed
-	dec := xml.NewDecoder(bytes.NewReader(data))
+	maxDepth := 0
+	if pkg != nil {
+		maxDepth = pkg.maxDepth
+	}
+	sc := acquireStrictXMLScannerWithDepth(data, maxDepth)
+	defer releaseXMLScanner(sc)
 	rootFound := false
 	rootIsEx := false
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
-		}
-		if se, ok := tok.(xml.StartElement); ok && !rootFound {
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && !rootFound {
 			rootFound = true
-			if se.Name.Local != "chartSpace" {
+			if !sc.isLocal("chartSpace") {
 				return nil, fmt.Errorf("%w: unexpected chart root element", ErrUnsupportedFormat)
 			}
-			if strings.Contains(strings.ToLower(se.Name.Space), "chartex") {
+			if strings.Contains(strings.ToLower(sc.namespaceURI()), "chartex") {
 				rootIsEx = true
 			}
 		}
+	}
+	if sc.strictErr != nil {
+		if errors.Is(sc.strictErr, ErrLimitExceeded) {
+			return nil, sc.strictErr
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, sc.strictErr)
 	}
 	if !rootFound {
 		return nil, fmt.Errorf("%w: missing chartSpace root element", ErrUnsupportedFormat)

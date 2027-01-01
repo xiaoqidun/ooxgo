@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -613,16 +613,25 @@ type dgmEngineState struct {
 	limits           *smartArtLimits
 }
 
-// smartArtLimits 管理单张SmartArt解析、布局与渲染期间的总盒数与嵌套深度上限及触限诊断告警
+// smartArtLimits 管理单张SmartArt解析、布局与渲染期间的总盒数、嵌套深度、轴步数上限及触限诊断告警
 type smartArtLimits struct {
 	maxTotalBoxes    int
 	maxDepth         int
 	mceMaxDepth      int
 	maxAxisResults   int
+	maxAxisSteps     int
 	warn             WarningFunc
 	part             string
 	warnedBoxLimit   bool
 	warnedDepthLimit bool
+	warnedAxisSteps  bool
+}
+
+// dgmBoxTreeIndex 保存整棵布局盒树的DFS进出时间戳与按小写节点名分组的前序索引
+type dgmBoxTreeIndex struct {
+	tin    map[*dgmBoxNode]int
+	tout   map[*dgmBoxNode]int
+	byName map[string][]*dgmBoxNode
 }
 
 // smartArtEmitWarning 向OPC包或字体目录注册的诊断回调发射非致命SmartArt告警
@@ -665,6 +674,7 @@ func resolveSmartArtLimits(pkg *opcPackage, fonts *fontCatalog, part string) *sm
 		maxTotalBoxes:  dgmMaxTotalBoxNodes,
 		maxDepth:       resolveOPCDepthLimit(pkg, smartArtMaxDepth),
 		maxAxisResults: dgmMaxAxisResults,
+		maxAxisSteps:   resolveOPCDepthLimit(pkg, dgmMaxAxisSteps),
 		part:           part,
 	}
 	if pkg != nil {
@@ -678,8 +688,31 @@ func resolveSmartArtLimits(pkg *opcPackage, fonts *fontCatalog, part string) *sm
 	if pkg != nil && (pkg.rawMaxPartBytes < 0 || pkg.maxDepth < 0) {
 		lim.maxTotalBoxes = 0
 		lim.maxAxisResults = 0
+		lim.maxAxisSteps = 0
 	}
 	return lim
+}
+
+// smartArtLimitsAxisSteps 返回当前SmartArt轴表达式步数上限（<=0表示放开不限）
+// 入参: lim SmartArt限额控制对象
+// 返回: int 最大轴求值步数，0表示不限
+func smartArtLimitsAxisSteps(lim *smartArtLimits) int {
+	if lim == nil {
+		return dgmMaxAxisSteps
+	}
+	if lim.maxAxisSteps < 0 {
+		return 0
+	}
+	return lim.maxAxisSteps
+}
+
+// smartArtLimitsAxisStepsExceeded 在轴表达式步数触限时发出单次去重诊断告警
+// 入参: lim SmartArt限额控制对象, count 实际轴步数, maxSteps 生效步数上限
+func smartArtLimitsAxisStepsExceeded(lim *smartArtLimits, count, maxSteps int) {
+	if lim != nil && lim.warn != nil && !lim.warnedAxisSteps {
+		lim.warnedAxisSteps = true
+		lim.warn(Diagnostic{Stage: "layout", Code: "smartArtAxisStepsExceeded", Part: lim.part, Message: fmt.Sprintf("smartart axis step count %d exceeds limit %d", count, maxSteps)})
+	}
 }
 
 // smartArtLimitsBoxExceeded 检查SmartArt累计盒数是否触及上限并在触限时发出单次去重诊断告警
@@ -8466,8 +8499,9 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 	if len(axes) == 0 {
 		axes = []string{"self"}
 	}
-	if len(axes) > dgmMaxAxisSteps {
-		axes = axes[:dgmMaxAxisSteps]
+	if maxSteps := smartArtLimitsAxisSteps(lim); maxSteps > 0 && len(axes) > maxSteps {
+		smartArtLimitsAxisStepsExceeded(lim, len(axes), maxSteps)
+		axes = axes[:maxSteps]
 	}
 	maxRes := smartArtLimitsAxisLimit(lim)
 	hitLimit := func(n int) bool {
@@ -9360,6 +9394,36 @@ func dgmCollectTargetBoxes(owner *dgmBoxNode, cFor, forName, ptType string) []*d
 	return out
 }
 
+// buildDgmBoxTreeIndex 单遍DFS为整棵布局盒树预建子树区间时间戳与byName前序索引
+// 入参: treeRoot 整棵布局盒树根节点
+// 返回: *dgmBoxTreeIndex 预建完成的盒树索引
+func buildDgmBoxTreeIndex(treeRoot *dgmBoxNode) *dgmBoxTreeIndex {
+	idx := &dgmBoxTreeIndex{
+		tin:    make(map[*dgmBoxNode]int, 32),
+		tout:   make(map[*dgmBoxNode]int, 32),
+		byName: make(map[string][]*dgmBoxNode, 16),
+	}
+	timer := 0
+	var dfs func(b *dgmBoxNode)
+	dfs = func(b *dgmBoxNode) {
+		if b == nil {
+			return
+		}
+		timer++
+		idx.tin[b] = timer
+		if b.def != nil && b.def.name != "" {
+			key := strings.ToLower(b.def.name)
+			idx.byName[key] = append(idx.byName[key], b)
+		}
+		for _, ch := range b.children {
+			dfs(ch)
+		}
+		idx.tout[b] = timer
+	}
+	dfs(treeRoot)
+	return idx
+}
+
 // dgmFindRefBoxes 解析约束refFor/refForName/refPtType引用的源盒集合（支持向上追溯兄弟与祖先作用域）
 // 入参: treeRoot 整棵布局盒树根节点, owner 约束所属盒节点, refFor 引用范围, refForName 引用节点名, refPtType 引用数据点类型
 // 返回: []*dgmBoxNode 匹配的引用源盒列表
@@ -9494,6 +9558,7 @@ func dgmResolveNamedConns(root *dgmBoxNode) {
 	if root == nil {
 		return
 	}
+	var treeIdx *dgmBoxTreeIndex
 	var walk func(b *dgmBoxNode)
 	walk = func(b *dgmBoxNode) {
 		if b == nil {
@@ -9503,6 +9568,9 @@ func dgmResolveNamedConns(root *dgmBoxNode) {
 			srcName := dgmAlgParam(b, "srcNode", "")
 			dstName := dgmAlgParam(b, "dstNode", "")
 			if srcName != "" || dstName != "" {
+				if treeIdx == nil {
+					treeIdx = buildDgmBoxTreeIndex(root)
+				}
 				scope := b.parent
 				if scope == nil {
 					scope = root
@@ -9511,7 +9579,7 @@ func dgmResolveNamedConns(root *dgmBoxNode) {
 					if nm == "" {
 						return nil
 					}
-					cands := dgmFindRefBoxes(root, scope, "des", nm, "")
+					cands := treeIdx.findRefBoxes(root, scope, "des", nm, "")
 					if len(cands) == 0 {
 						return nil
 					}
@@ -9573,8 +9641,12 @@ func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, 
 		owner   *dgmBoxNode
 		c       dgmConstr
 		cKey    string
+		lowKey  string
 		refKey  string
+		op      string
 		isBound bool
+		targets []*dgmBoxNode
+		refs    []*dgmBoxNode
 	}
 	var eqList, boundList []ownedConstr
 	var allBoxes []*dgmBoxNode
@@ -9589,7 +9661,15 @@ func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, 
 				cKey := dgmCanonConstrType(c.cType)
 				refKey := dgmCanonConstrType(c.refType)
 				op := strings.ToLower(strings.TrimSpace(c.op))
-				oc := ownedConstr{owner: b, c: c, cKey: cKey, refKey: refKey, isBound: op == "lte" || op == "gte"}
+				oc := ownedConstr{
+					owner:   b,
+					c:       c,
+					cKey:    cKey,
+					lowKey:  strings.ToLower(cKey),
+					refKey:  refKey,
+					op:      op,
+					isBound: op == "lte" || op == "gte",
+				}
 				if oc.isBound {
 					boundList = append(boundList, oc)
 				} else {
@@ -9605,12 +9685,26 @@ func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, 
 	if len(eqList) == 0 && len(boundList) == 0 {
 		return
 	}
+	treeIdx := buildDgmBoxTreeIndex(treeRoot)
+	for i := range boundList {
+		oc := &boundList[i]
+		oc.targets = treeIdx.collectTargetBoxes(oc.owner, oc.c.cFor, oc.c.forName, oc.c.ptType)
+		if len(oc.targets) > 0 && oc.refKey != "" {
+			oc.refs = treeIdx.findRefBoxes(treeRoot, oc.owner, oc.c.refFor, oc.c.refForName, oc.c.refPtType)
+		}
+	}
+	for i := range eqList {
+		oc := &eqList[i]
+		oc.targets = treeIdx.collectTargetBoxes(oc.owner, oc.c.cFor, oc.c.forName, oc.c.ptType)
+		if len(oc.targets) > 0 && oc.refKey != "" {
+			oc.refs = treeIdx.findRefBoxes(treeRoot, oc.owner, oc.c.refFor, oc.c.refForName, oc.c.refPtType)
+		}
+	}
 	const mmToPt = 72.0 / 25.4
-	evalRHS := func(oc ownedConstr) (float64, bool) {
+	evalRHS := func(oc *ownedConstr) (float64, bool) {
 		c := oc.c
 		if oc.refKey != "" {
-			refs := dgmFindRefBoxes(treeRoot, oc.owner, c.refFor, c.refForName, c.refPtType)
-			for _, rb := range refs {
+			for _, rb := range oc.refs {
 				if v, ok := dgmReadBoxConstrVal(rb, oc.refKey); ok {
 					rhs := v * c.fact
 					if !math.IsNaN(rhs) && !math.IsInf(rhs, 0) {
@@ -9642,28 +9736,28 @@ func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, 
 		box *dgmBoxNode
 		key string
 	}
+	clamps := make(map[varTargetKey]boundClamp)
 	for iter := 0; iter < 16; iter++ {
 		changed := false
-		clamps := make(map[varTargetKey]boundClamp)
-		for _, oc := range boundList {
-			targets := dgmCollectTargetBoxes(oc.owner, oc.c.cFor, oc.c.forName, oc.c.ptType)
-			if len(targets) == 0 {
+		clear(clamps)
+		for i := range boundList {
+			oc := &boundList[i]
+			if len(oc.targets) == 0 {
 				continue
 			}
 			rhs, ok := evalRHS(oc)
 			if !ok {
 				continue
 			}
-			op := strings.ToLower(strings.TrimSpace(oc.c.op))
-			for _, tb := range targets {
+			for _, tb := range oc.targets {
 				k := varTargetKey{box: tb, key: oc.cKey}
 				bc := clamps[k]
-				if op == "lte" {
+				if oc.op == "lte" {
 					if !bc.hasMax || rhs < bc.maxVal {
 						bc.hasMax = true
 						bc.maxVal = rhs
 					}
-				} else if op == "gte" {
+				} else if oc.op == "gte" {
 					if !bc.hasMin || rhs > bc.minVal {
 						bc.hasMin = true
 						bc.minVal = rhs
@@ -9673,6 +9767,9 @@ func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, 
 			}
 		}
 		applyClamp := func(tb *dgmBoxNode, key string, v float64) float64 {
+			if len(clamps) == 0 {
+				return v
+			}
 			if bc, ok := clamps[varTargetKey{box: tb, key: key}]; ok {
 				if bc.hasMax && v > bc.maxVal {
 					v = bc.maxVal
@@ -9683,18 +9780,17 @@ func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, 
 			}
 			return v
 		}
-		for _, oc := range eqList {
-			targets := dgmCollectTargetBoxes(oc.owner, oc.c.cFor, oc.c.forName, oc.c.ptType)
-			if len(targets) == 0 {
+		for i := range eqList {
+			oc := &eqList[i]
+			if len(oc.targets) == 0 {
 				continue
 			}
 			rhs, ok := evalRHS(oc)
 			if !ok {
 				continue
 			}
-			lowKey := strings.ToLower(oc.cKey)
-			for _, tb := range targets {
-				if geomOnly && tb.ruleLocked != nil && tb.ruleLocked[lowKey] {
+			for _, tb := range oc.targets {
+				if geomOnly && tb.ruleLocked != nil && tb.ruleLocked[oc.lowKey] {
 					continue
 				}
 				val := applyClamp(tb, oc.cKey, rhs)
@@ -13127,4 +13223,79 @@ func (el *SlideElement) SyncSmartArt(theme ...*Theme) error {
 	}
 	_, err := el.SmartArt.RebuildDrawingXML(el.Bounds, th)
 	return err
+}
+
+// collectTargetBoxes 利用预建byName与DFS区间索引按for/forName/ptType检索匹配盒节点切片（与原DFS顺序完全一致）
+// 入参: owner 约束所在盒节点, cFor 作用范围, forName 节点名过滤, ptType 数据点类型过滤
+// 返回: []*dgmBoxNode 匹配的盒节点切片
+func (idx *dgmBoxTreeIndex) collectTargetBoxes(owner *dgmBoxNode, cFor, forName, ptType string) []*dgmBoxNode {
+	if owner == nil {
+		return nil
+	}
+	if idx == nil || forName == "" {
+		return dgmCollectTargetBoxes(owner, cFor, forName, ptType)
+	}
+	scope := strings.ToLower(strings.TrimSpace(cFor))
+	if scope == "" || scope == "self" || scope == "ch" {
+		return dgmCollectTargetBoxes(owner, cFor, forName, ptType)
+	}
+	cands := idx.byName[strings.ToLower(forName)]
+	if len(cands) == 0 {
+		return nil
+	}
+	oIn, okIn := idx.tin[owner]
+	oOut := idx.tout[owner]
+	if !okIn {
+		return dgmCollectTargetBoxes(owner, cFor, forName, ptType)
+	}
+	checkPt := ptType != "" && !strings.EqualFold(ptType, "all")
+	lo := sort.Search(len(cands), func(i int) bool { return idx.tin[cands[i]] > oIn })
+	var out []*dgmBoxNode
+	for i := lo; i < len(cands); i++ {
+		b := cands[i]
+		bIn := idx.tin[b]
+		if bIn > oOut {
+			break
+		}
+		if checkPt && b.dataNode != nil && !dgmMatchPtType(b.dataNode, ptType) {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// findRefBoxes 利用预建byName与DFS区间索引解析约束refFor/refForName/refPtType引用的源盒集合
+// 入参: treeRoot 整棵布局盒树根节点, owner 约束所属盒节点, refFor 引用范围, refForName 引用节点名, refPtType 引用数据点类型
+// 返回: []*dgmBoxNode 匹配的引用源盒列表
+func (idx *dgmBoxTreeIndex) findRefBoxes(treeRoot, owner *dgmBoxNode, refFor, refForName, refPtType string) []*dgmBoxNode {
+	if owner == nil {
+		return nil
+	}
+	refs := idx.collectTargetBoxes(owner, refFor, refForName, refPtType)
+	if len(refs) > 0 {
+		return refs
+	}
+	if refForName != "" {
+		for anc := owner.parent; anc != nil; anc = anc.parent {
+			if anc.def != nil && strings.EqualFold(anc.def.name, refForName) {
+				return []*dgmBoxNode{anc}
+			}
+			if found := idx.collectTargetBoxes(anc, "des", refForName, refPtType); len(found) > 0 {
+				return found
+			}
+		}
+		if treeRoot != nil && treeRoot != owner {
+			if treeRoot.def != nil && strings.EqualFold(treeRoot.def.name, refForName) {
+				return []*dgmBoxNode{treeRoot}
+			}
+			if found := idx.collectTargetBoxes(treeRoot, "des", refForName, refPtType); len(found) > 0 {
+				return found
+			}
+		}
+	}
+	if owner.parent != nil && (refFor == "" || strings.EqualFold(refFor, "self")) {
+		return []*dgmBoxNode{owner.parent}
+	}
+	return nil
 }

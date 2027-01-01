@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -62,6 +62,19 @@ type colrV1PaintNode struct {
 type colrV1PaintPool struct {
 	nodes []colrV1PaintNode
 	memo  map[uint64]int
+}
+
+// subsetGPOSPairRec 保存PairPos Format 1单条配对定位记录
+type subsetGPOSPairRec struct {
+	second uint16
+	v1     gposValueDelta
+	v2     gposValueDelta
+}
+
+// subsetGPOSPairF2Group 保存PairPos Format 2按源class1聚合的新首字形列表
+type subsetGPOSPairF2Group struct {
+	origC1  uint16
+	newGIDs []uint16
 }
 
 // collectSubsetGSUBDependencies 按活跃GSUB排版特性迭代不动点收集保留字形可达的替换字形编号
@@ -1411,27 +1424,245 @@ func subsetGPOSSingleSubtable(sub []byte, oldGIDs []uint16, oldToNew map[uint16]
 	return buf.Bytes()
 }
 
-// subsetGPOSPairSubtable 裁剪并重编码单个GPOS PairPos Format 1或Format 2子表（完整保留VariationIndex）
+// encodeSubsetGPOSPairF1Chunk 将一批升序first字形与配对记录编码为单个PairPos Format 1子表（超uint16偏移返回nil）
+// 入参: firsts 升序新首字形切片, sets 与firsts对应的配对记录切片, origVF1 原值格式1, origVF2 原值格式2
+// 返回: []byte 编码后的PairPos Format 1子表字节切片，超限返回nil
+func encodeSubsetGPOSPairF1Chunk(firsts []uint16, sets [][]subsetGPOSPairRec, origVF1, origVF2 uint16) []byte {
+	if len(firsts) == 0 {
+		return nil
+	}
+	var allV1, allV2 []gposValueDelta
+	for _, list := range sets {
+		for _, rec := range list {
+			allV1 = append(allV1, rec.v1)
+			allV2 = append(allV2, rec.v2)
+		}
+	}
+	vf1 := effectiveGPOSValueFormat(origVF1, allV1...)
+	vf2 := effectiveGPOSValueFormat(origVF2, allV2...)
+	newVR1 := valueRecordSize(vf1)
+	newVR2 := valueRecordSize(vf2)
+	covBytes := encodeSubsetCoverage(firsts)
+	hdrLen := 10 + len(firsts)*2
+	if hdrLen > 0xFFFF {
+		return nil
+	}
+	poolBase := hdrLen + len(covBytes)
+	for _, list := range sets {
+		poolBase += 2 + len(list)*(2+newVR1+newVR2)
+	}
+	hdr := make([]byte, hdrLen)
+	binary.BigEndian.PutUint16(hdr[0:2], 1)
+	binary.BigEndian.PutUint16(hdr[2:4], uint16(hdrLen))
+	binary.BigEndian.PutUint16(hdr[4:6], vf1)
+	binary.BigEndian.PutUint16(hdr[6:8], vf2)
+	binary.BigEndian.PutUint16(hdr[8:10], uint16(len(firsts)))
+	var body bytes.Buffer
+	body.Write(covBytes)
+	var pool otVarIndexPool
+	var tmp [2]byte
+	for i, list := range sets {
+		off := hdrLen + body.Len()
+		if off > 0xFFFF {
+			return nil
+		}
+		binary.BigEndian.PutUint16(hdr[10+i*2:], uint16(off))
+		binary.BigEndian.PutUint16(tmp[:], uint16(len(list)))
+		body.Write(tmp[:])
+		for _, rec := range list {
+			binary.BigEndian.PutUint16(tmp[:], rec.second)
+			body.Write(tmp[:])
+			if !appendGPOSValueRecordEx(&body, vf1, rec.v1, &pool, poolBase) {
+				return nil
+			}
+			if !appendGPOSValueRecordEx(&body, vf2, rec.v2, &pool, poolBase) {
+				return nil
+			}
+		}
+	}
+	body.Write(pool.buf.Bytes())
+	return append(hdr, body.Bytes()...)
+}
+
+// splitSubsetGPOSPairF1Chunks 将PairPos Format 1记录按64KB偏移边界自动分片为多个不交Coverage子表
+// 入参: firsts 升序新首字形切片, sets 与firsts对应的配对记录切片, origVF1 原值格式1, origVF2 原值格式2
+// 返回: [][]byte 一个或多个合法PairPos Format 1子表切片
+func splitSubsetGPOSPairF1Chunks(firsts []uint16, sets [][]subsetGPOSPairRec, origVF1, origVF2 uint16) [][]byte {
+	if len(firsts) == 0 {
+		return nil
+	}
+	if whole := encodeSubsetGPOSPairF1Chunk(firsts, sets, origVF1, origVF2); len(whole) > 0 {
+		return [][]byte{whole}
+	}
+	var out [][]byte
+	for start := 0; start < len(firsts); {
+		lo, hi := 1, len(firsts)-start
+		var best []byte
+		bestCnt := 0
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			cand := encodeSubsetGPOSPairF1Chunk(firsts[start:start+mid], sets[start:start+mid], origVF1, origVF2)
+			if len(cand) > 0 {
+				best = cand
+				bestCnt = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if bestCnt == 0 {
+			start++
+			continue
+		}
+		out = append(out, best)
+		start += bestCnt
+	}
+	return out
+}
+
+// encodeSubsetGPOSPairF2Chunk 将指定一批class1分组编码为单个PairPos Format 2子表（自动压缩零列，超uint16偏移返回nil）
+// 入参: ps 源PairPos子表, groups 本批class1分组, c2All 全部保留旧class2列表, c2GIDs 每个旧class2对应的新字形切片, oldRecSize 单单元格源字节数
+// 返回: []byte 编码后的PairPos Format 2子表字节切片，无非零记录或超限返回nil
+func encodeSubsetGPOSPairF2Chunk(ps *gposPairSubtable, groups []subsetGPOSPairF2Group, c2All []uint16, c2GIDs map[uint16][]uint16, oldRecSize int) []byte {
+	if len(groups) == 0 {
+		return nil
+	}
+	recLen64 := uint64(len(ps.f2.records))
+	readCell := func(oc1, oc2 uint16) (gposValueDelta, gposValueDelta) {
+		off64 := (uint64(oc1)*uint64(ps.f2.class2Count) + uint64(oc2)) * uint64(oldRecSize)
+		if off64 <= recLen64 && uint64(oldRecSize) <= recLen64-off64 {
+			off := int(off64)
+			return readValueRecordFull(ps.f2.raw, ps.f2.records[off:off+ps.f2.vr1Size], ps.f2.valueFormat1),
+				readValueRecordFull(ps.f2.raw, ps.f2.records[off+ps.f2.vr1Size:off+oldRecSize], ps.f2.valueFormat2)
+		}
+		return gposValueDelta{}, gposValueDelta{}
+	}
+	c2Used := make([]uint16, 0, len(c2All))
+	c2Used = append(c2Used, 0)
+	hasNonZero := false
+	for _, oc2 := range c2All {
+		colNonZero := false
+		for _, g := range groups {
+			v1, v2 := readCell(g.origC1, oc2)
+			if v1 != (gposValueDelta{}) || v2 != (gposValueDelta{}) {
+				colNonZero = true
+				hasNonZero = true
+				break
+			}
+		}
+		if colNonZero && oc2 != 0 {
+			c2Used = append(c2Used, oc2)
+		}
+	}
+	if !hasNonZero {
+		return nil
+	}
+	totalCells64 := uint64(len(groups)) * uint64(len(c2Used))
+	if totalCells64 == 0 || totalCells64 > 0xFFFF {
+		return nil
+	}
+	totalCells := int(totalCells64)
+	v1List := make([]gposValueDelta, totalCells)
+	v2List := make([]gposValueDelta, totalCells)
+	cellIdx := 0
+	for _, g := range groups {
+		for _, oc2 := range c2Used {
+			v1, v2 := readCell(g.origC1, oc2)
+			v1List[cellIdx] = v1
+			v2List[cellIdx] = v2
+			cellIdx++
+		}
+	}
+	vf1 := effectiveGPOSValueFormat(ps.f2.valueFormat1, v1List...)
+	vf2 := effectiveGPOSValueFormat(ps.f2.valueFormat2, v2List...)
+	if vf1 == 0 && vf2 == 0 {
+		return nil
+	}
+	matSize := totalCells * (valueRecordSize(vf1) + valueRecordSize(vf2))
+	if 16+matSize > 0xFFFF {
+		return nil
+	}
+	var newCovGIDs []uint16
+	var cd1Items []otGIDClass
+	for newC1, g := range groups {
+		for _, ng := range g.newGIDs {
+			newCovGIDs = append(newCovGIDs, ng)
+			if newC1 != 0 {
+				cd1Items = append(cd1Items, otGIDClass{gid: ng, cls: uint16(newC1)})
+			}
+		}
+	}
+	sort.Slice(newCovGIDs, func(i, j int) bool { return newCovGIDs[i] < newCovGIDs[j] })
+	sort.Slice(cd1Items, func(i, j int) bool { return cd1Items[i].gid < cd1Items[j].gid })
+	var cd2Items []otGIDClass
+	for newC2 := 1; newC2 < len(c2Used); newC2++ {
+		for _, ng := range c2GIDs[c2Used[newC2]] {
+			cd2Items = append(cd2Items, otGIDClass{gid: ng, cls: uint16(newC2)})
+		}
+	}
+	sort.Slice(cd2Items, func(i, j int) bool { return cd2Items[i].gid < cd2Items[j].gid })
+	covBytes := encodeSubsetCoverage(newCovGIDs)
+	cd1Bytes := encodeSubsetClassDef(cd1Items)
+	cd2Bytes := encodeSubsetClassDef(cd2Items)
+	covOff := 16 + matSize
+	cd1Off := covOff + len(covBytes)
+	cd2Off := cd1Off + len(cd1Bytes)
+	poolBase := cd2Off + len(cd2Bytes)
+	if cd2Off > 0xFFFF {
+		return nil
+	}
+	var matrix bytes.Buffer
+	var pool otVarIndexPool
+	for i := 0; i < totalCells; i++ {
+		if !appendGPOSValueRecordEx(&matrix, vf1, v1List[i], &pool, poolBase) {
+			return nil
+		}
+		if !appendGPOSValueRecordEx(&matrix, vf2, v2List[i], &pool, poolBase) {
+			return nil
+		}
+	}
+	out := make([]byte, poolBase+pool.buf.Len())
+	binary.BigEndian.PutUint16(out[0:2], 2)
+	binary.BigEndian.PutUint16(out[2:4], uint16(covOff))
+	binary.BigEndian.PutUint16(out[4:6], vf1)
+	binary.BigEndian.PutUint16(out[6:8], vf2)
+	binary.BigEndian.PutUint16(out[8:10], uint16(cd1Off))
+	binary.BigEndian.PutUint16(out[10:12], uint16(cd2Off))
+	binary.BigEndian.PutUint16(out[12:14], uint16(len(groups)))
+	binary.BigEndian.PutUint16(out[14:16], uint16(len(c2Used)))
+	copy(out[16:], matrix.Bytes())
+	copy(out[covOff:], covBytes)
+	copy(out[cd1Off:], cd1Bytes)
+	copy(out[cd2Off:], cd2Bytes)
+	copy(out[poolBase:], pool.buf.Bytes())
+	return out
+}
+
+// subsetGPOSPairSubtable 裁剪并重编码单个GPOS PairPos Format 1或Format 2子表（单子表接口，保留兼容）
 // 入参: sub 源PairPos子表字节切片, oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射
-// 返回: []byte 裁剪后的PairPos子表字节切片，无有效调整返回nil
+// 返回: []byte 裁剪后的首个PairPos子表字节切片，无有效调整返回nil
 func subsetGPOSPairSubtable(sub []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) []byte {
+	subs := subsetGPOSPairSubtables(sub, oldGIDs, oldToNew)
+	if len(subs) == 0 {
+		return nil
+	}
+	return subs[0]
+}
+
+// subsetGPOSPairSubtables 裁剪并重编码GPOS PairPos Format 1/2子表，超64KB自动按互不相交Coverage分片输出供ExtensionPos 32位偏移封装
+// 入参: sub 源PairPos子表字节切片, oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射
+// 返回: [][]byte 一个或多个裁剪后的PairPos子表字节切片，无有效调整返回nil
+func subsetGPOSPairSubtables(sub []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) [][]byte {
 	ps, ok := parseGPOSPairSubtable(sub)
 	if !ok {
 		return nil
 	}
 	switch ps.format {
 	case 1:
-		type pairRec struct {
-			second uint16
-			v1     gposValueDelta
-			v2     gposValueDelta
-		}
 		var firsts []uint16
-		var sets [][]pairRec
-		var allV1, allV2 []gposValueDelta
+		var sets [][]subsetGPOSPairRec
 		recSize := 2 + ps.f1.vr1Size + ps.f1.vr2Size
 		totalPairs := 0
-		var prevSetMinBytes uint64
 		for _, oldG := range oldGIDs {
 			ci, hit := ps.f1.cov.lookup(oldG)
 			if !hit || ci >= len(ps.f1.pairSetOffs) {
@@ -1446,7 +1677,7 @@ func subsetGPOSPairSubtable(sub []byte, oldGIDs []uint16, oldToNew map[uint16]ui
 			if uint64(2)+uint64(cnt)*uint64(recSize) > uint64(len(rawSet)) {
 				continue
 			}
-			var kept []pairRec
+			var kept []subsetGPOSPairRec
 			for i := 0; i < cnt; i++ {
 				off := 2 + i*recSize
 				oldSec := binary.BigEndian.Uint16(rawSet[off : off+2])
@@ -1455,75 +1686,20 @@ func subsetGPOSPairSubtable(sub []byte, oldGIDs []uint16, oldToNew map[uint16]ui
 					continue
 				}
 				if totalPairs >= subsetMaxGPOSPairCount {
-					return nil
+					break
 				}
 				totalPairs++
 				v1 := readValueRecordFull(ps.f1.raw, rawSet[off+2:off+2+ps.f1.vr1Size], ps.f1.valueFormat1)
 				v2 := readValueRecordFull(ps.f1.raw, rawSet[off+2+ps.f1.vr1Size:off+recSize], ps.f1.valueFormat2)
-				kept = append(kept, pairRec{second: newSec, v1: v1, v2: v2})
-				allV1 = append(allV1, v1)
-				allV2 = append(allV2, v2)
+				kept = append(kept, subsetGPOSPairRec{second: newSec, v1: v1, v2: v2})
 			}
-			if len(kept) > 0 {
-				if len(kept) > 0xFFFF {
-					return nil
-				}
-				if len(firsts) > 0 && uint64(10)+uint64(len(firsts)+1)*2+4+prevSetMinBytes > 0xFFFF {
-					return nil
-				}
+			if len(kept) > 0 && len(kept) <= 0xFFFF {
 				sort.Slice(kept, func(i, j int) bool { return kept[i].second < kept[j].second })
 				firsts = append(firsts, oldToNew[oldG])
 				sets = append(sets, kept)
-				prevSetMinBytes += 2 + uint64(len(kept))*2
 			}
 		}
-		if len(firsts) == 0 {
-			return nil
-		}
-		vf1 := effectiveGPOSValueFormat(ps.f1.valueFormat1, allV1...)
-		vf2 := effectiveGPOSValueFormat(ps.f1.valueFormat2, allV2...)
-		newVR1 := valueRecordSize(vf1)
-		newVR2 := valueRecordSize(vf2)
-		covBytes := encodeSubsetCoverage(firsts)
-		hdrLen := 10 + len(firsts)*2
-		if hdrLen > 0xFFFF {
-			return nil
-		}
-		poolBase := hdrLen + len(covBytes)
-		for _, list := range sets {
-			poolBase += 2 + len(list)*(2+newVR1+newVR2)
-		}
-		hdr := make([]byte, hdrLen)
-		binary.BigEndian.PutUint16(hdr[0:2], 1)
-		binary.BigEndian.PutUint16(hdr[2:4], uint16(hdrLen))
-		binary.BigEndian.PutUint16(hdr[4:6], vf1)
-		binary.BigEndian.PutUint16(hdr[6:8], vf2)
-		binary.BigEndian.PutUint16(hdr[8:10], uint16(len(firsts)))
-		var body bytes.Buffer
-		body.Write(covBytes)
-		var pool otVarIndexPool
-		var tmp [2]byte
-		for i, list := range sets {
-			off := hdrLen + body.Len()
-			if off > 0xFFFF {
-				return nil
-			}
-			binary.BigEndian.PutUint16(hdr[10+i*2:], uint16(off))
-			binary.BigEndian.PutUint16(tmp[:], uint16(len(list)))
-			body.Write(tmp[:])
-			for _, rec := range list {
-				binary.BigEndian.PutUint16(tmp[:], rec.second)
-				body.Write(tmp[:])
-				if !appendGPOSValueRecordEx(&body, vf1, rec.v1, &pool, poolBase) {
-					return nil
-				}
-				if !appendGPOSValueRecordEx(&body, vf2, rec.v2, &pool, poolBase) {
-					return nil
-				}
-			}
-		}
-		body.Write(pool.buf.Bytes())
-		return append(hdr, body.Bytes()...)
+		return splitSubsetGPOSPairF1Chunks(firsts, sets, ps.f1.valueFormat1, ps.f1.valueFormat2)
 	case 2:
 		if ps.f2.valueFormat1 == 0 && ps.f2.valueFormat2 == 0 {
 			return nil
@@ -1532,121 +1708,96 @@ func subsetGPOSPairSubtable(sub []byte, oldGIDs []uint16, oldToNew map[uint16]ui
 		if oldRecSize == 0 {
 			return nil
 		}
-		var newCovGIDs []uint16
-		c1Map := map[uint16]uint16{0: 0}
-		c1Orig := []uint16{0}
-		var cd1Items []otGIDClass
+		c1Idx := make(map[uint16]int)
+		var groups []subsetGPOSPairF2Group
 		for _, oldG := range oldGIDs {
 			if _, hit := ps.f2.cov.lookup(oldG); !hit {
 				continue
 			}
 			newG := oldToNew[oldG]
-			newCovGIDs = append(newCovGIDs, newG)
 			origC := ps.f2.classDef1.lookup(oldG)
 			if int(origC) >= ps.f2.class1Count {
 				origC = 0
 			}
-			newC, exists := c1Map[origC]
+			idx, exists := c1Idx[origC]
 			if !exists {
-				newC = uint16(len(c1Orig))
-				c1Map[origC] = newC
-				c1Orig = append(c1Orig, origC)
+				idx = len(groups)
+				c1Idx[origC] = idx
+				groups = append(groups, subsetGPOSPairF2Group{origC1: origC})
 			}
-			if newC != 0 {
-				cd1Items = append(cd1Items, otGIDClass{gid: newG, cls: newC})
-			}
+			groups[idx].newGIDs = append(groups[idx].newGIDs, newG)
 		}
-		if len(newCovGIDs) == 0 {
+		if len(groups) == 0 {
 			return nil
 		}
-		c2Map := map[uint16]uint16{0: 0}
-		c2Orig := []uint16{0}
-		var cd2Items []otGIDClass
+		c2Seen := map[uint16]bool{0: true}
+		c2All := []uint16{0}
+		c2GIDs := make(map[uint16][]uint16)
 		for _, oldG := range oldGIDs {
 			origC := ps.f2.classDef2.lookup(oldG)
 			if int(origC) >= ps.f2.class2Count {
 				origC = 0
 			}
-			newC, exists := c2Map[origC]
-			if !exists {
-				newC = uint16(len(c2Orig))
-				c2Map[origC] = newC
-				c2Orig = append(c2Orig, origC)
+			if !c2Seen[origC] {
+				c2Seen[origC] = true
+				c2All = append(c2All, origC)
 			}
-			if newC != 0 {
-				cd2Items = append(cd2Items, otGIDClass{gid: oldToNew[oldG], cls: newC})
-			}
+			c2GIDs[origC] = append(c2GIDs[origC], oldToNew[oldG])
 		}
-		totalCells64 := uint64(len(c1Orig)) * uint64(len(c2Orig))
-		if totalCells64 == 0 || totalCells64 > subsetMaxGPOSPair2Cells {
-			return nil
+		if whole := encodeSubsetGPOSPairF2Chunk(&ps, groups, c2All, c2GIDs, oldRecSize); len(whole) > 0 {
+			return [][]byte{whole}
 		}
-		totalCells := int(totalCells64)
-		v1List := make([]gposValueDelta, totalCells)
-		v2List := make([]gposValueDelta, totalCells)
-		hasNonZero := false
-		cellIdx := 0
 		recLen64 := uint64(len(ps.f2.records))
-		for _, oc1 := range c1Orig {
-			for _, oc2 := range c2Orig {
-				off64 := (uint64(oc1)*uint64(ps.f2.class2Count) + uint64(oc2)) * uint64(oldRecSize)
-				var v1, v2 gposValueDelta
-				if off64 <= recLen64 && uint64(oldRecSize) <= recLen64-off64 {
-					off := int(off64)
-					v1 = readValueRecordFull(ps.f2.raw, ps.f2.records[off:off+ps.f2.vr1Size], ps.f2.valueFormat1)
-					v2 = readValueRecordFull(ps.f2.raw, ps.f2.records[off+ps.f2.vr1Size:off+oldRecSize], ps.f2.valueFormat2)
+		var out [][]byte
+		for start := 0; start < len(groups); {
+			lo, hi := 1, len(groups)-start
+			var best []byte
+			bestCnt := 0
+			for lo <= hi {
+				mid := lo + (hi-lo)/2
+				cand := encodeSubsetGPOSPairF2Chunk(&ps, groups[start:start+mid], c2All, c2GIDs, oldRecSize)
+				if len(cand) > 0 {
+					best = cand
+					bestCnt = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
 				}
-				if v1 != (gposValueDelta{}) || v2 != (gposValueDelta{}) {
-					hasNonZero = true
+			}
+			if bestCnt > 0 {
+				out = append(out, best)
+				start += bestCnt
+				continue
+			}
+			g := groups[start]
+			var rowPairs []subsetGPOSPairRec
+			for _, oc2 := range c2All {
+				off64 := (uint64(g.origC1)*uint64(ps.f2.class2Count) + uint64(oc2)) * uint64(oldRecSize)
+				if off64 > recLen64 || uint64(oldRecSize) > recLen64-off64 {
+					continue
 				}
-				v1List[cellIdx] = v1
-				v2List[cellIdx] = v2
-				cellIdx++
+				off := int(off64)
+				v1 := readValueRecordFull(ps.f2.raw, ps.f2.records[off:off+ps.f2.vr1Size], ps.f2.valueFormat1)
+				v2 := readValueRecordFull(ps.f2.raw, ps.f2.records[off+ps.f2.vr1Size:off+oldRecSize], ps.f2.valueFormat2)
+				if v1 == (gposValueDelta{}) && v2 == (gposValueDelta{}) {
+					continue
+				}
+				for _, secNewG := range c2GIDs[oc2] {
+					rowPairs = append(rowPairs, subsetGPOSPairRec{second: secNewG, v1: v1, v2: v2})
+				}
 			}
-		}
-		if !hasNonZero {
-			return nil
-		}
-		vf1 := effectiveGPOSValueFormat(ps.f2.valueFormat1, v1List...)
-		vf2 := effectiveGPOSValueFormat(ps.f2.valueFormat2, v2List...)
-		if vf1 == 0 && vf2 == 0 {
-			return nil
-		}
-		covBytes := encodeSubsetCoverage(newCovGIDs)
-		cd1Bytes := encodeSubsetClassDef(cd1Items)
-		cd2Bytes := encodeSubsetClassDef(cd2Items)
-		matSize := totalCells * (valueRecordSize(vf1) + valueRecordSize(vf2))
-		covOff := 16 + matSize
-		cd1Off := covOff + len(covBytes)
-		cd2Off := cd1Off + len(cd1Bytes)
-		poolBase := cd2Off + len(cd2Bytes)
-		if cd2Off > 0xFFFF {
-			return nil
-		}
-		var matrix bytes.Buffer
-		var pool otVarIndexPool
-		for i := 0; i < totalCells; i++ {
-			if !appendGPOSValueRecordEx(&matrix, vf1, v1List[i], &pool, poolBase) {
-				return nil
+			if len(rowPairs) > 0 && len(rowPairs) <= 0xFFFF {
+				sort.Slice(rowPairs, func(i, j int) bool { return rowPairs[i].second < rowPairs[j].second })
+				f1Firsts := append([]uint16(nil), g.newGIDs...)
+				sort.Slice(f1Firsts, func(i, j int) bool { return f1Firsts[i] < f1Firsts[j] })
+				f1Sets := make([][]subsetGPOSPairRec, len(f1Firsts))
+				for i := range f1Sets {
+					f1Sets[i] = rowPairs
+				}
+				out = append(out, splitSubsetGPOSPairF1Chunks(f1Firsts, f1Sets, ps.f2.valueFormat1, ps.f2.valueFormat2)...)
 			}
-			if !appendGPOSValueRecordEx(&matrix, vf2, v2List[i], &pool, poolBase) {
-				return nil
-			}
+			start++
 		}
-		out := make([]byte, poolBase+pool.buf.Len())
-		binary.BigEndian.PutUint16(out[0:2], 2)
-		binary.BigEndian.PutUint16(out[2:4], uint16(covOff))
-		binary.BigEndian.PutUint16(out[4:6], vf1)
-		binary.BigEndian.PutUint16(out[6:8], vf2)
-		binary.BigEndian.PutUint16(out[8:10], uint16(cd1Off))
-		binary.BigEndian.PutUint16(out[10:12], uint16(cd2Off))
-		binary.BigEndian.PutUint16(out[12:14], uint16(len(c1Orig)))
-		binary.BigEndian.PutUint16(out[14:16], uint16(len(c2Orig)))
-		copy(out[16:], matrix.Bytes())
-		copy(out[covOff:], covBytes)
-		copy(out[cd1Off:], cd1Bytes)
-		copy(out[cd2Off:], cd2Bytes)
-		copy(out[poolBase:], pool.buf.Bytes())
 		return out
 	}
 	return nil
@@ -1746,66 +1897,72 @@ func subsetGPOSCursiveSubtable(sub []byte, oldGIDs []uint16, oldToNew map[uint16
 	return append(hdr, body.Bytes()...)
 }
 
-// subsetGPOSMarkAttachSubtable 裁剪并重编码单个GPOS MarkToBase/MarkToLigature/MarkToMark Format 1子表
-// 入参: sub 源附标定位子表字节切片, lType GPOS查找表类型(4/5/6), oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射
-// 返回: []byte 裁剪后的附标定位子表字节切片，无有效附标或基准字形返回nil
-func subsetGPOSMarkAttachSubtable(sub []byte, lType uint16, oldGIDs []uint16, oldToNew map[uint16]uint16) []byte {
-	ms, ok := parseGPOSMarkAttachSubtable(sub, lType)
-	if !ok {
+// encodeSubsetGPOSMarkAttachChunk 将指定一批附标与基准记录编码为单个MarkAttach Format 1子表（超uint16偏移返回nil）
+// 入参: lType 查找表类型(4/5/6), markGIDs 新附标字形切片, markRecs 对应附标记录(使用源class编号), baseGIDs 新基准字形切片, baseRows 基准锚点行(非连字), ligRows 连字锚点行(连字)
+// 返回: []byte 编码后的MarkAttach子表字节切片，无有效记录或超限返回nil
+func encodeSubsetGPOSMarkAttachChunk(lType uint16, markGIDs []uint16, markRecs []gposMarkRecord, baseGIDs []uint16, baseRows [][]gposAnchor, ligRows [][][]gposAnchor) []byte {
+	if len(markGIDs) == 0 || len(baseGIDs) == 0 {
 		return nil
 	}
-	var markGIDs []uint16
-	var markRecs []gposMarkRecord
+	usedMarkCls := make(map[uint16]bool)
+	for _, mr := range markRecs {
+		usedMarkCls[mr.class] = true
+	}
 	clsMap := make(map[uint16]uint16)
-	var origClasses []uint16
-	for _, oldG := range oldGIDs {
-		mi, hit := ms.markCov.lookup(oldG)
-		if !hit || mi >= len(ms.marks) || !ms.marks[mi].anchor.ok {
-			continue
+	var activeOrigCls []uint16
+	addCls := func(oc uint16) {
+		if !usedMarkCls[oc] {
+			return
 		}
-		mr := ms.marks[mi]
-		nc, exists := clsMap[mr.class]
-		if !exists {
-			nc = uint16(len(origClasses))
-			clsMap[mr.class] = nc
-			origClasses = append(origClasses, mr.class)
+		if _, ok := clsMap[oc]; !ok {
+			clsMap[oc] = uint16(len(activeOrigCls))
+			activeOrigCls = append(activeOrigCls, oc)
 		}
-		markGIDs = append(markGIDs, oldToNew[oldG])
-		markRecs = append(markRecs, gposMarkRecord{class: nc, anchor: mr.anchor})
 	}
-	if len(markGIDs) == 0 || len(origClasses) == 0 {
+	if lType == gposTypeMarkToLigature {
+		for _, comps := range ligRows {
+			for _, row := range comps {
+				for oc, a := range row {
+					if a.ok {
+						addCls(uint16(oc))
+					}
+				}
+			}
+		}
+	} else {
+		for _, row := range baseRows {
+			for oc, a := range row {
+				if a.ok {
+					addCls(uint16(oc))
+				}
+			}
+		}
+	}
+	newClassCount := len(activeOrigCls)
+	if newClassCount == 0 {
 		return nil
 	}
-	newClassCount := len(origClasses)
-	newClassCount64 := uint64(newClassCount)
-	var baseGIDs []uint16
-	var baseRows [][]gposAnchor
-	var ligRows [][][]gposAnchor
-	var baseCellTotal uint64
-	var ligCellTotal uint64
-	for _, oldG := range oldGIDs {
-		bi, hit := ms.baseCov.lookup(oldG)
-		if !hit {
-			continue
+	var chunkMarkGIDs []uint16
+	var chunkMarkRecs []gposMarkRecord
+	for i, mr := range markRecs {
+		if nc, ok := clsMap[mr.class]; ok {
+			chunkMarkGIDs = append(chunkMarkGIDs, markGIDs[i])
+			chunkMarkRecs = append(chunkMarkRecs, gposMarkRecord{class: nc, anchor: mr.anchor})
 		}
-		if lType == gposTypeMarkToLigature {
-			if bi >= len(ms.ligAnchors) || len(ms.ligAnchors[bi]) == 0 {
-				continue
-			}
-			comps := ms.ligAnchors[bi]
-			if uint64(len(comps)) > subsetMaxGPOSMarkCells/newClassCount64 {
-				return nil
-			}
-			cells := uint64(len(comps)) * newClassCount64
-			if cells > subsetMaxGPOSLigCells || ligCellTotal > subsetMaxGPOSLigCells-cells {
-				return nil
-			}
-			ligCellTotal += cells
+	}
+	if len(chunkMarkGIDs) == 0 {
+		return nil
+	}
+	var chunkBaseGIDs []uint16
+	var chunkBaseRows [][]gposAnchor
+	var chunkLigRows [][][]gposAnchor
+	if lType == gposTypeMarkToLigature {
+		for i, comps := range ligRows {
 			newComps := make([][]gposAnchor, len(comps))
 			hasAny := false
 			for c, row := range comps {
 				nr := make([]gposAnchor, newClassCount)
-				for nc, oc := range origClasses {
+				for nc, oc := range activeOrigCls {
 					if int(oc) < len(row) && row[oc].ok {
 						nr[nc] = row[oc]
 						hasAny = true
@@ -1814,42 +1971,39 @@ func subsetGPOSMarkAttachSubtable(sub []byte, lType uint16, oldGIDs []uint16, ol
 				newComps[c] = nr
 			}
 			if hasAny {
-				baseGIDs = append(baseGIDs, oldToNew[oldG])
-				ligRows = append(ligRows, newComps)
+				chunkBaseGIDs = append(chunkBaseGIDs, baseGIDs[i])
+				chunkLigRows = append(chunkLigRows, newComps)
 			}
-		} else {
-			if bi >= len(ms.baseAnchor) {
-				continue
-			}
-			if newClassCount64 > subsetMaxGPOSMarkCells || baseCellTotal > subsetMaxGPOSMarkCells-newClassCount64 {
-				return nil
-			}
-			baseCellTotal += newClassCount64
-			row := ms.baseAnchor[bi]
+		}
+	} else {
+		for i, row := range baseRows {
 			nr := make([]gposAnchor, newClassCount)
 			hasAny := false
-			for nc, oc := range origClasses {
+			for nc, oc := range activeOrigCls {
 				if int(oc) < len(row) && row[oc].ok {
 					nr[nc] = row[oc]
 					hasAny = true
 				}
 			}
 			if hasAny {
-				baseGIDs = append(baseGIDs, oldToNew[oldG])
-				baseRows = append(baseRows, nr)
+				chunkBaseGIDs = append(chunkBaseGIDs, baseGIDs[i])
+				chunkBaseRows = append(chunkBaseRows, nr)
 			}
 		}
 	}
-	if len(baseGIDs) == 0 {
+	if len(chunkBaseGIDs) == 0 {
 		return nil
 	}
-	markCovBytes := encodeSubsetCoverage(markGIDs)
-	baseCovBytes := encodeSubsetCoverage(baseGIDs)
-	markArrHdrLen := 2 + len(markRecs)*4
+	markCovBytes := encodeSubsetCoverage(chunkMarkGIDs)
+	baseCovBytes := encodeSubsetCoverage(chunkBaseGIDs)
+	markArrHdrLen := 2 + len(chunkMarkRecs)*4
+	if markArrHdrLen > 0xFFFF {
+		return nil
+	}
 	markArrHdr := make([]byte, markArrHdrLen)
-	binary.BigEndian.PutUint16(markArrHdr[0:2], uint16(len(markRecs)))
+	binary.BigEndian.PutUint16(markArrHdr[0:2], uint16(len(chunkMarkRecs)))
 	var markAnchors bytes.Buffer
-	for i, mr := range markRecs {
+	for i, mr := range chunkMarkRecs {
 		off := markArrHdrLen + markAnchors.Len()
 		if off > 0xFFFF {
 			return nil
@@ -1861,17 +2015,23 @@ func subsetGPOSMarkAttachSubtable(sub []byte, lType uint16, oldGIDs []uint16, ol
 	markArrBytes := append(markArrHdr, markAnchors.Bytes()...)
 	var baseArrBytes []byte
 	if lType == gposTypeMarkToLigature {
-		laHdrLen := 2 + len(ligRows)*2
+		laHdrLen := 2 + len(chunkLigRows)*2
+		if laHdrLen > 0xFFFF {
+			return nil
+		}
 		laHdr := make([]byte, laHdrLen)
-		binary.BigEndian.PutUint16(laHdr[0:2], uint16(len(ligRows)))
+		binary.BigEndian.PutUint16(laHdr[0:2], uint16(len(chunkLigRows)))
 		var laBody bytes.Buffer
-		for i, comps := range ligRows {
+		for i, comps := range chunkLigRows {
 			off := laHdrLen + laBody.Len()
 			if off > 0xFFFF {
 				return nil
 			}
 			binary.BigEndian.PutUint16(laHdr[2+i*2:], uint16(off))
 			compHdrLen := 2 + len(comps)*newClassCount*2
+			if compHdrLen > 0xFFFF {
+				return nil
+			}
 			compHdr := make([]byte, compHdrLen)
 			binary.BigEndian.PutUint16(compHdr[0:2], uint16(len(comps)))
 			var compBody bytes.Buffer
@@ -1893,11 +2053,14 @@ func subsetGPOSMarkAttachSubtable(sub []byte, lType uint16, oldGIDs []uint16, ol
 		}
 		baseArrBytes = append(laHdr, laBody.Bytes()...)
 	} else {
-		baHdrLen := 2 + len(baseRows)*newClassCount*2
+		baHdrLen := 2 + len(chunkBaseRows)*newClassCount*2
+		if baHdrLen > 0xFFFF {
+			return nil
+		}
 		baHdr := make([]byte, baHdrLen)
-		binary.BigEndian.PutUint16(baHdr[0:2], uint16(len(baseRows)))
+		binary.BigEndian.PutUint16(baHdr[0:2], uint16(len(chunkBaseRows)))
 		var baBody bytes.Buffer
-		for i, row := range baseRows {
+		for i, row := range chunkBaseRows {
 			for cls, a := range row {
 				if !a.ok {
 					continue
@@ -1930,6 +2093,141 @@ func subsetGPOSMarkAttachSubtable(sub []byte, lType uint16, oldGIDs []uint16, ol
 	copy(out[baseCovOff:], baseCovBytes)
 	copy(out[markArrOff:], markArrBytes)
 	copy(out[baseArrOff:], baseArrBytes)
+	return out
+}
+
+// subsetGPOSMarkAttachSubtables 裁剪并重编码GPOS附标定位子表，超64KB自动按互不相交Coverage分片输出供ExtensionPos 32位偏移封装
+// 入参: sub 源附标定位子表字节切片, lType GPOS查找表类型(4/5/6), oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射
+// 返回: [][]byte 一个或多个裁剪后的附标定位子表字节切片，无有效记录返回nil
+func subsetGPOSMarkAttachSubtables(sub []byte, lType uint16, oldGIDs []uint16, oldToNew map[uint16]uint16) [][]byte {
+	ms, ok := parseGPOSMarkAttachSubtable(sub, lType)
+	if !ok {
+		return nil
+	}
+	var markGIDs []uint16
+	var markRecs []gposMarkRecord
+	validCls := make(map[uint16]bool)
+	for _, oldG := range oldGIDs {
+		mi, hit := ms.markCov.lookup(oldG)
+		if !hit || mi >= len(ms.marks) || !ms.marks[mi].anchor.ok {
+			continue
+		}
+		mr := ms.marks[mi]
+		validCls[mr.class] = true
+		markGIDs = append(markGIDs, oldToNew[oldG])
+		markRecs = append(markRecs, mr)
+	}
+	if len(markGIDs) == 0 || len(validCls) == 0 {
+		return nil
+	}
+	var baseGIDs []uint16
+	var baseRows [][]gposAnchor
+	var ligRows [][][]gposAnchor
+	for _, oldG := range oldGIDs {
+		bi, hit := ms.baseCov.lookup(oldG)
+		if !hit {
+			continue
+		}
+		if lType == gposTypeMarkToLigature {
+			if bi >= len(ms.ligAnchors) || len(ms.ligAnchors[bi]) == 0 {
+				continue
+			}
+			comps := ms.ligAnchors[bi]
+			hasAny := false
+			for _, row := range comps {
+				for oc, a := range row {
+					if a.ok && validCls[uint16(oc)] {
+						hasAny = true
+						break
+					}
+				}
+				if hasAny {
+					break
+				}
+			}
+			if hasAny {
+				baseGIDs = append(baseGIDs, oldToNew[oldG])
+				ligRows = append(ligRows, comps)
+			}
+		} else {
+			if bi >= len(ms.baseAnchor) {
+				continue
+			}
+			row := ms.baseAnchor[bi]
+			hasAny := false
+			for oc, a := range row {
+				if a.ok && validCls[uint16(oc)] {
+					hasAny = true
+					break
+				}
+			}
+			if hasAny {
+				baseGIDs = append(baseGIDs, oldToNew[oldG])
+				baseRows = append(baseRows, row)
+			}
+		}
+	}
+	if len(baseGIDs) == 0 {
+		return nil
+	}
+	if whole := encodeSubsetGPOSMarkAttachChunk(lType, markGIDs, markRecs, baseGIDs, baseRows, ligRows); len(whole) > 0 {
+		return [][]byte{whole}
+	}
+	encodeSlice := func(mStart, mEnd, bStart, bEnd int) []byte {
+		var bSub [][]gposAnchor
+		var lSub [][][]gposAnchor
+		if lType == gposTypeMarkToLigature {
+			lSub = ligRows[bStart:bEnd]
+		} else {
+			bSub = baseRows[bStart:bEnd]
+		}
+		return encodeSubsetGPOSMarkAttachChunk(lType, markGIDs[mStart:mEnd], markRecs[mStart:mEnd], baseGIDs[bStart:bEnd], bSub, lSub)
+	}
+	var out [][]byte
+	for bStart := 0; bStart < len(baseGIDs); {
+		lo, hi := 1, len(baseGIDs)-bStart
+		var best []byte
+		bestCnt := 0
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			cand := encodeSlice(0, len(markGIDs), bStart, bStart+mid)
+			if len(cand) > 0 {
+				best = cand
+				bestCnt = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if bestCnt > 0 {
+			out = append(out, best)
+			bStart += bestCnt
+			continue
+		}
+		for mStart := 0; mStart < len(markGIDs); {
+			mlo, mhi := 1, len(markGIDs)-mStart
+			var mbest []byte
+			mbestCnt := 0
+			for mlo <= mhi {
+				mmid := mlo + (mhi-mlo)/2
+				cand := encodeSlice(mStart, mStart+mmid, bStart, bStart+1)
+				if len(cand) > 0 {
+					mbest = cand
+					mbestCnt = mmid
+					mlo = mmid + 1
+				} else {
+					mhi = mmid - 1
+				}
+			}
+			if mbestCnt == 0 {
+				mStart++
+				continue
+			}
+			out = append(out, mbest)
+			mStart += mbestCnt
+		}
+		bStart++
+	}
 	return out
 }
 
@@ -3074,19 +3372,23 @@ func subsetOTLayoutTable(table []byte, isGPOS bool, oldGIDs []uint16, oldToNew m
 		}
 		var keptSubs [][]byte
 		for _, sub := range rl.subs {
-			var outSub []byte
 			if isGPOS {
 				switch rl.lType {
 				case gposTypeSingle:
-					outSub = subsetGPOSSingleSubtable(sub, oldGIDs, oldToNew)
+					if outSub := subsetGPOSSingleSubtable(sub, oldGIDs, oldToNew); len(outSub) > 0 {
+						keptSubs = append(keptSubs, outSub)
+					}
 				case gposTypePair:
-					outSub = subsetGPOSPairSubtable(sub, oldGIDs, oldToNew)
+					keptSubs = append(keptSubs, subsetGPOSPairSubtables(sub, oldGIDs, oldToNew)...)
 				case gposTypeCursive:
-					outSub = subsetGPOSCursiveSubtable(sub, oldGIDs, oldToNew)
+					if outSub := subsetGPOSCursiveSubtable(sub, oldGIDs, oldToNew); len(outSub) > 0 {
+						keptSubs = append(keptSubs, outSub)
+					}
 				case gposTypeMarkToBase, gposTypeMarkToLigature, gposTypeMarkToMark:
-					outSub = subsetGPOSMarkAttachSubtable(sub, rl.lType, oldGIDs, oldToNew)
+					keptSubs = append(keptSubs, subsetGPOSMarkAttachSubtables(sub, rl.lType, oldGIDs, oldToNew)...)
 				}
 			} else {
+				var outSub []byte
 				switch rl.lType {
 				case gsubTypeSingle:
 					outSub = subsetGSUBSingleSubtable(sub, oldGIDs, oldToNew)
@@ -3099,9 +3401,9 @@ func subsetOTLayoutTable(table []byte, isGPOS bool, oldGIDs []uint16, oldToNew m
 				case gsubTypeReverseChain:
 					outSub = subsetGSUBReverseChainSubtable(sub, oldGIDs, oldToNew)
 				}
-			}
-			if len(outSub) > 0 {
-				keptSubs = append(keptSubs, outSub)
+				if len(outSub) > 0 {
+					keptSubs = append(keptSubs, outSub)
+				}
 			}
 		}
 		if len(keptSubs) > 0 {
@@ -5415,9 +5717,9 @@ func pruneSVGDocumentForGIDs(raw []byte, targetIDs map[string]bool) []byte {
 }
 
 // subsetSVGTable 按保留GID区间筛选、重映射ID并剪枝未保留兄弟字形子树的OpenType SVG彩色字形文档表
-// 入参: svgTbl 原SVG表原始字节切片, oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射
+// 入参: svgTbl 原SVG表原始字节切片, oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射, maxSVGGzipBytes 单个gzip SVG解压字节上限（0按表预算动态计算，负值不限）
 // 返回: []byte 裁剪重映射后的SVG表字节切片，无有效记录返回nil
-func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) []byte {
+func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16, maxSVGGzipBytes int64) []byte {
 	docs := parseSVGTable(svgTbl)
 	if len(docs) == 0 {
 		return nil
@@ -5433,6 +5735,15 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16)
 		pairs    [][2]uint16
 	}
 	svgBudget := subsetTableByteBudget(len(svgTbl))
+	if maxSVGGzipBytes < 0 {
+		svgBudget = min(subsetMaxTableBytes, uint64(math.MaxInt))
+	} else if uint64(maxSVGGzipBytes) > svgBudget {
+		svgBudget = min(uint64(maxSVGGzipBytes), min(subsetMaxTableBytes, uint64(math.MaxInt)))
+	}
+	svgGzipLimit := maxSVGGzipBytes
+	if svgGzipLimit == 0 {
+		svgGzipLimit = int64(min(svgBudget, uint64(math.MaxInt64)))
+	}
 	var keptBytes uint64
 	var kept []svgOutRec
 	for _, rec := range docs {
@@ -5487,7 +5798,7 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16)
 		if len(kept)+len(groups) > 0xFFFF {
 			return nil
 		}
-		plain, err := decodeMaybeGzipSVG(rec.data)
+		plain, err := decodeMaybeGzipSVGWithLimit(rec.data, svgGzipLimit)
 		if err != nil {
 			continue
 		}

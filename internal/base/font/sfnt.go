@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -69,12 +70,17 @@ var macPostNames = [...]string{
 // sfntFace 保存解析后的TrueType/OpenType字体表及查找结构
 type sfntFace struct {
 	numHMetrics  int
+	numGlyphs    int
 	glyf         []byte
-	loca         []uint32
+	locaRaw      []byte
+	locaShort    bool
+	locaCount    int
 	hmtx         []byte
 	cmap         []byte
 	cmapUVS      []byte
 	cmapSymbolic bool
+	postRaw      []byte
+	postOnce     sync.Once
 	postNames    map[string]uint16
 }
 
@@ -121,6 +127,13 @@ func FileCount(data []byte) (int, error) {
 func FileTables(data []byte, index int) (map[string][]byte, error) {
 	tables, _, err := fileTablesAndTag(data, index)
 	return tables, err
+}
+
+// FileTablesAndTag 提取SFNT或TTC指定索引字体的全部表切片及子字体签名
+// 入参: data SFNT或TTC原始字节切片, index 零基字体面索引
+// 返回: map[string][]byte 表标签到表字节切片映射, uint32 子字体sfntVersion签名, error 格式或索引越界错误
+func FileTablesAndTag(data []byte, index int) (map[string][]byte, uint32, error) {
+	return fileTablesAndTag(data, index)
 }
 
 // ReadFaces 读取SFNT或TTC中全部字体面的元数据（不解析字形轮廓）
@@ -439,7 +452,8 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 	if post := tables["post"]; len(post) >= 32 {
 		underlinePos = float64(int16(binary.BigEndian.Uint16(post[8:]))) * scale
 		underlineThick = float64(int16(binary.BigEndian.Uint16(post[10:]))) * scale
-		sf.postNames = parsePostNames(post, numGlyphs)
+		sf.postRaw = post
+		sf.numGlyphs = numGlyphs
 	}
 	info := extractFaceInfo(tables, index)
 	shaping := parseSFNTShaping(tables, numGlyphs)
@@ -579,7 +593,12 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		}
 	}
 	sf.glyf = glyf
-	sf.loca = parseLoca(locaRaw, numGlyphs, indexToLocFmt, len(glyf))
+	sf.locaRaw = locaRaw
+	sf.locaShort = indexToLocFmt == 0
+	sf.locaCount = calcLocaCount(locaRaw, numGlyphs, indexToLocFmt)
+	if sf.numGlyphs == 0 {
+		sf.numGlyphs = numGlyphs
+	}
 	inv := 1.0 / float64(unitsPerEm)
 	return initFaceRuntime(&Face{
 		Kind:           KindTrueType,
@@ -609,6 +628,23 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		variation:      variation,
 		math:           mathTbl,
 	}), nil
+}
+
+// calcLocaCount 计算原始loca表可安全索引的条目总数
+// 入参: locaRaw loca表原始字节切片, numGlyphs 字形总数, format head.indexToLocFormat格式（0短偏移/1长偏移）
+// 返回: int 有效偏移条目数
+func calcLocaCount(locaRaw []byte, numGlyphs int, format int16) int {
+	need := numGlyphs + 1
+	if format == 0 {
+		if avail := len(locaRaw) / 2; avail < need {
+			return avail
+		}
+		return need
+	}
+	if avail := len(locaRaw) / 4; avail < need {
+		return avail
+	}
+	return need
 }
 
 // parseLoca 解析TrueType loca偏移表并钳制到glyf长度边界内
@@ -1210,10 +1246,16 @@ func (s *sfntFace) hasUVS() bool {
 	return len(s.cmapUVS) >= 10
 }
 
-// lookupName 从post表按字形名称查找字形编号
+// lookupName 从post表按字形名称查找字形编号（首次访问时惰性解析post名称表）
 // 入参: name PostScript字形名称
 // 返回: uint16 字形编号, bool 是否命中
 func (s *sfntFace) lookupName(name string) (uint16, bool) {
+	if len(s.postRaw) < 32 {
+		return 0, false
+	}
+	s.postOnce.Do(func() {
+		s.postNames = parsePostNames(s.postRaw, s.numGlyphs)
+	})
 	if s.postNames == nil {
 		return 0, false
 	}
@@ -1264,12 +1306,11 @@ func (s *sfntFace) lsb(gid uint16) (float64, bool) {
 // 入参: gid 字形编号
 // 返回: int16 xMin, int16 yMin, int16 xMax, int16 yMax, bool 是否存在非空轮廓记录
 func (s *sfntFace) glyphBBox(gid uint16) (int16, int16, int16, int16, bool) {
-	if len(s.glyf) == 0 || int(gid)+1 >= len(s.loca) {
+	if len(s.glyf) == 0 {
 		return 0, 0, 0, 0, false
 	}
-	start := s.loca[gid]
-	end := s.loca[gid+1]
-	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+	start, end, ok := s.glyphRange(gid)
+	if !ok || end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
 		return 0, 0, 0, 0, false
 	}
 	raw := s.glyf[start:end]
@@ -1298,12 +1339,8 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 	if depth >= ttMaxDepth || budget.hasActive(gid) {
 		return nil
 	}
-	if int(gid)+1 >= len(s.loca) {
-		return nil
-	}
-	start := s.loca[gid]
-	end := s.loca[gid+1]
-	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+	start, end, ok := s.glyphRange(gid)
+	if !ok || end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
 		return nil
 	}
 	raw := s.glyf[start:end]
@@ -1349,12 +1386,8 @@ func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, 
 	if depth >= ttMaxDepth || budget.hasActive(gid) {
 		return nil, nil, nil
 	}
-	if int(gid)+1 >= len(s.loca) {
-		return nil, nil, nil
-	}
-	start := s.loca[gid]
-	end := s.loca[gid+1]
-	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+	start, end, ok := s.glyphRange(gid)
+	if !ok || end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
 		return nil, nil, nil
 	}
 	raw := s.glyf[start:end]
@@ -1393,7 +1426,7 @@ func (s *sfntFace) decodeCompositePoints(gid uint16, raw []byte, parentMat [6]fl
 	var compDeltas [][2]float64
 	lsbShift := 0.0
 	if v != nil && v.gvar != nil && len(coords) > 0 {
-		compCnt := len(collectCompositeComponentGIDs(s.glyf, s.loca, gid))
+		compCnt := s.compositeComponentCount(gid)
 		if d, lsb, _, ok := v.gvar.compositeDeltasRaw(gid, compCnt, coords); ok {
 			compDeltas = d
 			lsbShift = lsb
@@ -1540,4 +1573,70 @@ func (b *ttBudget) hasActive(gid uint16) bool {
 		}
 	}
 	return false
+}
+
+// glyphRange 直接从原始loca字节读取字形在glyf表中的起止偏移并钳制边界
+// 入参: gid 字形编号
+// 返回: uint32 起始偏移, uint32 结束偏移, bool 索引是否有效
+func (s *sfntFace) glyphRange(gid uint16) (uint32, uint32, bool) {
+	idx := int(gid)
+	if idx+1 >= s.locaCount {
+		return 0, 0, false
+	}
+	var start, end uint32
+	if s.locaShort {
+		off := idx * 2
+		start = uint32(binary.BigEndian.Uint16(s.locaRaw[off:])) * 2
+		end = uint32(binary.BigEndian.Uint16(s.locaRaw[off+2:])) * 2
+	} else {
+		off := idx * 4
+		start = binary.BigEndian.Uint32(s.locaRaw[off:])
+		end = binary.BigEndian.Uint32(s.locaRaw[off+4:])
+	}
+	glyfLen := uint32(len(s.glyf))
+	if start > glyfLen {
+		start = glyfLen
+	}
+	if end > glyfLen {
+		end = glyfLen
+	}
+	return start, end, true
+}
+
+// compositeComponentCount 零分配统计单个TrueType复合字形的直接子组件数量
+// 入参: gid 目标字形编号
+// 返回: int 直接子组件数量
+func (s *sfntFace) compositeComponentCount(gid uint16) int {
+	start, end, ok := s.glyphRange(gid)
+	if !ok || end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+		return 0
+	}
+	raw := s.glyf[start:end]
+	if int16(binary.BigEndian.Uint16(raw[0:2])) >= 0 {
+		return 0
+	}
+	comp := raw[10:]
+	cnt := 0
+	for pos := 0; pos+4 <= len(comp); {
+		flags := binary.BigEndian.Uint16(comp[pos:])
+		cnt++
+		pos += 4
+		if flags&0x0001 != 0 {
+			pos += 4
+		} else {
+			pos += 2
+		}
+		switch {
+		case flags&0x0008 != 0:
+			pos += 2
+		case flags&0x0040 != 0:
+			pos += 4
+		case flags&0x0080 != 0:
+			pos += 8
+		}
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	return cnt
 }

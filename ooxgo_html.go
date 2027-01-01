@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -256,6 +257,7 @@ type htmlFlowFeatures struct {
 	bgColor         string
 	extraPageCSS    string
 	fontFaceCSS     string
+	embeddedFonts   *fontCatalog
 }
 
 // htmlFlowNoteItem 描述文末集中呈现的脚注、尾注或批注及其富文本正文与正向回跳锚点
@@ -689,6 +691,136 @@ func htmlCSSFontFamilyValue(family, text string) string {
 	return buildSafeFontFamilyStack(family, text, true)
 }
 
+// htmlAccumVisibleRowHeight 按O(|HiddenRows|+|RowHeights|)精确累加指定行区间内全部非隐藏行的总高度(pt)
+// 入参: sh 目标工作表, lo 起始行号(含), hi 结束行号(含)
+// 返回: float64 区间非隐藏行累加总高度(pt)
+func htmlAccumVisibleRowHeight(sh *Sheet, lo, hi int) float64 {
+	if sh == nil {
+		return 0
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		return 0
+	}
+	defH := sh.DefaultRowHeight
+	if !isFiniteFloat(defH) || defH <= 0 {
+		defH = xlsxDefaultRowHeightPt
+	}
+	total := (float64(hi-lo) + 1.0) * defH
+	for r, hidden := range sh.HiddenRows {
+		if hidden && r >= lo && r <= hi {
+			total -= defH
+		}
+	}
+	for r, rh := range sh.RowHeights {
+		if r >= lo && r <= hi && !sh.HiddenRows[r] && rh > 0 && isFiniteFloat(rh) {
+			total += rh - defH
+		}
+	}
+	if total < 0 || !isFiniteFloat(total) {
+		return 0
+	}
+	return total
+}
+
+// htmlAccumVisibleColWidth 通过分段断点扫线精确累加指定列区间内全部非隐藏列的总宽度(pt)
+// 入参: sh 目标工作表, lo 起始列号(含), hi 结束列号(含)
+// 返回: float64 区间非隐藏列累加总宽度(pt)
+func htmlAccumVisibleColWidth(sh *Sheet, lo, hi int) float64 {
+	if sh == nil {
+		return 0
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		return 0
+	}
+	defW := sh.DefaultColWidth
+	if !isFiniteFloat(defW) || defW <= 0 {
+		defW = xlsxDefaultColWidthPt
+	}
+	colEffW := func(c int) float64 {
+		if sh.ColHidden(c) {
+			return 0
+		}
+		if cw, _, _, ok := sh.colWidthAt(c); ok && cw > 0 && isFiniteFloat(cw) {
+			return cw
+		}
+		return defW
+	}
+	if hi-lo < 2048 {
+		total := 0.0
+		for c := lo; c <= hi; c++ {
+			total += colEffW(c)
+		}
+		return total
+	}
+	pts := make([]uint64, 0, 2+len(sh.colRangeMetas)*2+len(sh.ColWidths)*2+len(sh.HiddenCols)*2+len(sh.CollapsedCols)*2+len(sh.ColOutlineLevels)*2)
+	pts = append(pts, uint64(lo), uint64(hi)+1)
+	addRange := func(a, b int) {
+		if b < lo || a > hi {
+			return
+		}
+		if a < lo {
+			a = lo
+		}
+		if b > hi {
+			b = hi
+		}
+		pts = append(pts, uint64(a), uint64(b)+1)
+	}
+	for _, rm := range sh.colRangeMetas {
+		addRange(rm.minCol, rm.maxCol)
+	}
+	for c := range sh.ColWidths {
+		if c >= lo && c <= hi {
+			pts = append(pts, uint64(c), uint64(c)+1)
+		}
+	}
+	for c := range sh.HiddenCols {
+		if c >= lo && c <= hi {
+			pts = append(pts, uint64(c), uint64(c)+1)
+		}
+	}
+	for c := range sh.CollapsedCols {
+		if c >= lo && c <= hi {
+			pts = append(pts, uint64(c), uint64(c)+1)
+		}
+	}
+	for c := range sh.ColOutlineLevels {
+		if c >= lo && c <= hi {
+			pts = append(pts, uint64(c), uint64(c)+1)
+		}
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i] < pts[j] })
+	total := 0.0
+	for i := 0; i+1 < len(pts); i++ {
+		segL, segR := pts[i], pts[i+1]
+		if segR <= segL {
+			continue
+		}
+		total += colEffW(int(segL)) * float64(segR-segL)
+	}
+	if total < 0 || !isFiniteFloat(total) {
+		return 0
+	}
+	return total
+}
+
+// htmlWriteBase64Stream 通过流式Base64编码器将原始字节直接写入目标输出流避免分配整块Base64字符串
+// 入参: w 目标输出流, data 原始字节切片
+func htmlWriteBase64Stream(w io.Writer, data []byte) {
+	if w == nil || len(data) == 0 {
+		return
+	}
+	enc := base64.NewEncoder(base64.StdEncoding, w)
+	_, _ = enc.Write(data)
+	_ = enc.Close()
+}
+
 // htmlSafeCSSDataURI 按安全图像MIME白名单构造可供CSS background-image使用的纯净data URI
 // 入参: mime 图像MIME类型, data 图像字节切片
 // 返回: string 安全data URI，非法或空数据时返回空串
@@ -697,15 +829,20 @@ func htmlSafeCSSDataURI(mime string, data []byte) string {
 	if safeMIME == "" || len(data) == 0 {
 		return ""
 	}
-	return "data:" + safeMIME + ";base64," + base64.StdEncoding.EncodeToString(data)
+	var sb strings.Builder
+	sb.Grow(len("data:") + len(safeMIME) + len(";base64,") + base64.StdEncoding.EncodedLen(len(data)))
+	sb.WriteString("data:")
+	sb.WriteString(safeMIME)
+	sb.WriteString(";base64,")
+	htmlWriteBase64Stream(&sb, data)
+	return sb.String()
 }
 
-// htmlBuildEmbeddedFontFaceCSS 提取字体目录中全部文档内嵌去混淆SFNT字体并生成去重@font-face CSS规则
-// 入参: fonts 生效字体目录
-// 返回: string 生成的@font-face CSS文本
-func htmlBuildEmbeddedFontFaceCSS(fonts *fontCatalog) string {
-	if fonts == nil {
-		return ""
+// htmlWriteEmbeddedFontFaceCSS 提取字体目录中全部文档内嵌去混淆SFNT字体并通过流式Base64编码直写@font-face CSS规则
+// 入参: w 目标输出流, fonts 生效字体目录
+func htmlWriteEmbeddedFontFaceCSS(w io.Writer, fonts *fontCatalog) {
+	if w == nil || fonts == nil {
+		return
 	}
 	var entries []embeddedFontEntry
 	collect := func(c *fontCatalog) {
@@ -723,7 +860,7 @@ func htmlBuildEmbeddedFontFaceCSS(fonts *fontCatalog) string {
 		collect(fonts.sharedBase)
 	}
 	if len(entries) == 0 {
-		return ""
+		return
 	}
 	type faceKey struct {
 		family string
@@ -732,7 +869,6 @@ func htmlBuildEmbeddedFontFaceCSS(fonts *fontCatalog) string {
 		sum    [32]byte
 	}
 	seen := make(map[faceKey]bool, len(entries))
-	var sb strings.Builder
 	for _, e := range entries {
 		if e.face == nil || strings.TrimSpace(e.family) == "" {
 			continue
@@ -779,21 +915,20 @@ func htmlBuildEmbeddedFontFaceCSS(fonts *fontCatalog) string {
 		if e.italic {
 			styleStr = "italic"
 		}
-		sb.WriteString(`@font-face{font-family:"`)
-		sb.WriteString(safeFam)
-		sb.WriteString(`";font-weight:`)
-		sb.WriteString(strconv.Itoa(weight))
-		sb.WriteString(`;font-style:`)
-		sb.WriteString(styleStr)
-		sb.WriteString(`;font-display:swap;src:url(data:`)
-		sb.WriteString(mime)
-		sb.WriteString(`;base64,`)
-		sb.WriteString(base64.StdEncoding.EncodeToString(raw))
-		sb.WriteString(`) format("`)
-		sb.WriteString(fmtStr)
-		sb.WriteString(`")}`)
+		_, _ = io.WriteString(w, `@font-face{font-family:"`)
+		_, _ = io.WriteString(w, safeFam)
+		_, _ = io.WriteString(w, `";font-weight:`)
+		_, _ = io.WriteString(w, strconv.Itoa(weight))
+		_, _ = io.WriteString(w, `;font-style:`)
+		_, _ = io.WriteString(w, styleStr)
+		_, _ = io.WriteString(w, `;font-display:swap;src:url(data:`)
+		_, _ = io.WriteString(w, mime)
+		_, _ = io.WriteString(w, `;base64,`)
+		htmlWriteBase64Stream(w, raw)
+		_, _ = io.WriteString(w, `) format("`)
+		_, _ = io.WriteString(w, fmtStr)
+		_, _ = io.WriteString(w, `")}`)
 	}
-	return sb.String()
 }
 
 // htmlSanitizeMediaMIME 按安全音视频白名单校验并返回规范MIME类型
@@ -828,7 +963,7 @@ func htmlWriteMediaItem(bw *bufio.Writer, item opcExtractedMedia, posterMIME str
 		_, _ = bw.WriteString(`<figure class="oox-media"><audio controls preload="metadata" src="data:`)
 		_, _ = bw.WriteString(safeMIME)
 		_, _ = bw.WriteString(`;base64,`)
-		_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(item.data))
+		htmlWriteBase64Stream(bw, item.data)
 		_, _ = bw.WriteString(`"></audio>`)
 		if dispName != "" {
 			_, _ = bw.WriteString(`<figcaption>`)
@@ -844,13 +979,13 @@ func htmlWriteMediaItem(bw *bufio.Writer, item opcExtractedMedia, posterMIME str
 			_, _ = bw.WriteString(` poster="data:`)
 			_, _ = bw.WriteString(pMIME)
 			_, _ = bw.WriteString(`;base64,`)
-			_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(posterData))
+			htmlWriteBase64Stream(bw, posterData)
 			_ = bw.WriteByte('"')
 		}
 		_, _ = bw.WriteString(` src="data:`)
 		_, _ = bw.WriteString(safeMIME)
 		_, _ = bw.WriteString(`;base64,`)
-		_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(item.data))
+		htmlWriteBase64Stream(bw, item.data)
 		_, _ = bw.WriteString(`"></video>`)
 		if dispName != "" {
 			_, _ = bw.WriteString(`<figcaption>`)
@@ -867,7 +1002,7 @@ func htmlWriteMediaItem(bw *bufio.Writer, item opcExtractedMedia, posterMIME str
 	_, _ = bw.WriteString(`<div class="oox-attachment-item"><a class="oox-attachment" download="`)
 	_, _ = bw.WriteString(html.EscapeString(safeDL))
 	_, _ = bw.WriteString(`" href="data:application/octet-stream;base64,`)
-	_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(item.data))
+	htmlWriteBase64Stream(bw, item.data)
 	_, _ = bw.WriteString(`">`)
 	_, _ = bw.WriteString(html.EscapeString(l10n.attachmentAction))
 	_, _ = bw.WriteString(`: `)
@@ -1088,6 +1223,15 @@ func htmlRenderPageSVGFragmentInto(dst *bytes.Buffer, sw *svgSceneWriter, page *
 		return fmt.Errorf("%w: invalid page dimensions", ErrInvalidArgument)
 	}
 	sw.resetForPage(sw.ctx, pageSeq)
+	sw.ctm = gfxgo.Identity()
+	sw.viewport = gfxgo.RectXYWH(0, 0, page.Width, page.Height)
+	sw.hasViewport = true
+	if sw.maxDepth == 0 && sw.maxEffectDepth == 0 {
+		sw.maxDepth, sw.maxEffectDepth = resolveSceneRecursionLimits(sw.opts.Limits, 0)
+	}
+	if sw.gfr == nil {
+		sw.gfr = &glyphFaceResolver{fonts: sw.fonts, imgCache: sw.imgCache}
+	}
 	var bg gfxgo.Color
 	hasBG := false
 	if opts.SVGOptions.Background != nil {
@@ -1439,9 +1583,11 @@ func htmlRenderElementsInlineSVG(ctx context.Context, elems []SceneElement, boun
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	limits := htmlRenderLimitsFromContext(ctx)
+	maxDepth, _ := resolveSceneRecursionLimits(limits, 0)
 	b := bounds
 	if b.Empty() {
-		b = estimateElementsBounds(elems, fonts)
+		b = estimateElementsBoundsWithLimit(elems, fonts, maxDepth)
 	}
 	if b.Empty() || !isFiniteFloat(b.Min.X) || !isFiniteFloat(b.Min.Y) || !isFiniteFloat(b.Max.X) || !isFiniteFloat(b.Max.Y) || b.Width() <= 0 || b.Height() <= 0 {
 		return "", nil
@@ -1454,7 +1600,7 @@ func htmlRenderElementsInlineSVG(ctx context.Context, elems []SceneElement, boun
 	sw := &svgSceneWriter{
 		ctx:             ctx,
 		prec:            2,
-		opts:            SVGOptions{FallbackDPI: fallbackDPI, Limits: htmlRenderLimitsFromContext(ctx)},
+		opts:            SVGOptions{FallbackDPI: fallbackDPI, Limits: limits},
 		fonts:           fonts,
 		imgCache:        imgCache,
 		pngEnc:          enc,
@@ -1532,7 +1678,8 @@ func htmlRenderMathInlineSVG(ctx context.Context, mf *MathFormula, fontSize floa
 		}
 		return `<div class="oox-math-block">` + html.EscapeString(plain) + `</div>`, nil
 	}
-	estB := estimateElementsBounds(elems, fonts)
+	maxDepth, _ := resolveSceneRecursionLimits(htmlRenderLimitsFromContext(ctx), 0)
+	estB := estimateElementsBoundsWithLimit(elems, fonts, maxDepth)
 	if w > 0 && asc+desc > 0 {
 		mb := gfxgo.Rect{Min: gfxgo.Pt(0, fontSize-asc), Max: gfxgo.Pt(w, fontSize+desc)}
 		if estB.Empty() {
@@ -2372,21 +2519,29 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 	}
 	interactiveAnims := htmlInteractiveAnimations(opts)
 	sharedPool := &svgSharedResourcePool{}
-	sw := &svgSceneWriter{
-		ctx:             ctx,
-		prec:            prec,
-		opts:            opts.SVGOptions,
-		fonts:           fonts,
-		imgCache:        imgCache,
-		pngEnc:          enc,
-		fallbackDPI:     opts.SVGOptions.FallbackDPI,
-		warning:         warn,
-		sharedPool:      sharedPool,
-		emitAnchors:     opts.Mode == HTMLModeSlides,
-		skipTextLinks:   opts.SVGOptions.TextAsPath,
-		htmlTargetBlank: true,
+	maxGroupD, maxEffD := resolveSceneRecursionLimits(opts.SVGOptions.Limits, 0)
+	newPageSW := func(pageCtx context.Context, pageEnc *gfxgo.PNGEncoder) *svgSceneWriter {
+		wInst := &svgSceneWriter{
+			ctx:             pageCtx,
+			prec:            prec,
+			opts:            opts.SVGOptions,
+			fonts:           fonts,
+			imgCache:        imgCache,
+			gfr:             &glyphFaceResolver{fonts: fonts, imgCache: imgCache},
+			pngEnc:          pageEnc,
+			fallbackDPI:     opts.SVGOptions.FallbackDPI,
+			warning:         warn,
+			maxDepth:        maxGroupD,
+			maxEffectDepth:  maxEffD,
+			ctm:             gfxgo.Identity(),
+			sharedPool:      sharedPool,
+			emitAnchors:     opts.Mode == HTMLModeSlides,
+			skipTextLinks:   opts.SVGOptions.TextAsPath,
+			htmlTargetBlank: true,
+		}
+		wInst.body.Grow(16 << 10)
+		return wInst
 	}
-	sw.body.Grow(16 << 10)
 	var pagesBuf bytes.Buffer
 	if pageCount > 0 {
 		estCap := pageCount * 12288
@@ -2403,53 +2558,171 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 	hasAnyFixedNotes := false
 	singlePageBG := "#ffffff"
 	var prevSlideScene *PageScene
-	for i := 0; i < pageCount; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
+	commitPageResult := func(i int, svgBytes []byte, pageW, pageH float64, pageBG gfxgo.Color, slideScene *PageScene) {
+		if pageCount == 1 && i == 0 && pageBG.A > 0 {
+			singlePageBG = svgHexColor(pageBG)
 		}
-		err := visitPage(i, func(sc *PageScene) error {
-			if sc == nil {
-				return ErrNilArgument
-			}
-			if pageCount == 1 && i == 0 && sc.Background.A > 0 {
-				singlePageBG = svgHexColor(sc.Background)
-			}
-			svgStart := pagesBuf.Len()
-			if err := htmlRenderPageSVGFragmentInto(&pagesBuf, sw, sc, i, pageRemap, opts); err != nil {
+		svgStart := pagesBuf.Len()
+		_, _ = pagesBuf.Write(svgBytes)
+		svgEnd := pagesBuf.Len()
+		sizeName := htmlAllocNamedPageSize(pageW, pageH, sizeReg, &pageSizes)
+		var m HTMLSlideMeta
+		if i < len(meta) {
+			m = meta[i]
+		}
+		pTitle := strings.TrimSpace(m.Title)
+		if pTitle == "" {
+			pTitle = htmlFormatPageTitle(l10n, i+1)
+		}
+		if opts.IncludeNotes && (strings.TrimSpace(m.Notes) != "" || len(m.Comments) > 0) {
+			hasAnyFixedNotes = true
+		}
+		rendered = append(rendered, htmlRenderedPage{
+			width:         pageW,
+			height:        pageH,
+			pageSizeClass: sizeName,
+			svgStart:      svgStart,
+			svgEnd:        svgEnd,
+			title:         pTitle,
+			notes:         strings.TrimSpace(m.Notes),
+			comments:      m.Comments,
+		})
+		if opts.Mode == HTMLModeSlides && slideScene != nil {
+			rt := htmlCompileSlideRuntime(i, prevSlideScene, slideScene, m, interactiveAnims, &kfCSS)
+			runtimes = append(runtimes, rt)
+			prevSlideScene = slideScene
+		}
+	}
+	winSize := runtime.GOMAXPROCS(0)
+	if winSize > 8 {
+		winSize = 8
+	}
+	if winSize < 4 && runtime.GOMAXPROCS(0) >= 2 {
+		winSize = 4
+	}
+	if winSize > pageCount {
+		winSize = pageCount
+	}
+	if pageCount < 2 || runtime.GOMAXPROCS(0) < 2 {
+		sw := newPageSW(ctx, enc)
+		for i := 0; i < pageCount; i++ {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			svgEnd := pagesBuf.Len()
-			sizeName := htmlAllocNamedPageSize(sc.Width, sc.Height, sizeReg, &pageSizes)
-			var m HTMLSlideMeta
-			if i < len(meta) {
-				m = meta[i]
-			}
-			pTitle := strings.TrimSpace(m.Title)
-			if pTitle == "" {
-				pTitle = htmlFormatPageTitle(l10n, i+1)
-			}
-			if opts.IncludeNotes && (strings.TrimSpace(m.Notes) != "" || len(m.Comments) > 0) {
-				hasAnyFixedNotes = true
-			}
-			rendered = append(rendered, htmlRenderedPage{
-				width:         sc.Width,
-				height:        sc.Height,
-				pageSizeClass: sizeName,
-				svgStart:      svgStart,
-				svgEnd:        svgEnd,
-				title:         pTitle,
-				notes:         strings.TrimSpace(m.Notes),
-				comments:      m.Comments,
+			err := visitPage(i, func(sc *PageScene) error {
+				if sc == nil {
+					return ErrNilArgument
+				}
+				if pageCount == 1 && i == 0 && sc.Background.A > 0 {
+					singlePageBG = svgHexColor(sc.Background)
+				}
+				svgStart := pagesBuf.Len()
+				if err := htmlRenderPageSVGFragmentInto(&pagesBuf, sw, sc, i, pageRemap, opts); err != nil {
+					return err
+				}
+				svgEnd := pagesBuf.Len()
+				sizeName := htmlAllocNamedPageSize(sc.Width, sc.Height, sizeReg, &pageSizes)
+				var m HTMLSlideMeta
+				if i < len(meta) {
+					m = meta[i]
+				}
+				pTitle := strings.TrimSpace(m.Title)
+				if pTitle == "" {
+					pTitle = htmlFormatPageTitle(l10n, i+1)
+				}
+				if opts.IncludeNotes && (strings.TrimSpace(m.Notes) != "" || len(m.Comments) > 0) {
+					hasAnyFixedNotes = true
+				}
+				rendered = append(rendered, htmlRenderedPage{
+					width:         sc.Width,
+					height:        sc.Height,
+					pageSizeClass: sizeName,
+					svgStart:      svgStart,
+					svgEnd:        svgEnd,
+					title:         pTitle,
+					notes:         strings.TrimSpace(m.Notes),
+					comments:      m.Comments,
+				})
+				if opts.Mode == HTMLModeSlides {
+					rt := htmlCompileSlideRuntime(i, prevSlideScene, sc, m, interactiveAnims, &kfCSS)
+					runtimes = append(runtimes, rt)
+					prevSlideScene = sc
+				}
+				return nil
 			})
-			if opts.Mode == HTMLModeSlides {
-				rt := htmlCompileSlideRuntime(i, prevSlideScene, sc, m, interactiveAnims, &kfCSS)
-				runtimes = append(runtimes, rt)
-				prevSlideScene = sc
+			if err != nil {
+				return err
 			}
-			return nil
-		})
-		if err != nil {
-			return err
+		}
+	} else {
+		type htmlFixedWindowSlot struct {
+			sw         *svgSceneWriter
+			svgBuf     bytes.Buffer
+			width      float64
+			height     float64
+			background gfxgo.Color
+			slideScene *PageScene
+			err        error
+		}
+		slots := make([]htmlFixedWindowSlot, winSize)
+		for k := 0; k < winSize; k++ {
+			slotEnc := enc
+			if k > 0 || slotEnc == nil {
+				slotEnc = gfxgo.NewPNGEncoder()
+			}
+			slots[k].sw = newPageSW(ctx, slotEnc)
+		}
+		for base := 0; base < pageCount; base += winSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			batchN := min(winSize, pageCount-base)
+			batchCtx, cancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			wg.Add(batchN)
+			for k := 0; k < batchN; k++ {
+				k := k
+				pageIdx := base + k
+				go func() {
+					defer wg.Done()
+					slot := &slots[k]
+					slot.svgBuf.Reset()
+					slot.slideScene = nil
+					slot.err = nil
+					slot.sw.ctx = batchCtx
+					if err := batchCtx.Err(); err != nil {
+						slot.err = err
+						return
+					}
+					err := visitPage(pageIdx, func(sc *PageScene) error {
+						if sc == nil {
+							return ErrNilArgument
+						}
+						slot.width = sc.Width
+						slot.height = sc.Height
+						slot.background = sc.Background
+						if opts.Mode == HTMLModeSlides {
+							slot.slideScene = sc
+						}
+						return htmlRenderPageSVGFragmentInto(&slot.svgBuf, slot.sw, sc, pageIdx, pageRemap, opts)
+					})
+					if err != nil {
+						slot.err = err
+						cancel()
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
+			for k := 0; k < batchN; k++ {
+				if slots[k].err != nil {
+					return slots[k].err
+				}
+			}
+			for k := 0; k < batchN; k++ {
+				commitPageResult(base+k, slots[k].svgBuf.Bytes(), slots[k].width, slots[k].height, slots[k].background, slots[k].slideScene)
+				slots[k].slideScene = nil
+			}
 		}
 	}
 	pagesBytes := pagesBuf.Bytes()
@@ -2482,7 +2755,6 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 		}
 		safeJSON = strings.ReplaceAll(string(metaJSON), "</", `<\/`)
 	}
-	fontFaceCSS := htmlBuildEmbeddedFontFaceCSS(fonts)
 	bw := bufio.NewWriterSize(w, 64<<10)
 	_, _ = bw.WriteString(`<!DOCTYPE html><html lang="`)
 	_, _ = bw.WriteString(html.EscapeString(lang))
@@ -2495,9 +2767,7 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 	_, _ = bw.WriteString(`"><title>`)
 	_, _ = bw.WriteString(html.EscapeString(title))
 	_, _ = bw.WriteString(`</title><style>`)
-	if fontFaceCSS != "" {
-		_, _ = bw.WriteString(htmlSanitizeStyleBlock(fontFaceCSS))
-	}
+	htmlWriteEmbeddedFontFaceCSS(bw, fonts)
 	for _, ps := range pageSizes {
 		_, _ = bw.WriteString(`@page `)
 		_, _ = bw.WriteString(ps.name)
@@ -2847,6 +3117,9 @@ func htmlFlowWriteDocumentHeadWithOpts(bw *bufio.Writer, title, lang, gen string
 	_, _ = bw.WriteString(`"><title>`)
 	_, _ = bw.WriteString(html.EscapeString(title))
 	_, _ = bw.WriteString(`</title><style>`)
+	if feats.embeddedFonts != nil {
+		htmlWriteEmbeddedFontFaceCSS(bw, feats.embeddedFonts)
+	}
 	if feats.fontFaceCSS != "" {
 		_, _ = bw.WriteString(htmlSanitizeStyleBlock(feats.fontFaceCSS))
 	}
@@ -3625,7 +3898,7 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	return htmlFlowSanitizeImageMIME("image/png"), pngBuf.Bytes(), nil
 }
 
-// htmlFlowWriteFigure 将单张浏览器兼容图像经严格MIME白名单、内部路径清洗与属性转义输出为HTML5 figure标签
+// htmlFlowWriteFigure 将单张浏览器兼容图像经严格MIME白名单、内部路径清洗与属性转义流式Base64输出为HTML5 figure标签
 // 入参: bw 输出缓冲写入器, mime 真实图像MIME类型, data 对应字节, alt 替代文本
 func htmlFlowWriteFigure(bw *bufio.Writer, mime string, data []byte, alt string) {
 	safeMIME := htmlFlowSanitizeImageMIME(mime)
@@ -3633,15 +3906,16 @@ func htmlFlowWriteFigure(bw *bufio.Writer, mime string, data []byte, alt string)
 		return
 	}
 	cleanAlt := htmlCleanAltText(alt)
-	dataURI := "data:" + safeMIME + ";base64," + base64.StdEncoding.EncodeToString(data)
-	_, _ = bw.WriteString(`<figure class="oox-fig"><img src="`)
-	_, _ = bw.WriteString(html.EscapeString(dataURI))
+	_, _ = bw.WriteString(`<figure class="oox-fig"><img src="data:`)
+	_, _ = bw.WriteString(safeMIME)
+	_, _ = bw.WriteString(`;base64,`)
+	htmlWriteBase64Stream(bw, data)
 	_, _ = bw.WriteString(`" alt="`)
 	_, _ = bw.WriteString(html.EscapeString(cleanAlt))
 	_, _ = bw.WriteString(`"></figure>`)
 }
 
-// htmlFlowWriteInlineImg 输出行内img标签并可选附带尺寸约束样式
+// htmlFlowWriteInlineImg 流式Base64输出行内img标签并可选附带尺寸约束样式
 // 入参: bw 输出缓冲写入器, mime 真实图像MIME类型, data 图像字节, alt 替代文本, wPt 可选宽pt, hPt 可选高pt
 func htmlFlowWriteInlineImg(bw *bufio.Writer, mime string, data []byte, alt string, wPt, hPt float64) {
 	safeMIME := htmlFlowSanitizeImageMIME(mime)
@@ -3652,7 +3926,7 @@ func htmlFlowWriteInlineImg(bw *bufio.Writer, mime string, data []byte, alt stri
 	_, _ = bw.WriteString(`<img class="oox-inline-img" src="data:`)
 	_, _ = bw.WriteString(safeMIME)
 	_, _ = bw.WriteString(`;base64,`)
-	_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(data))
+	htmlWriteBase64Stream(bw, data)
 	_, _ = bw.WriteString(`" alt="`)
 	_, _ = bw.WriteString(html.EscapeString(cleanAlt))
 	_ = bw.WriteByte('"')
@@ -4122,7 +4396,7 @@ func htmlWriteScenesFlowCore(ctx context.Context, scenes []*PageScene, meta []HT
 	bodyW := bufio.NewWriter(&bodyBuf)
 	var flowOutlines []htmlFlowOutlineNode
 	feats := htmlFlowFeatures{
-		fontFaceCSS: htmlBuildEmbeddedFontFaceCSS(fonts),
+		embeddedFonts: fonts,
 	}
 	headingSeq := 0
 	vecSeq := 0
@@ -6206,7 +6480,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		return -1, false
 	}
 	var feats htmlFlowFeatures
-	feats.fontFaceCSS = htmlBuildEmbeddedFontFaceCSS(effFonts)
+	feats.embeddedFonts = effFonts
 	if doc.PageBackground != nil && doc.PageBackground.Kind == ScenePaintSolid && doc.PageBackground.Color.A > 0 {
 		feats.bgColor = svgHexColor(doc.PageBackground.Color)
 	}
@@ -9024,8 +9298,9 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 	}
 	for _, m := range sh.Merges {
 		if m.StartRow == firstRow && m.EndRow == firstRow && firstTextCols[m.StartCol] {
-			for c := m.StartCol; c <= m.EndCol; c++ {
-				firstCoveredCols[c] = true
+			c0 := sort.SearchInts(visibleCols, m.StartCol)
+			for cp := c0; cp < len(visibleCols) && visibleCols[cp] <= m.EndCol; cp++ {
+				firstCoveredCols[visibleCols[cp]] = true
 			}
 		}
 	}
@@ -9274,7 +9549,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 	feats.isPureSheet = !multiSheet
 	feats.embed = opts.Embed
 	feats.sheetCount = len(visSheets)
-	feats.fontFaceCSS = htmlBuildEmbeddedFontFaceCSS(effFonts)
+	feats.embeddedFonts = effFonts
 	var outlines []htmlFlowOutlineNode
 	var bodyBuf bytes.Buffer
 	bodyW := bufio.NewWriter(&bodyBuf)
@@ -9453,7 +9728,70 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 		}
 		const maxHTMLAutoGapRows = 64
 		const maxHTMLAutoGapCols = 32
+		const xlsxMaxValidRow = 1048575
+		const xlsxMaxValidCol = 16383
 		if maxRow >= 0 && maxCol >= 0 {
+			findLastVisibleRow := func(lo, hi int) (int, bool) {
+				for rr := hi; rr > lo; rr-- {
+					if !sh.HiddenRows[rr] {
+						return rr, true
+					}
+				}
+				return 0, false
+			}
+			findLastVisibleCol := func(lo, hi int) (int, bool) {
+				if hi <= lo {
+					return 0, false
+				}
+				if !sh.ColHidden(hi) {
+					return hi, true
+				}
+				minC := lo + 1
+				pts := make([]uint64, 0, 2+len(sh.colRangeMetas)*2+len(sh.HiddenCols)*2+len(sh.CollapsedCols)*2+len(sh.ColOutlineLevels)*2)
+				pts = append(pts, uint64(minC), uint64(hi)+1)
+				for _, rm := range sh.colRangeMetas {
+					a, b := rm.minCol, rm.maxCol
+					if b < minC || a > hi {
+						continue
+					}
+					if a < minC {
+						a = minC
+					}
+					if b > hi {
+						b = hi
+					}
+					pts = append(pts, uint64(a), uint64(b)+1)
+				}
+				for c := range sh.HiddenCols {
+					if c >= minC && c <= hi {
+						pts = append(pts, uint64(c), uint64(c)+1)
+					}
+				}
+				for c := range sh.CollapsedCols {
+					if c >= minC && c <= hi {
+						pts = append(pts, uint64(c), uint64(c)+1)
+					}
+				}
+				for c := range sh.ColOutlineLevels {
+					if c >= minC && c <= hi {
+						pts = append(pts, uint64(c), uint64(c)+1)
+					}
+				}
+				sort.Slice(pts, func(i, j int) bool { return pts[i] < pts[j] })
+				for i := len(pts) - 1; i > 0; i-- {
+					segL, segR := pts[i-1], pts[i]
+					if segR <= segL {
+						continue
+					}
+					cand := int(segR - 1)
+					if !sh.ColHidden(cand) {
+						return cand, true
+					}
+				}
+				return 0, false
+			}
+			var largeMergeRowRanges [][2]int
+			var largeMergeColRanges [][2]int
 			for mi, mr := range sh.Merges {
 				if mi&255 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -9469,26 +9807,40 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				if !sh.HiddenRows[mr.StartRow] {
 					activeRowSet[mr.StartRow] = true
 				}
-				if mr.EndRow-mr.StartRow <= maxHTMLAutoGapRows {
-					for rr := mr.StartRow + 1; rr <= mr.EndRow; rr++ {
+				effEndR := mr.EndRow
+				if effEndR > maxRow && effEndR > xlsxMaxValidRow {
+					effEndR = maxRow
+				}
+				if effEndR-mr.StartRow <= maxHTMLAutoGapRows {
+					for rr := mr.StartRow + 1; rr <= effEndR; rr++ {
 						if !sh.HiddenRows[rr] {
 							activeRowSet[rr] = true
 						}
 					}
-				} else if mr.EndRow <= maxRow && !sh.HiddenRows[mr.EndRow] {
-					activeRowSet[mr.EndRow] = true
+				} else {
+					largeMergeRowRanges = append(largeMergeRowRanges, [2]int{mr.StartRow, effEndR})
+					if rr, ok := findLastVisibleRow(mr.StartRow, effEndR); ok {
+						activeRowSet[rr] = true
+					}
 				}
 				if !sh.ColHidden(mr.StartCol) {
 					activeColSet[mr.StartCol] = true
 				}
-				if mr.EndCol-mr.StartCol <= maxHTMLAutoGapCols {
-					for cc := mr.StartCol + 1; cc <= mr.EndCol; cc++ {
+				effEndC := mr.EndCol
+				if effEndC > maxCol && effEndC > xlsxMaxValidCol {
+					effEndC = maxCol
+				}
+				if effEndC-mr.StartCol <= maxHTMLAutoGapCols {
+					for cc := mr.StartCol + 1; cc <= effEndC; cc++ {
 						if !sh.ColHidden(cc) {
 							activeColSet[cc] = true
 						}
 					}
-				} else if mr.EndCol <= maxCol && !sh.ColHidden(mr.EndCol) {
-					activeColSet[mr.EndCol] = true
+				} else {
+					largeMergeColRanges = append(largeMergeColRanges, [2]int{mr.StartCol, effEndC})
+					if cc, ok := findLastVisibleCol(mr.StartCol, effEndC); ok {
+						activeColSet[cc] = true
+					}
 				}
 			}
 			actRows := make([]int, 0, len(activeRowSet))
@@ -9501,6 +9853,15 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				actCols = append(actCols, c)
 			}
 			sort.Ints(actCols)
+			hasLargeMergeSpanning := func(ranges [][2]int, lo, hi int) bool {
+				for _, rg := range ranges {
+					if rg[0] < lo && rg[1] > hi {
+						return true
+					}
+				}
+				return false
+			}
+			rowSpacerHeight := make(map[int]float64)
 			visibleRows := make([]int, 0, len(actRows))
 			for i, r := range actRows {
 				if i == 0 && r > 0 && r <= maxHTMLAutoGapRows {
@@ -9517,10 +9878,17 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 								visibleRows = append(visibleRows, k)
 							}
 						}
+					} else if gap > maxHTMLAutoGapRows && hasLargeMergeSpanning(largeMergeRowRanges, actRows[i-1]+1, r-1) {
+						if spH := htmlAccumVisibleRowHeight(sh, actRows[i-1]+1, r-1); spH > 0 {
+							spR := actRows[i-1] + 1
+							visibleRows = append(visibleRows, spR)
+							rowSpacerHeight[spR] = spH
+						}
 					}
 				}
 				visibleRows = append(visibleRows, r)
 			}
+			colSpacerWidth := make(map[int]float64)
 			visibleCols := make([]int, 0, len(actCols))
 			for i, c := range actCols {
 				if i == 0 && c > 0 && c <= maxHTMLAutoGapCols {
@@ -9536,6 +9904,12 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 							if !sh.ColHidden(k) {
 								visibleCols = append(visibleCols, k)
 							}
+						}
+					} else if gap > maxHTMLAutoGapCols && hasLargeMergeSpanning(largeMergeColRanges, actCols[i-1]+1, c-1) {
+						if spW := htmlAccumVisibleColWidth(sh, actCols[i-1]+1, c-1); spW > 0 {
+							spC := actCols[i-1] + 1
+							visibleCols = append(visibleCols, spC)
+							colSpacerWidth[spC] = spW
 						}
 					}
 				}
@@ -9607,7 +9981,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 					mergeSpans = append(mergeSpans, sp)
 					mergeMaster[[2]int{sp.r0, sp.c0}] = [2]int{sp.r1 - sp.r0 + 1, sp.c1 - sp.c0 + 1}
-					mergeBounds[[2]int{sp.r0, sp.c0}] = [4]int{visibleRows[sp.r1], visibleCols[sp.c1], sp.origEndR, sp.origEndC}
+					mergeBounds[[2]int{sp.r0, sp.c0}] = [4]int{sp.r1, sp.c1, sp.origEndR, sp.origEndC}
 				}
 				rowSparkCols := make(map[int][]int)
 				for key := range sparklineAt {
@@ -9630,10 +10004,12 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 				}
 				_, _ = bodyW.WriteString(`<div class="oox-table-wrap"><table class="oox-table oox-table-xlsx">`)
-				if len(sh.ColWidths) > 0 || len(sh.colRangeMetas) > 0 {
+				if len(sh.ColWidths) > 0 || len(sh.colRangeMetas) > 0 || len(colSpacerWidth) > 0 {
 					_, _ = bodyW.WriteString(`<colgroup>`)
 					for _, c := range visibleCols {
-						if cw, _, _, ok := sh.colWidthAt(c); ok && cw > 0 && isFiniteFloat(cw) {
+						if spW, isSpacer := colSpacerWidth[c]; isSpacer && spW > 0 && isFiniteFloat(spW) {
+							fmt.Fprintf(bodyW, `<col class="oox-spacer-col" style="width:%.1fpt;min-width:%.1fpt">`, spW, spW)
+						} else if cw, _, _, ok := sh.colWidthAt(c); ok && cw > 0 && isFiniteFloat(cw) {
 							fmt.Fprintf(bodyW, `<col style="min-width:%.1fpt">`, cw)
 						} else {
 							_, _ = bodyW.WriteString(`<col>`)
@@ -9865,16 +10241,23 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					for bi := 0; bi < 4; bi++ {
 						var bdr *CellBorder
 						if isMergedMaster {
-							endR, endC, origEndR, origEndC := mb[0], mb[1], mb[2], mb[3]
+							endRPos, endCPos, origEndR, origEndC := mb[0], mb[1], mb[2], mb[3]
+							endR, endC := visibleRows[endRPos], visibleCols[endCPos]
 							switch bi {
 							case 0:
-								bdr = cellBorderAt(r, c, 0)
-								for cc := c + 1; bdr == nil && cc <= endC; cc++ {
+								for cp := cPos; bdr == nil && cp <= endCPos; cp++ {
+									cc := visibleCols[cp]
+									if _, isSp := colSpacerWidth[cc]; isSp {
+										continue
+									}
 									bdr = cellBorderAt(r, cc, 0)
 								}
 							case 1:
-								bdr = cellBorderAt(r, endC, 1)
-								for rr := r + 1; bdr == nil && rr <= endR; rr++ {
+								for rp := rPos; bdr == nil && rp <= endRPos; rp++ {
+									rr := visibleRows[rp]
+									if _, isSp := rowSpacerHeight[rr]; isSp {
+										continue
+									}
 									bdr = cellBorderAt(rr, endC, 1)
 								}
 								if bdr == nil && origEndC != endC {
@@ -9884,8 +10267,11 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 									bdr = cellBorderAt(r, c, 1)
 								}
 							case 2:
-								bdr = cellBorderAt(endR, c, 2)
-								for cc := c + 1; bdr == nil && cc <= endC; cc++ {
+								for cp := cPos; bdr == nil && cp <= endCPos; cp++ {
+									cc := visibleCols[cp]
+									if _, isSp := colSpacerWidth[cc]; isSp {
+										continue
+									}
 									bdr = cellBorderAt(endR, cc, 2)
 								}
 								if bdr == nil && origEndR != endR {
@@ -9895,8 +10281,11 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 									bdr = cellBorderAt(r, c, 2)
 								}
 							case 3:
-								bdr = cellBorderAt(r, c, 3)
-								for rr := r + 1; bdr == nil && rr <= endR; rr++ {
+								for rp := rPos; bdr == nil && rp <= endRPos; rp++ {
+									rr := visibleRows[rp]
+									if _, isSp := rowSpacerHeight[rr]; isSp {
+										continue
+									}
 									bdr = cellBorderAt(rr, c, 3)
 								}
 							}
@@ -10081,17 +10470,25 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 						sort.Slice(activeMerges, func(a, b int) bool { return activeMerges[a].c0 < activeMerges[b].c0 })
 					}
 					r := visibleRows[rPos]
-					_, _ = bodyW.WriteString(`<tr`)
-					if rh, ok := sh.RowHeights[r]; ok && rh > 0 && isFiniteFloat(rh) {
-						fmt.Fprintf(bodyW, ` style="height:%spt"`, htmlFormatPt(rh))
+					spH, isSpacerRow := rowSpacerHeight[r]
+					if isSpacerRow {
+						fmt.Fprintf(bodyW, `<tr class="oox-spacer-row" style="height:%spt">`, htmlFormatPt(spH))
+					} else {
+						_, _ = bodyW.WriteString(`<tr`)
+						if rh, ok := sh.RowHeights[r]; ok && rh > 0 && isFiniteFloat(rh) {
+							fmt.Fprintf(bodyW, ` style="height:%spt"`, htmlFormatPt(rh))
+						}
+						_ = bodyW.WriteByte('>')
 					}
-					_ = bodyW.WriteByte('>')
 					tag := "td"
 					if asHeader {
 						tag = "th"
 					}
-					colMap := sh.Rows[r]
-					useSparseSkip := !asHeader && len(visibleCols) > 32 && sh.RowStyles[r] == nil && len(styledColPos) == 0
+					var colMap map[int]Cell
+					if !isSpacerRow {
+						colMap = sh.Rows[r]
+					}
+					useSparseSkip := isSpacerRow || (!asHeader && len(visibleCols) > 32 && sh.RowStyles[r] == nil && len(styledColPos) == 0)
 					if useSparseSkip {
 						rowCols := make([]int, 0, len(colMap)+len(activeMerges)*2+len(rowSparkCols[r])+len(rowCommentCols[r])+len(rowAnchorCols[r])+len(cfRowCols[r]))
 						for c := range colMap {
@@ -11160,7 +11557,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 		baseTh = builtinDefaultTheme
 	}
 	var feats htmlFlowFeatures
-	feats.fontFaceCSS = htmlBuildEmbeddedFontFaceCSS(effFonts)
+	feats.embeddedFonts = effFonts
 	var outlines []htmlFlowOutlineNode
 	var bodyBuf bytes.Buffer
 	bodyW := bufio.NewWriter(&bodyBuf)
@@ -11718,7 +12115,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 							_, _ = dst.WriteString(`<figure class="oox-fig" style="transform:` + cssXF + `"><img src="data:`)
 							_, _ = dst.WriteString(safeMIME)
 							_, _ = dst.WriteString(`;base64,`)
-							_, _ = dst.WriteString(base64.StdEncoding.EncodeToString(payload))
+							htmlWriteBase64Stream(dst, payload)
 							_, _ = dst.WriteString(`" alt="`)
 							_, _ = dst.WriteString(html.EscapeString(htmlCleanAltText(el.Alt)))
 							_, _ = dst.WriteString(`" loading="lazy"></figure>`)
@@ -11876,6 +12273,19 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 			htmlFlowWriteNoteAside(bodyW, "", notesTxt)
 		}
 	}
+	var mediaHashes [][32]byte
+	var mediaHashed []bool
+	if snap != nil && len(snap.media) > 0 {
+		mediaHashes = make([][32]byte, len(snap.media))
+		mediaHashed = make([]bool, len(snap.media))
+	}
+	getMediaHash := func(mi int, data []byte) [32]byte {
+		if !mediaHashed[mi] {
+			mediaHashes[mi] = sha256.Sum256(data)
+			mediaHashed[mi] = true
+		}
+		return mediaHashes[mi]
+	}
 	renderedSlides := 0
 	for _, p := range selected {
 		if err := ctx.Err(); err != nil {
@@ -11942,15 +12352,18 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 			emitSlideComments(sl.Comments)
 		}
 		if snap != nil {
-			for _, m := range snap.media {
-				if emittedMedia[m.path] || emittedMediaHashes[sha256.Sum256(m.data)] {
+			for mi, m := range snap.media {
+				if emittedMedia[m.path] {
+					continue
+				}
+				if len(emittedMediaHashes) > 0 && emittedMediaHashes[getMediaHash(mi, m.data)] {
 					continue
 				}
 				for _, u := range m.usedBy {
 					nu := normalizeOPCPartName(u)
 					if slot.bodyParts[nu] || (opts.IncludeNotes && slot.notesParts[nu]) {
 						emittedMedia[m.path] = true
-						emittedMediaHashes[sha256.Sum256(m.data)] = true
+						emittedMediaHashes[getMediaHash(mi, m.data)] = true
 						feats.hasMedia = true
 						htmlWriteMediaItem(bodyW, m, "", nil, l10n)
 						break
@@ -11962,8 +12375,11 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 	}
 	if !partialPages && snap != nil {
 		var remainMedia []opcExtractedMedia
-		for _, m := range snap.media {
-			if emittedMedia[m.path] || emittedMediaHashes[sha256.Sum256(m.data)] {
+		for mi, m := range snap.media {
+			if emittedMedia[m.path] {
+				continue
+			}
+			if len(emittedMediaHashes) > 0 && emittedMediaHashes[getMediaHash(mi, m.data)] {
 				continue
 			}
 			if len(allowedPartPaths) == 0 || len(m.usedBy) == 0 {
@@ -12616,7 +13032,7 @@ func (r *Renderer) renderReaderFlowHTML(ctx context.Context, rd *Reader, w io.Wr
 	bodyW := bufio.NewWriter(&bodyBuf)
 	headingSeq := 0
 	listW := htmlFlowListWriter{bw: bodyW}
-	feats := htmlFlowFeatures{fontFaceCSS: htmlBuildEmbeddedFontFaceCSS(effFonts)}
+	feats := htmlFlowFeatures{embeddedFonts: effFonts}
 	for _, blk := range snap.blocks {
 		if err := ctx.Err(); err != nil {
 			return err

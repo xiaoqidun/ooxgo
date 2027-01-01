@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -840,7 +840,18 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 	if err != nil {
 		return cleanupFail(fmt.Errorf("open template main part %q: %w", mainPart, err))
 	}
-	trailingSectPr, tplDocTag, tplBodyTag, tplIDs, err := docxStreamCopyTemplateBody(rc, bw)
+	sectPrLim, tagLim := int64(0), int64(0)
+	if cfg.maxMemoryBytes < 0 {
+		sectPrLim, tagLim = -1, -1
+	} else {
+		if cfg.maxMemoryBytes > docxStreamMaxSectPrBytes {
+			sectPrLim = cfg.maxMemoryBytes
+		}
+		if cfg.maxMemoryBytes > docxStreamMaxTagBytes {
+			tagLim = cfg.maxMemoryBytes
+		}
+	}
+	trailingSectPr, tplDocTag, tplBodyTag, tplIDs, err := docxStreamCopyTemplateBodyWithLimits(rc, bw, sectPrLim, tagLim)
 	_ = rc.Close()
 	if err != nil {
 		return cleanupFail(err)
@@ -1436,7 +1447,26 @@ func docxStreamTagRawName(tag []byte) string {
 // 入参: src 模板document.xml可读流, dst 目标缓冲写出器
 // 返回: []byte 剥离出的模板末尾<w:sectPr>原始XML字节, string 根document标签限定名, string 正文body标签限定名, docxStreamTemplateIDs 扫描到的模板最大ID, error 流读取或写入错误
 func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, string, string, docxStreamTemplateIDs, error) {
+	return docxStreamCopyTemplateBodyWithLimits(src, dst, 0, 0)
+}
+
+// docxStreamCopyTemplateBodyWithLimits 按可配置sectPr与标签字节上限流式拷贝模板document.xml（0采用默认上限，负值放开）
+// 入参: src 模板document.xml可读流, dst 目标缓冲写出器, maxSectPrBytes sectPr缓存上限, maxTagBytes 单标签缓存上限
+// 返回: []byte 剥离出的模板末尾<w:sectPr>原始XML字节, string 根document标签限定名, string 正文body标签限定名, docxStreamTemplateIDs 扫描到的模板最大ID, error 流读取或写入错误
+func docxStreamCopyTemplateBodyWithLimits(src io.Reader, dst *bufio.Writer, maxSectPrBytes, maxTagBytes int64) ([]byte, string, string, docxStreamTemplateIDs, error) {
 	var tplIDs docxStreamTemplateIDs
+	sectPrLimit := int64(docxStreamMaxSectPrBytes)
+	if maxSectPrBytes < 0 {
+		sectPrLimit = 0
+	} else if maxSectPrBytes > 0 {
+		sectPrLimit = maxSectPrBytes
+	}
+	tagLimit := int64(docxStreamMaxTagBytes)
+	if maxTagBytes < 0 {
+		tagLimit = 0
+	} else if maxTagBytes > 0 {
+		tagLimit = maxTagBytes
+	}
 	br := bufio.NewReaderSize(src, docxStreamBufSize)
 	if bom, err := br.Peek(3); err == nil && len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
 		_, _ = br.Discard(3)
@@ -1453,7 +1483,7 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 		if len(p) == 0 {
 			return nil
 		}
-		if pendingSectPr.Len()+len(p) > docxStreamMaxSectPrBytes {
+		if sectPrLimit > 0 && int64(pendingSectPr.Len())+int64(len(p)) > sectPrLimit {
 			return fmt.Errorf("%w: template sectPr exceeds size limit", ErrLimitExceeded)
 		}
 		pendingSectPr.Write(p)
@@ -1480,7 +1510,7 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 	}
 	var tagBuf bytes.Buffer
 	appendTagByte := func(b byte) error {
-		if tagBuf.Len() >= docxStreamMaxTagBytes {
+		if tagLimit > 0 && int64(tagBuf.Len()) >= tagLimit {
 			return fmt.Errorf("%w: template xml tag exceeds size limit", ErrLimitExceeded)
 		}
 		tagBuf.WriteByte(b)

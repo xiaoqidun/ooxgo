@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -471,6 +471,14 @@ type otReverseChainRule struct {
 	substitutes  []uint16
 }
 
+// otGIDBitmap 保存单个GSUB查找表可能触发的首输入字形位图索引以实现O(1)零分配快速跳过
+type otGIDBitmap struct {
+	allPass bool
+	minGID  uint16
+	maxGID  uint16
+	words   []uint64
+}
+
 // otGSUBLookup 保存单个已解析的GSUB查找表（供直接执行及上下文规则嵌套调用）
 type otGSUBLookup struct {
 	offset        int
@@ -484,6 +492,8 @@ type otGSUBLookup struct {
 	context       []otContextRule
 	ctxIndex      *otContextIndex
 	reverseChain  []otReverseChainRule
+	firstMap      *otGIDBitmap
+	firstMapReady bool
 }
 
 // gsubScriptData 保存单个脚本对应的GSUB特征查找表集合及按语言覆盖表
@@ -610,6 +620,154 @@ type sfntShaping struct {
 	hasVORG            bool
 	defaultVOrigin     int16
 	vorgEntries        []otVorgEntry
+}
+
+// buildGSUBLookupFirstBitmap 为已解析的GSUB查找表构建覆盖全部可能匹配首字形的紧凑位图索引
+// 入参: lk 已解析的GSUB查找表指针
+// 返回: *otGIDBitmap 首字形位图索引，空查找表返回nil
+func buildGSUBLookupFirstBitmap(lk *otGSUBLookup) *otGIDBitmap {
+	if lk == nil {
+		return nil
+	}
+	if len(lk.single) == 0 && len(lk.multiple) == 0 && len(lk.alternate) == 0 && len(lk.ligatures) == 0 && len(lk.context) == 0 && len(lk.reverseChain) == 0 {
+		return nil
+	}
+	if len(lk.context) > 0 {
+		if lk.ctxIndex != nil && lk.ctxIndex.allPass {
+			return &otGIDBitmap{allPass: true}
+		}
+		if lk.ctxIndex == nil || !lk.ctxIndex.hasBuckets {
+			for i := range lk.context {
+				r := &lk.context[i]
+				if r.mode == 3 {
+					if len(r.inputCov) == 0 || r.inputCov[0].format == 0 {
+						return &otGIDBitmap{allPass: true}
+					}
+				} else if r.firstCov.format == 0 {
+					return &otGIDBitmap{allPass: true}
+				}
+			}
+		}
+	}
+	minG := uint16(0xFFFF)
+	maxG := uint16(0)
+	hasAny := false
+	noteGID := func(g uint16) {
+		if !hasAny {
+			minG, maxG, hasAny = g, g, true
+			return
+		}
+		if g < minG {
+			minG = g
+		}
+		if g > maxG {
+			maxG = g
+		}
+	}
+	noteCov := func(cov *otCoverage) {
+		if cov.format == 1 {
+			for _, g := range cov.glyphs {
+				noteGID(g)
+			}
+		} else if cov.format == 2 {
+			for _, rg := range cov.ranges {
+				if rg.start <= rg.end {
+					noteGID(rg.start)
+					noteGID(rg.end)
+				}
+			}
+		}
+	}
+	for g := range lk.single {
+		noteGID(g)
+	}
+	for g := range lk.multiple {
+		noteGID(g)
+	}
+	for g := range lk.alternate {
+		noteGID(g)
+	}
+	for g := range lk.ligatures {
+		noteGID(g)
+	}
+	for i := range lk.reverseChain {
+		noteCov(&lk.reverseChain[i].inputCov)
+	}
+	if len(lk.context) > 0 {
+		if lk.ctxIndex != nil && lk.ctxIndex.hasBuckets {
+			for g := range lk.ctxIndex.byGlyph {
+				noteGID(g)
+			}
+		} else {
+			for i := range lk.context {
+				r := &lk.context[i]
+				if r.mode == 3 {
+					noteCov(&r.inputCov[0])
+				} else {
+					noteCov(&r.firstCov)
+				}
+			}
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	span := int(maxG) - int(minG) + 1
+	words := make([]uint64, (span+63)/64)
+	setGID := func(g uint16) {
+		if g < minG || g > maxG {
+			return
+		}
+		off := g - minG
+		words[off>>6] |= 1 << (off & 63)
+	}
+	setCov := func(cov *otCoverage) {
+		if cov.format == 1 {
+			for _, g := range cov.glyphs {
+				setGID(g)
+			}
+		} else if cov.format == 2 {
+			for _, rg := range cov.ranges {
+				if rg.start <= rg.end {
+					for g := int(rg.start); g <= int(rg.end); g++ {
+						setGID(uint16(g))
+					}
+				}
+			}
+		}
+	}
+	for g := range lk.single {
+		setGID(g)
+	}
+	for g := range lk.multiple {
+		setGID(g)
+	}
+	for g := range lk.alternate {
+		setGID(g)
+	}
+	for g := range lk.ligatures {
+		setGID(g)
+	}
+	for i := range lk.reverseChain {
+		setCov(&lk.reverseChain[i].inputCov)
+	}
+	if len(lk.context) > 0 {
+		if lk.ctxIndex != nil && lk.ctxIndex.hasBuckets {
+			for g := range lk.ctxIndex.byGlyph {
+				setGID(g)
+			}
+		} else {
+			for i := range lk.context {
+				r := &lk.context[i]
+				if r.mode == 3 {
+					setCov(&r.inputCov[0])
+				} else {
+					setCov(&r.firstCov)
+				}
+			}
+		}
+	}
+	return &otGIDBitmap{minGID: minG, maxGID: maxG, words: words}
 }
 
 // parseSFNTShaping 解析字体表中的GDEF、kern与vhea/vmtx/VORG并登记原始GPOS/GSUB表切片供首次需要时惰性解析
@@ -4516,6 +4674,8 @@ func (s *sfntShaping) getGSUBLookup(idx uint16) *otGSUBLookup {
 			s.gsubParseState = newGSUBParseCtx()
 		}
 		s.gsubLookups[idx] = s.gsubParseState.parseLookup(s.rawGSUB, s.gsubLLOff, int(idx))
+		s.gsubLookups[idx].firstMap = buildGSUBLookupFirstBitmap(&s.gsubLookups[idx])
+		s.gsubLookups[idx].firstMapReady = true
 		s.gsubLookupDone[idx].Store(true)
 	}
 	s.gsubLoadMu.Unlock()
@@ -6382,6 +6542,27 @@ func (s *sfntShaping) applyScriptFeaturesForLangWithInfoCoordsInto(dst []ShapedG
 		if stepBudget <= 0 {
 			break
 		}
+		lk := s.getGSUBLookup(idx)
+		if lk == nil {
+			continue
+		}
+		if lk.firstMapReady {
+			if lk.firstMap == nil {
+				continue
+			}
+			if !lk.firstMap.allPass {
+				anyHit := false
+				for i := range cur {
+					if lk.firstMap.contains(cur[i].GID) {
+						anyHit = true
+						break
+					}
+				}
+				if !anyHit {
+					continue
+				}
+			}
+		}
 		if s.gsubLookupType(idx) == gsubTypeReverseChain {
 			for pos := len(cur) - 1; pos >= 0 && stepBudget > 0; pos-- {
 				next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
@@ -6460,4 +6641,108 @@ func (s *sfntShaping) verticalOriginY(gid uint16) (float64, bool) {
 		}
 	}
 	return float64(s.defaultVOrigin), true
+}
+
+// contains 判断指定字形编号是否命中GSUB查找表首字形位图
+// 入参: gid 字形编号
+// 返回: bool 是否命中首字形位图
+func (b *otGIDBitmap) contains(gid uint16) bool {
+	if b == nil {
+		return false
+	}
+	if b.allPass {
+		return true
+	}
+	if gid < b.minGID || gid > b.maxGID {
+		return false
+	}
+	off := gid - b.minGID
+	return (b.words[off>>6] & (1 << (off & 63))) != 0
+}
+
+// isGIDAffectedByGSUBForLang 精确判断单个字形是否在指定脚本、语言与GSUB特性集合的任意活跃查找表首字形覆盖集中
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, coords 可变轴坐标切片, gid 字形编号, featureTags 特性标签列表
+// 返回: bool 该字形是否可能触发GSUB替换
+func (s *sfntShaping) isGIDAffectedByGSUBForLang(script, lang string, coords []float64, gid uint16, featureTags ...string) bool {
+	if s == nil {
+		return false
+	}
+	s.ensureGSUBMeta()
+	if s.gsubLookupTotal() == 0 {
+		return false
+	}
+	sd := s.gsubForScriptLang(script, lang)
+	if sd == nil {
+		return false
+	}
+	checkList := func(list []uint16) bool {
+		for _, idx := range list {
+			lk := s.getGSUBLookup(idx)
+			if lk == nil {
+				continue
+			}
+			if !lk.firstMapReady || lk.firstMap.contains(gid) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(coords) > 0 && checkList(s.resolveGSUBFeatureLookups(sd, "rvrn", coords)) {
+		return true
+	}
+	for _, tag := range featureTags {
+		if checkList(s.resolveGSUBFeatureLookups(sd, tag, coords)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAnyGIDAffectedByGSUBForLang 精确判断字形序列中是否存在至少一个字形落入指定脚本、语言与GSUB特性集合的活跃首字形覆盖集
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, coords 可变轴坐标切片, gids 字形编号切片, featureTags 特性标签列表
+// 返回: bool 序列中是否有任意字形可能触发GSUB替换
+func (s *sfntShaping) isAnyGIDAffectedByGSUBForLang(script, lang string, coords []float64, gids []uint16, featureTags ...string) bool {
+	if s == nil || len(gids) == 0 {
+		return false
+	}
+	s.ensureGSUBMeta()
+	if s.gsubLookupTotal() == 0 {
+		return false
+	}
+	sd := s.gsubForScriptLang(script, lang)
+	if sd == nil {
+		return false
+	}
+	checkList := func(list []uint16) bool {
+		for _, idx := range list {
+			lk := s.getGSUBLookup(idx)
+			if lk == nil {
+				continue
+			}
+			if !lk.firstMapReady {
+				return true
+			}
+			if lk.firstMap == nil {
+				continue
+			}
+			if lk.firstMap.allPass {
+				return true
+			}
+			for _, g := range gids {
+				if lk.firstMap.contains(g) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if len(coords) > 0 && checkList(s.resolveGSUBFeatureLookups(sd, "rvrn", coords)) {
+		return true
+	}
+	for _, tag := range featureTags {
+		if checkList(s.resolveGSUBFeatureLookups(sd, tag, coords)) {
+			return true
+		}
+	}
+	return false
 }

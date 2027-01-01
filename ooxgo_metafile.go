@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -992,6 +992,8 @@ var (
 		0x0E40, 0x0E41, 0x0E42, 0x0E43, 0x0E44, 0x0E45, 0x0E46, 0x0E47, 0x0E48, 0x0E49, 0x0E4A, 0x0E4B, 0x0E4C, 0x0E4D, 0x0E4E, 0x0E4F,
 		0x0E50, 0x0E51, 0x0E52, 0x0E53, 0x0E54, 0x0E55, 0x0E56, 0x0E57, 0x0E58, 0x0E59, 0x0E5A, 0x0E5B, 0x0000, 0x0000, 0x0000, 0x0000,
 	}
+	mfUnpremulLUTOnce sync.Once
+	mfUnpremulLUT     [256][256]uint8
 )
 
 // mfFont 描述经典EMF/WMF逻辑字体属性
@@ -1244,20 +1246,24 @@ type emfpContinueBuf struct {
 	data    []byte
 }
 
-// mfSurfaceBudget 维护单元文件及其嵌套子图元共享的累计像素表面字节、离屏重绘预算、可选资源限额与诊断回调
+// mfSurfaceBudget 维护单元文件及其嵌套子图元共享的累计像素表面字节、离屏重绘与深度预算、图像缓存与诊断回调
 type mfSurfaceBudget struct {
 	usedBytes             uint64
 	offscreenOps          int
 	offscreenElemStep     int
 	maxOffscreenOps       int
 	maxOffscreenElemSteps int
+	maxNestDepth          int
+	maxRegionDepth        int
 	limits                *gfxgo.Limits
 	warn                  WarningFunc
+	imgCache              *renderImageCache
 	unlimitedGzip         bool
 	unlimitedPixels       bool
 	unlimitedSurfaceMem   bool
 	unlimitedTotalMem     bool
 	unlimitedOffscreen    bool
+	unlimitedDepth        bool
 	maxGzipBytes          int64
 	maxSurfacePixels      uint64
 	maxSurfaceAllocBytes  uint64
@@ -1265,6 +1271,8 @@ type mfSurfaceBudget struct {
 	gzipWarned            bool
 	surfaceWarned         bool
 	offscreenWarned       bool
+	nestWarned            bool
+	regionWarned          bool
 }
 
 // emfpParser 保存EMF+流式解码器的完整运行时状态
@@ -1288,6 +1296,45 @@ type emfpParser struct {
 	clipComplement bool
 	elems          []SceneElement
 	hasContent     bool
+}
+
+// emfpRadialEdge 保存星形单调多边形按中心极角排序后的单条边几何与端点色信息
+type emfpRadialEdge struct {
+	angStart float64
+	angEnd   float64
+	a        gfxgo.Point
+	ex, ey   float64
+	rx, ry   float64
+	colA     gfxgo.Color
+	colB     gfxgo.Color
+}
+
+// emfpRadialPolyIndex 为关于中心点极角单调的多边形构建O(log M)极角二分求交索引
+type emfpRadialPolyIndex struct {
+	monotone bool
+	baseAng  float64
+	edges    []emfpRadialEdge
+	poly     []gfxgo.Point
+	colors   []gfxgo.Color
+	center   gfxgo.Point
+}
+
+// getMetafileUnpremulLUT 惰性初始化并返回精确匹配的8位预乘Alpha反预乘查表指针
+// 返回: *[256][256]uint8 反预乘查表数组指针
+func getMetafileUnpremulLUT() *[256][256]uint8 {
+	mfUnpremulLUTOnce.Do(func() {
+		for a := 1; a < 256; a++ {
+			au := uint32(a)
+			for c := 0; c < 256; c++ {
+				v := (uint32(c)*255 + au/2) / au
+				if v > 255 {
+					v = 255
+				}
+				mfUnpremulLUT[a][c] = uint8(v)
+			}
+		}
+	})
+	return &mfUnpremulLUT
 }
 
 // getDefaultMetafileFonts 惰性初始化并返回禁用系统扫描的默认图元与公式字体目录
@@ -1315,6 +1362,8 @@ func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurface
 	b := &mfSurfaceBudget{
 		maxOffscreenOps:       metafileMaxOffscreenOps,
 		maxOffscreenElemSteps: metafileMaxOffscreenElemSteps,
+		maxNestDepth:          metafileMaxNestDepth,
+		maxRegionDepth:        emfpMaxRegionDepth,
 		limits:                limits,
 		warn:                  warn,
 	}
@@ -1335,6 +1384,7 @@ func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurface
 		}
 		if limits.MaxMemoryBytes < 0 || limits.MaxPixels < 0 {
 			b.unlimitedOffscreen = true
+			b.unlimitedDepth = true
 		} else {
 			scale := 1.0
 			if limits.MaxMemoryBytes > 0 {
@@ -1357,6 +1407,16 @@ func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurface
 					b.maxOffscreenElemSteps = math.MaxInt
 				} else {
 					b.maxOffscreenElemSteps = int(fSteps)
+				}
+				if fNest := math.Ceil(float64(metafileMaxNestDepth) * scale); !isFiniteFloat(fNest) || fNest >= float64(math.MaxInt) {
+					b.maxNestDepth = math.MaxInt
+				} else {
+					b.maxNestDepth = int(fNest)
+				}
+				if fReg := math.Ceil(float64(emfpMaxRegionDepth) * scale); !isFiniteFloat(fReg) || fReg >= float64(math.MaxInt) {
+					b.maxRegionDepth = math.MaxInt
+				} else {
+					b.maxRegionDepth = int(fReg)
 				}
 			}
 		}
@@ -1788,11 +1848,11 @@ func parseMetafileToSceneElementsWithLimits(data []byte, wPt, hPt float64, fonts
 // 入参: data 图元原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享表面预算指针
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func parseMetafileToSceneElementsBudget(data []byte, targetW, targetH float64, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) ([]SceneElement, bool) {
-	if depth >= metafileMaxNestDepth {
-		return nil, false
-	}
 	if budget == nil {
 		budget = newMetafileSurfaceBudget(nil, nil)
+	}
+	if budget.nestDepthExceeded(depth) {
+		return nil, false
 	}
 	if len(data) >= 10 && data[0] == 0x1F && data[1] == 0x8B {
 		raw, ok := decompressMetafileGzipBudget(data, budget)
@@ -1825,11 +1885,11 @@ func parseMetafileToSceneElementsBudget(data []byte, targetW, targetH float64, f
 // 入参: data EMF文件原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享表面预算指针
 // 返回: []SceneElement 归一化后的场景元素切片, bool 是否解析成功
 func parseEMFOrEMFPlusToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) ([]SceneElement, bool) {
-	if depth >= metafileMaxNestDepth {
-		return nil, false
-	}
 	if budget == nil {
-		budget = &mfSurfaceBudget{}
+		budget = newMetafileSurfaceBudget(nil, nil)
+	}
+	if budget.nestDepthExceeded(depth) {
+		return nil, false
 	}
 	bLeft := float64(int32(binary.LittleEndian.Uint32(data[8:12])))
 	bTop := float64(int32(binary.LittleEndian.Uint32(data[12:16])))
@@ -3205,10 +3265,17 @@ func emfpLineCapFromGDIPlus(v uint32) gfxgo.LineCap {
 // 入参: b EmfPlusRegion对象原始字节
 // 返回: emfpRegion 解码后的区域对象, bool 是否解码成功
 func emfpParseRegionObject(b []byte) (emfpRegion, bool) {
+	return emfpParseRegionObjectBudget(b, nil)
+}
+
+// emfpParseRegionObjectBudget 按元文件预算深度上限递归解码EmfPlusRegion对象树
+// 入参: b EmfPlusRegion对象原始字节, budget 共享表面与深度预算指针
+// 返回: emfpRegion 解码后的区域对象, bool 是否解码成功
+func emfpParseRegionObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpRegion, bool) {
 	if len(b) < 8 {
 		return emfpRegion{}, false
 	}
-	reg, _, ok := emfpParseRegionNode(b, 8)
+	reg, _, ok := emfpParseRegionNodeDepth(b, 8, 0, budget)
 	return reg, ok
 }
 
@@ -3347,14 +3414,14 @@ func emfpComplementClipPath(hole gfxgo.Path) gfxgo.Path {
 // 入参: b 区域对象字节切片, off 当前节点起始偏移
 // 返回: emfpRegion 解码后的区域节点, int 节点结束后的字节偏移, bool 是否解码成功
 func emfpParseRegionNode(b []byte, off int) (emfpRegion, int, bool) {
-	return emfpParseRegionNodeDepth(b, off, 0)
+	return emfpParseRegionNodeDepth(b, off, 0, nil)
 }
 
-// emfpParseRegionNodeDepth 按递归深度上限解码单个EmfPlusRegionNode及其左右子节点
-// 入参: b 区域对象字节切片, off 当前节点起始偏移, depth 当前递归深度
+// emfpParseRegionNodeDepth 按共享预算递归深度上限解码单个EmfPlusRegionNode及其左右子节点
+// 入参: b 区域对象字节切片, off 当前节点起始偏移, depth 当前递归深度, budget 共享表面与深度预算指针
 // 返回: emfpRegion 解码后的区域节点, int 节点结束后的字节偏移, bool 是否解码成功
-func emfpParseRegionNodeDepth(b []byte, off, depth int) (emfpRegion, int, bool) {
-	if depth >= emfpMaxRegionDepth || off < 0 || !mfRangeInBounds(len(b), uint64(off), 4) {
+func emfpParseRegionNodeDepth(b []byte, off, depth int, budget *mfSurfaceBudget) (emfpRegion, int, bool) {
+	if budget.regionDepthExceeded(depth) || off < 0 || !mfRangeInBounds(len(b), uint64(off), 4) {
 		return emfpRegion{}, off, false
 	}
 	nodeType := binary.LittleEndian.Uint32(b[off : off+4])
@@ -3394,11 +3461,11 @@ func emfpParseRegionNodeDepth(b []byte, off, depth int) (emfpRegion, int, bool) 
 	case 0x10000004:
 		return emfpRegion{IsInfinite: true, IsComplement: true}, off, true
 	case 1, 2, 3, 4, 5:
-		left, nextOff, ok1 := emfpParseRegionNodeDepth(b, off, depth+1)
+		left, nextOff, ok1 := emfpParseRegionNodeDepth(b, off, depth+1, budget)
 		if !ok1 {
 			return emfpRegion{}, off, false
 		}
-		right, endOff, ok2 := emfpParseRegionNodeDepth(b, nextOff, depth+1)
+		right, endOff, ok2 := emfpParseRegionNodeDepth(b, nextOff, depth+1, budget)
 		if !ok2 {
 			return emfpRegion{}, nextOff, false
 		}
@@ -6329,11 +6396,11 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 // 入参: data WMF文件原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享表面预算指针
 // 返回: []SceneElement 归一化后的场景元素切片, bool 是否解析出有效元素
 func parseWMFToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) ([]SceneElement, bool) {
-	if depth >= metafileMaxNestDepth {
-		return nil, false
-	}
 	if budget == nil {
-		budget = &mfSurfaceBudget{}
+		budget = newMetafileSurfaceBudget(nil, nil)
+	}
+	if budget.nestDepthExceeded(depth) {
+		return nil, false
 	}
 	pos := 0
 	var headerBounds gfxgo.Rect
@@ -7589,7 +7656,7 @@ func parseWMFToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCat
 		}
 	}
 	popClipsTo(0)
-	if !embeddedEMFInvalid && len(embeddedEMF) >= 88 && depth+1 < metafileMaxNestDepth {
+	if !embeddedEMFInvalid && len(embeddedEMF) >= 88 && !budget.nestDepthExceeded(depth+1) {
 		if binary.LittleEndian.Uint32(embeddedEMF[0:4]) == emrHeader && binary.LittleEndian.Uint32(embeddedEMF[40:44]) == emfSignature {
 			hdrSize := binary.LittleEndian.Uint32(embeddedEMF[4:8])
 			nBytes := binary.LittleEndian.Uint32(embeddedEMF[48:52])
@@ -8225,6 +8292,92 @@ func rop3UsesPat(ropIdx uint8) bool {
 	return (ropIdx >> 4) != (ropIdx & 0x0F)
 }
 
+// mfRectsIntersect 判断两个二维矩形是否相交或接触
+// 入参: a 矩形A, b 矩形B
+// 返回: bool 是否相交
+func mfRectsIntersect(a, b gfxgo.Rect) bool {
+	return a.Min.X <= b.Max.X && a.Max.X >= b.Min.X && a.Min.Y <= b.Max.Y && a.Max.Y >= b.Min.Y
+}
+
+// filterSceneElemsForRegion 对历史场景元素按目标离屏采样区域做无损AABB粗裁剪以跳过完全在视口外的图元
+// 入参: elems 已累积的场景元素列表, region 目标采样设备坐标矩形
+// 返回: []SceneElement 过滤后仍可能影响目标区域的场景元素切片
+func filterSceneElemsForRegion(elems []SceneElement, region gfxgo.Rect) []SceneElement {
+	if len(elems) <= 8 || region.Empty() || !mfRectFinite(region) {
+		return elems
+	}
+	pad := math.Max(2.0, math.Max(region.Width(), region.Height())*0.02)
+	expanded := gfxgo.Rect{
+		Min: gfxgo.Pt(region.Min.X-pad, region.Min.Y-pad),
+		Max: gfxgo.Pt(region.Max.X+pad, region.Max.Y+pad),
+	}
+	out := make([]SceneElement, 0, len(elems))
+	nonIdentGroupDepth := 0
+	for _, el := range elems {
+		switch el.Kind {
+		case SceneElementGroupPush:
+			if el.Group != nil && !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
+				nonIdentGroupDepth++
+			}
+			out = append(out, el)
+		case SceneElementGroupPop:
+			if nonIdentGroupDepth > 0 {
+				nonIdentGroupDepth--
+			}
+			out = append(out, el)
+		case SceneElementClipPush, SceneElementClipPop:
+			out = append(out, el)
+		case SceneElementPath:
+			if nonIdentGroupDepth == 0 && el.Path != nil {
+				b := el.Path.Path.Bounds()
+				if !b.Empty() && mfRectFinite(b) {
+					if !el.Path.Matrix.IsZero() && !el.Path.Matrix.IsIdentity() {
+						b = transformRectBounds(b, el.Path.Matrix)
+					}
+					if el.Path.Stroke != nil && el.Path.Stroke.Width > 0 {
+						sw := el.Path.Stroke.Width * 2.0
+						b.Min.X -= sw
+						b.Min.Y -= sw
+						b.Max.X += sw
+						b.Max.Y += sw
+					}
+					if !mfRectsIntersect(b, expanded) {
+						continue
+					}
+				}
+			}
+			out = append(out, el)
+		case SceneElementImage:
+			if nonIdentGroupDepth == 0 && el.Image != nil {
+				b := el.Image.Bounds
+				if !b.Empty() && mfRectFinite(b) {
+					if !el.Image.Matrix.IsZero() && !el.Image.Matrix.IsIdentity() {
+						b = transformRectBounds(b, el.Image.Matrix)
+					}
+					if !mfRectsIntersect(b, expanded) {
+						continue
+					}
+				}
+			}
+			out = append(out, el)
+		case SceneElementText:
+			if nonIdentGroupDepth == 0 && el.Text != nil && el.Text.Width > 0 && el.Text.Height > 0 {
+				b := gfxgo.RectXYWH(el.Text.X, el.Text.Y, el.Text.Width, el.Text.Height)
+				if !el.Text.Matrix.IsZero() && !el.Text.Matrix.IsIdentity() {
+					b = transformRectBounds(b, el.Text.Matrix)
+				}
+				if !mfRectsIntersect(b, expanded) {
+					continue
+				}
+			}
+			out = append(out, el)
+		default:
+			out = append(out, el)
+		}
+	}
+	return out
+}
+
 // renderSceneElemsToRegionSurface 按共享像素与离屏重绘预算将已有场景元素局部光栅化至指定设备矩形表面
 // 入参: elems 已累积的场景元素列表, region 目标采样设备坐标矩形, w 离屏表面宽度, h 离屏表面高度, bg 默认背景色, fonts 字体目录, budget 共享表面预算指针
 // 返回: *gfxgo.Surface 离屏光栅化表面, bool 是否生成成功
@@ -8235,10 +8388,11 @@ func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w,
 	if _, ok := mfCanReserveSurface(w, h, budget); !ok {
 		return nil, false
 	}
-	if !mfReserveOffscreenOp(budget, len(elems)) {
+	filtered := filterSceneElemsForRegion(elems, region)
+	if !mfReserveOffscreenOp(budget, len(filtered)) {
 		return nil, false
 	}
-	if len(elems) == 0 {
+	if len(filtered) == 0 {
 		surf, ok := mfNewSurface(w, h, budget)
 		if !ok || surf == nil {
 			return nil, false
@@ -8246,7 +8400,7 @@ func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w,
 		surf.Clear(bg)
 		return surf, true
 	}
-	norm := normalizeMetafileSceneElements(elems, region, float64(w), float64(h))
+	norm := normalizeMetafileSceneElements(filtered, region, float64(w), float64(h))
 	ps := &PageScene{
 		Width:    float64(w),
 		Height:   float64(h),
@@ -8254,11 +8408,13 @@ func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w,
 	}
 	var rLimits *gfxgo.Limits
 	var rWarn WarningFunc
+	var imgCache *renderImageCache
 	if budget != nil {
 		rLimits = budget.limits
 		rWarn = budget.warn
+		imgCache = budget.ensureImageCache()
 	}
-	rgba, err := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Background: &bg, Limits: rLimits}, fonts, rWarn, nil)
+	rgba, err := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Background: &bg, Limits: rLimits}, fonts, rWarn, imgCache)
 	if err != nil || rgba == nil {
 		return nil, false
 	}
@@ -8282,6 +8438,18 @@ func surfacePixelUnpremul8(surf *gfxgo.Surface, x, y int) (uint8, uint8, uint8, 
 	} else if y >= surf.Height {
 		y = surf.Height - 1
 	}
+	if surf.Format == gfxgo.PixelRGBA8Premul && len(surf.Data) >= surf.Height*surf.Stride {
+		o := y*surf.Stride + x*4
+		a := surf.Data[o+3]
+		if a == 0 {
+			return 0, 0, 0, 0
+		}
+		if a == 255 {
+			return surf.Data[o], surf.Data[o+1], surf.Data[o+2], 255
+		}
+		lut := &getMetafileUnpremulLUT()[a]
+		return lut[surf.Data[o]], lut[surf.Data[o+1]], lut[surf.Data[o+2]], a
+	}
 	c := surf.RGBA8At(x, y)
 	if c.A == 0 {
 		return 0, 0, 0, 0
@@ -8289,11 +8457,8 @@ func surfacePixelUnpremul8(surf *gfxgo.Surface, x, y int) (uint8, uint8, uint8, 
 	if c.A == 255 {
 		return c.R, c.G, c.B, 255
 	}
-	a := uint32(c.A)
-	r := min(uint32(255), (uint32(c.R)*255+a/2)/a)
-	g := min(uint32(255), (uint32(c.G)*255+a/2)/a)
-	b := min(uint32(255), (uint32(c.B)*255+a/2)/a)
-	return uint8(r), uint8(g), uint8(b), c.A
+	lut := &getMetafileUnpremulLUT()[c.A]
+	return lut[c.R], lut[c.G], lut[c.B], c.A
 }
 
 // emitMetafileROPBitmapBudget 按共享表面预算执行完整GDI ROP3光栅操作渲染
@@ -8446,22 +8611,93 @@ func emitMetafileROPBitmapBudget(elems []SceneElement, rop uint32, bmi, bits []b
 			effSH = float64(srcSurf.Height)
 		}
 	}
+	lut := getMetafileUnpremulLUT()
+	outData := outSurf.Data
+	outStride := outSurf.Stride
+	srcFast := srcSurf != nil && srcSurf.Format == gfxgo.PixelRGBA8Premul && len(srcSurf.Data) >= srcSurf.Height*srcSurf.Stride
+	dstFast := dstSurf != nil && dstSurf.Format == gfxgo.PixelRGBA8Premul && len(dstSurf.Data) >= dstSurf.Height*dstSurf.Stride
+	invOutW := effSW / float64(outW)
+	invOutH := effSH / float64(outH)
+	var srcXMap []int
+	if srcSurf != nil {
+		srcXMap = make([]int, outW)
+		sMaxX := srcSurf.Width - 1
+		for x := 0; x < outW; x++ {
+			sx := int(math.Floor(srcX + (float64(x)+0.5)*invOutW))
+			if sx < 0 {
+				sx = 0
+			} else if sx > sMaxX {
+				sx = sMaxX
+			}
+			srcXMap[x] = sx
+		}
+	}
 	for y := 0; y < outH; y++ {
+		oRow := outData[y*outStride : y*outStride+outW*4]
+		var sRow []byte
+		var sy int
+		if srcSurf != nil {
+			sy = int(math.Floor(srcY + (float64(y)+0.5)*invOutH))
+			if sy < 0 {
+				sy = 0
+			} else if sy >= srcSurf.Height {
+				sy = srcSurf.Height - 1
+			}
+			if srcFast {
+				sRow = srcSurf.Data[sy*srcSurf.Stride : sy*srcSurf.Stride+srcSurf.Width*4]
+			}
+		}
+		var dRow []byte
+		if dstFast {
+			dy := y
+			if dy >= dstSurf.Height {
+				dy = dstSurf.Height - 1
+			}
+			dRow = dstSurf.Data[dy*dstSurf.Stride : dy*dstSurf.Stride+dstSurf.Width*4]
+		}
 		for x := 0; x < outW; x++ {
 			sr, sg, sb := uint8(0), uint8(0), uint8(0)
 			if srcSurf != nil {
-				sx := int(math.Floor(srcX + (float64(x)+0.5)*effSW/float64(outW)))
-				sy := int(math.Floor(srcY + (float64(y)+0.5)*effSH/float64(outH)))
-				sr, sg, sb, _ = surfacePixelUnpremul8(srcSurf, sx, sy)
+				sx := srcXMap[x]
+				if srcFast {
+					so := sx * 4
+					sa := sRow[so+3]
+					if sa == 255 {
+						sr, sg, sb = sRow[so], sRow[so+1], sRow[so+2]
+					} else if sa != 0 {
+						rowLUT := &lut[sa]
+						sr, sg, sb = rowLUT[sRow[so]], rowLUT[sRow[so+1]], rowLUT[sRow[so+2]]
+					}
+				} else {
+					sr, sg, sb, _ = surfacePixelUnpremul8(srcSurf, sx, sy)
+				}
 			}
 			dr, dg, db := uint8(255), uint8(255), uint8(255)
 			if dstSurf != nil {
-				dr, dg, db, _ = surfacePixelUnpremul8(dstSurf, x, y)
+				if dstFast {
+					dx := x
+					if dx >= dstSurf.Width {
+						dx = dstSurf.Width - 1
+					}
+					do := dx * 4
+					da := dRow[do+3]
+					if da == 255 {
+						dr, dg, db = dRow[do], dRow[do+1], dRow[do+2]
+					} else if da == 0 {
+						dr, dg, db = 0, 0, 0
+					} else {
+						rowLUT := &lut[da]
+						dr, dg, db = rowLUT[dRow[do]], rowLUT[dRow[do+1]], rowLUT[dRow[do+2]]
+					}
+				} else {
+					dr, dg, db, _ = surfacePixelUnpremul8(dstSurf, x, y)
+				}
 			}
-			rr := evalROP3Byte(ropIdx, pr, sr, dr)
-			gg := evalROP3Byte(ropIdx, pg, sg, dg)
-			bb := evalROP3Byte(ropIdx, pb, sb, db)
-			outSurf.SetPixelPremul(x, y, rgb8Color(rr, gg, bb))
+			oo := x * 4
+			oRow[oo] = evalROP3Byte(ropIdx, pr, sr, dr)
+			oRow[oo+1] = evalROP3Byte(ropIdx, pg, sg, dg)
+			oRow[oo+2] = evalROP3Byte(ropIdx, pb, sb, db)
+			oRow[oo+3] = 255
 		}
 	}
 	return SceneElement{
@@ -8584,33 +8820,139 @@ func emitMetafileMaskBltBudget(elems []SceneElement, rop4 uint32, srcSurf, maskS
 	if srcH > 0 && srcH < maskH && yMask >= 0 {
 		maskH = srcH
 	}
-	for y := 0; y < outH; y++ {
+	lut := getMetafileUnpremulLUT()
+	outData := outSurf.Data
+	outStride := outSurf.Stride
+	maskFast := maskSurf.Format == gfxgo.PixelRGBA8Premul && len(maskSurf.Data) >= maskSurf.Height*maskSurf.Stride
+	srcFast := srcSurf != nil && srcSurf.Format == gfxgo.PixelRGBA8Premul && len(srcSurf.Data) >= srcSurf.Height*srcSurf.Stride
+	dstFast := dstSurf != nil && dstSurf.Format == gfxgo.PixelRGBA8Premul && len(dstSurf.Data) >= dstSurf.Height*dstSurf.Stride
+	maskXMap := make([]int, outW)
+	mMaxX := maskSurf.Width - 1
+	invMaskW := maskW / float64(outW)
+	invMaskH := maskH / float64(outH)
+	for x := 0; x < outW; x++ {
+		mx := int(math.Floor(xMask + (float64(x)+0.5)*invMaskW))
+		if mx < 0 {
+			mx = 0
+		} else if mx > mMaxX {
+			mx = mMaxX
+		}
+		maskXMap[x] = mx
+	}
+	var srcXMap []int
+	invSrcW := effSW / float64(outW)
+	invSrcH := effSH / float64(outH)
+	if srcSurf != nil {
+		srcXMap = make([]int, outW)
+		sMaxX := srcSurf.Width - 1
 		for x := 0; x < outW; x++ {
-			mx := int(math.Floor(xMask + (float64(x)+0.5)*maskW/float64(outW)))
-			my := int(math.Floor(yMask + (float64(y)+0.5)*maskH/float64(outH)))
-			mr, mg, mb, _ := surfacePixelUnpremul8(maskSurf, mx, my)
+			sx := int(math.Floor(srcX + (float64(x)+0.5)*invSrcW))
+			if sx < 0 {
+				sx = 0
+			} else if sx > sMaxX {
+				sx = sMaxX
+			}
+			srcXMap[x] = sx
+		}
+	}
+	for y := 0; y < outH; y++ {
+		oRow := outData[y*outStride : y*outStride+outW*4]
+		my := int(math.Floor(yMask + (float64(y)+0.5)*invMaskH))
+		if my < 0 {
+			my = 0
+		} else if my >= maskSurf.Height {
+			my = maskSurf.Height - 1
+		}
+		var mRow []byte
+		if maskFast {
+			mRow = maskSurf.Data[my*maskSurf.Stride : my*maskSurf.Stride+maskSurf.Width*4]
+		}
+		var sRow []byte
+		var sy int
+		if srcSurf != nil {
+			sy = int(math.Floor(srcY + (float64(y)+0.5)*invSrcH))
+			if sy < 0 {
+				sy = 0
+			} else if sy >= srcSurf.Height {
+				sy = srcSurf.Height - 1
+			}
+			if srcFast {
+				sRow = srcSurf.Data[sy*srcSurf.Stride : sy*srcSurf.Stride+srcSurf.Width*4]
+			}
+		}
+		var dRow []byte
+		if dstFast {
+			dy := y
+			if dy >= dstSurf.Height {
+				dy = dstSurf.Height - 1
+			}
+			dRow = dstSurf.Data[dy*dstSurf.Stride : dy*dstSurf.Stride+dstSurf.Width*4]
+		}
+		for x := 0; x < outW; x++ {
+			mx := maskXMap[x]
+			var mr, mg, mb uint8
+			if maskFast {
+				mo := mx * 4
+				ma := mRow[mo+3]
+				if ma == 255 {
+					mr, mg, mb = mRow[mo], mRow[mo+1], mRow[mo+2]
+				} else if ma != 0 {
+					rowLUT := &lut[ma]
+					mr, mg, mb = rowLUT[mRow[mo]], rowLUT[mRow[mo+1]], rowLUT[mRow[mo+2]]
+				}
+			} else {
+				mr, mg, mb, _ = surfacePixelUnpremul8(maskSurf, mx, my)
+			}
 			activeIdx := bgIdx
 			if (uint32(mr) + uint32(mg) + uint32(mb)) >= 384 {
 				activeIdx = fgIdx
 			}
+			oo := x * 4
 			if activeIdx == 0xAA {
-				outSurf.SetPixelPremul(x, y, gfxgo.Transparent)
+				oRow[oo], oRow[oo+1], oRow[oo+2], oRow[oo+3] = 0, 0, 0, 0
 				continue
 			}
 			sr, sg, sb := uint8(0), uint8(0), uint8(0)
 			if srcSurf != nil {
-				sx := int(math.Floor(srcX + (float64(x)+0.5)*effSW/float64(outW)))
-				sy := int(math.Floor(srcY + (float64(y)+0.5)*effSH/float64(outH)))
-				sr, sg, sb, _ = surfacePixelUnpremul8(srcSurf, sx, sy)
+				sx := srcXMap[x]
+				if srcFast {
+					so := sx * 4
+					sa := sRow[so+3]
+					if sa == 255 {
+						sr, sg, sb = sRow[so], sRow[so+1], sRow[so+2]
+					} else if sa != 0 {
+						rowLUT := &lut[sa]
+						sr, sg, sb = rowLUT[sRow[so]], rowLUT[sRow[so+1]], rowLUT[sRow[so+2]]
+					}
+				} else {
+					sr, sg, sb, _ = surfacePixelUnpremul8(srcSurf, sx, sy)
+				}
 			}
 			dr, dg, db := uint8(255), uint8(255), uint8(255)
 			if dstSurf != nil {
-				dr, dg, db, _ = surfacePixelUnpremul8(dstSurf, x, y)
+				if dstFast {
+					dx := x
+					if dx >= dstSurf.Width {
+						dx = dstSurf.Width - 1
+					}
+					do := dx * 4
+					da := dRow[do+3]
+					if da == 255 {
+						dr, dg, db = dRow[do], dRow[do+1], dRow[do+2]
+					} else if da == 0 {
+						dr, dg, db = 0, 0, 0
+					} else {
+						rowLUT := &lut[da]
+						dr, dg, db = rowLUT[dRow[do]], rowLUT[dRow[do+1]], rowLUT[dRow[do+2]]
+					}
+				} else {
+					dr, dg, db, _ = surfacePixelUnpremul8(dstSurf, x, y)
+				}
 			}
-			rr := evalROP3Byte(activeIdx, pr, sr, dr)
-			gg := evalROP3Byte(activeIdx, pg, sg, dg)
-			bb := evalROP3Byte(activeIdx, pb, sb, db)
-			outSurf.SetPixelPremul(x, y, rgb8Color(rr, gg, bb))
+			oRow[oo] = evalROP3Byte(activeIdx, pr, sr, dr)
+			oRow[oo+1] = evalROP3Byte(activeIdx, pg, sg, dg)
+			oRow[oo+2] = evalROP3Byte(activeIdx, pb, sb, db)
+			oRow[oo+3] = 255
 		}
 	}
 	return SceneElement{
@@ -8907,11 +9249,13 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 		}
 		var rLimits *gfxgo.Limits
 		var rWarn WarningFunc
+		var imgCache *renderImageCache
 		if budget != nil {
 			rLimits = budget.limits
 			rWarn = budget.warn
+			imgCache = budget.ensureImageCache()
 		}
-		if rgba, rerr := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Limits: rLimits}, fonts, rWarn, nil); rerr == nil && rgba != nil {
+		if rgba, rerr := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Limits: rLimits}, fonts, rWarn, imgCache); rerr == nil && rgba != nil {
 			var patOK bool
 			patSurf, patOK = mfSurfaceFromRGBA(rgba, budget)
 			if !patOK {
@@ -8977,10 +9321,40 @@ func invertRegionToSceneImageBudget(elems []SceneElement, rgn gfxgo.Path, bkCol 
 	if !ok {
 		return nil, false
 	}
-	for y := 0; y < ph; y++ {
-		for x := 0; x < pw; x++ {
-			r, g, bl, _ := surfacePixelUnpremul8(surf, x, y)
-			outSurf.SetPixelPremul(x, y, rgb8Color(255-r, 255-g, 255-bl))
+	lut := getMetafileUnpremulLUT()
+	outData := outSurf.Data
+	outStride := outSurf.Stride
+	if surf.Format == gfxgo.PixelRGBA8Premul && len(surf.Data) >= surf.Height*surf.Stride {
+		for y := 0; y < ph; y++ {
+			sRow := surf.Data[y*surf.Stride : y*surf.Stride+pw*4]
+			oRow := outData[y*outStride : y*outStride+pw*4]
+			for x := 0; x < pw; x++ {
+				o := x * 4
+				a := sRow[o+3]
+				var r, g, bl uint8
+				if a == 255 {
+					r, g, bl = sRow[o], sRow[o+1], sRow[o+2]
+				} else if a != 0 {
+					rowLUT := &lut[a]
+					r, g, bl = rowLUT[sRow[o]], rowLUT[sRow[o+1]], rowLUT[sRow[o+2]]
+				}
+				oRow[o] = 255 - r
+				oRow[o+1] = 255 - g
+				oRow[o+2] = 255 - bl
+				oRow[o+3] = 255
+			}
+		}
+	} else {
+		for y := 0; y < ph; y++ {
+			oRow := outData[y*outStride : y*outStride+pw*4]
+			for x := 0; x < pw; x++ {
+				r, g, bl, _ := surfacePixelUnpremul8(surf, x, y)
+				o := x * 4
+				oRow[o] = 255 - r
+				oRow[o+1] = 255 - g
+				oRow[o+2] = 255 - bl
+				oRow[o+3] = 255
+			}
 		}
 	}
 	return []SceneElement{
@@ -9255,6 +9629,121 @@ func isComplexEMFPPathGradient(br emfpBrush) bool {
 	return false
 }
 
+// buildEMFPRadialPolyIndex 检测多边形是否关于中心点星形单调并构建升序极角扇区二分索引
+// 入参: center 渐变中心点, poly 多边形顶点切片, colors 多边形围边色切片
+// 返回: emfpRadialPolyIndex 构建完成的极角索引（非单调时自动标记monotone=false回退全边扫描）
+func buildEMFPRadialPolyIndex(center gfxgo.Point, poly []gfxgo.Point, colors []gfxgo.Color) emfpRadialPolyIndex {
+	idx := emfpRadialPolyIndex{poly: poly, colors: colors, center: center}
+	n := len(poly)
+	if n < 3 {
+		return idx
+	}
+	colorAt := func(i int) gfxgo.Color {
+		if len(colors) == 0 {
+			return gfxgo.Transparent
+		}
+		if i < len(colors) {
+			return colors[i]
+		}
+		return colors[len(colors)-1]
+	}
+	angs := make([]float64, n)
+	for i, pt := range poly {
+		dx, dy := pt.X-center.X, pt.Y-center.Y
+		if dx*dx+dy*dy <= 1e-12 {
+			return idx
+		}
+		angs[i] = math.Atan2(dy, dx)
+	}
+	sign := 0
+	totalTurn := 0.0
+	deltas := make([]float64, n)
+	for i := 0; i < n; i++ {
+		d := angs[(i+1)%n] - angs[i]
+		for d > math.Pi {
+			d -= 2 * math.Pi
+		}
+		for d < -math.Pi {
+			d += 2 * math.Pi
+		}
+		if math.Abs(d) <= 1e-9 {
+			deltas[i] = 0
+			continue
+		}
+		if d > math.Pi-1e-6 || d < -math.Pi+1e-6 {
+			return idx
+		}
+		if d > 0 {
+			if sign < 0 {
+				return idx
+			}
+			sign = 1
+		} else {
+			if sign > 0 {
+				return idx
+			}
+			sign = -1
+		}
+		deltas[i] = d
+		totalTurn += d
+	}
+	if sign == 0 || math.Abs(math.Abs(totalTurn)-2*math.Pi) > 1e-3 {
+		return idx
+	}
+	edges := make([]emfpRadialEdge, 0, n)
+	baseAng := angs[0]
+	cur := 0.0
+	if sign > 0 {
+		for i := 0; i < n; i++ {
+			next := cur + deltas[i]
+			if deltas[i] > 1e-9 {
+				a := poly[i]
+				b := poly[(i+1)%n]
+				edges = append(edges, emfpRadialEdge{
+					angStart: cur,
+					angEnd:   next,
+					a:        a,
+					ex:       b.X - a.X,
+					ey:       b.Y - a.Y,
+					rx:       a.X - center.X,
+					ry:       a.Y - center.Y,
+					colA:     colorAt(i),
+					colB:     colorAt((i + 1) % n),
+				})
+			}
+			cur = next
+		}
+	} else {
+		for i := n - 1; i >= 0; i-- {
+			d := -deltas[i]
+			next := cur + d
+			if d > 1e-9 {
+				b := poly[i]
+				a := poly[(i+1)%n]
+				edges = append(edges, emfpRadialEdge{
+					angStart: cur,
+					angEnd:   next,
+					a:        a,
+					ex:       b.X - a.X,
+					ey:       b.Y - a.Y,
+					rx:       a.X - center.X,
+					ry:       a.Y - center.Y,
+					colA:     colorAt((i + 1) % n),
+					colB:     colorAt(i),
+				})
+			}
+			cur = next
+		}
+	}
+	if len(edges) == 0 {
+		return idx
+	}
+	idx.monotone = true
+	idx.baseAng = baseAng
+	idx.edges = edges
+	return idx
+}
+
 // renderEMFPPathGradientSurfaceBudget 按共享表面预算渲染EMF+路径渐变像素表面
 // 入参: br EMF+路径渐变画刷, devPath 设备坐标系下的目标填充路径, mat 当前设备变换矩阵, budget 共享表面预算指针
 // 返回: *gfxgo.Surface 渲染后的像素表面, gfxgo.Rect 设备坐标包围盒, bool 是否渲染成功
@@ -9283,15 +9772,19 @@ func renderEMFPPathGradientSurfaceBudget(br emfpBrush, devPath gfxgo.Path, mat g
 	if !ok {
 		return nil, gfxgo.Rect{}, false
 	}
-	var corePoly []gfxgo.Point
+	polyIdx := buildEMFPRadialPolyIndex(br.CenterPoint, poly, br.SurroundColors)
+	var coreIdx emfpRadialPolyIndex
+	hasCore := false
 	if br.HasFocusScales && (br.FocusScaleX > 0 || br.FocusScaleY > 0) {
-		corePoly = make([]gfxgo.Point, len(poly))
+		corePoly := make([]gfxgo.Point, len(poly))
 		for i, pt := range poly {
 			corePoly[i] = gfxgo.Pt(
 				br.CenterPoint.X+(pt.X-br.CenterPoint.X)*br.FocusScaleX,
 				br.CenterPoint.Y+(pt.Y-br.CenterPoint.Y)*br.FocusScaleY,
 			)
 		}
+		coreIdx = buildEMFPRadialPolyIndex(br.CenterPoint, corePoly, nil)
+		hasCore = true
 	}
 	sample := func(pt gfxgo.Point) gfxgo.Color {
 		lp := invMat.TransformPoint(pt)
@@ -9302,7 +9795,7 @@ func renderEMFPPathGradientSurfaceBudget(br emfpBrush, devPath gfxgo.Path, mat g
 			}
 			return br.CenterColor
 		}
-		tEdge, edgeCol, hit := evalRayPolygonIntersection(br.CenterPoint, dir, poly, br.SurroundColors)
+		tEdge, edgeCol, hit := polyIdx.evalRay(dir)
 		if !hit || tEdge <= 1e-9 {
 			if len(br.SurroundColors) > 0 {
 				return br.SurroundColors[0]
@@ -9310,8 +9803,8 @@ func renderEMFPPathGradientSurfaceBudget(br emfpBrush, devPath gfxgo.Path, mat g
 			return br.CenterColor
 		}
 		tCore := 0.0
-		if len(corePoly) >= 3 {
-			if tc, _, hitC := evalRayPolygonIntersection(br.CenterPoint, dir, corePoly, nil); hitC && tc > 0 {
+		if hasCore {
+			if tc, _, hitC := coreIdx.evalRay(dir); hitC && tc > 0 {
 				tCore = math.Min(tc, tEdge)
 			}
 		}
@@ -10466,7 +10959,7 @@ func (p *emfpParser) finishObject(objID, objType uint8, data []byte) {
 			p.objects[idx] = emfpObject{Kind: emfpObjPath, Path: po}
 		}
 	case emfpObjRegion:
-		if reg, ok := emfpParseRegionObject(data); ok {
+		if reg, ok := emfpParseRegionObjectBudget(data, p.budget); ok {
 			p.objects[idx] = emfpObject{Kind: emfpObjRegion, Region: reg}
 		}
 	case emfpObjImage:
@@ -11517,7 +12010,11 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 				if face.Info.Family != "" {
 					sg.FontFamily = face.Info.Family
 				}
-				if rawLayers, lok := face.ColorGlyphLayers(effGID); lok && len(rawLayers) > 0 {
+				maxColorLayers := 0
+				if p.fonts != nil {
+					maxColorLayers = p.fonts.maxColorLayers
+				}
+				if rawLayers, lok := face.ColorGlyphWithOptions(effGID, 0, maxColorLayers); lok && len(rawLayers) > 0 {
 					layers := make([]SceneColorGlyphLayer, 0, len(rawLayers))
 					for _, lr := range rawLayers {
 						if sl, sok := convertBaseColorLayer(p.fonts, face, lr); sok {
@@ -11662,4 +12159,109 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 		p.elems = append(p.elems, SceneElement{Kind: SceneElementText, Text: g})
 		p.hasContent = true
 	}
+}
+
+// nestDepthExceeded 判断元文件递归嵌套深度是否超限并在触限时发射去重诊断告警
+// 入参: depth 当前递归深度
+// 返回: bool 是否超出嵌套深度上限
+func (b *mfSurfaceBudget) nestDepthExceeded(depth int) bool {
+	if b != nil && b.unlimitedDepth {
+		return false
+	}
+	maxD := metafileMaxNestDepth
+	if b != nil && b.maxNestDepth > 0 {
+		maxD = b.maxNestDepth
+	}
+	if depth < maxD {
+		return false
+	}
+	if b != nil && b.warn != nil && !b.nestWarned {
+		b.nestWarned = true
+		b.warn(Diagnostic{Stage: "render", Code: "metafileNestDepthExceeded", Message: fmt.Sprintf("metafile nesting depth %d reached limit %d", depth, maxD)})
+	}
+	return true
+}
+
+// regionDepthExceeded 判断EMF+区域树递归深度是否超限并在触限时发射去重诊断告警
+// 入参: depth 当前区域树递归深度
+// 返回: bool 是否超出区域递归深度上限
+func (b *mfSurfaceBudget) regionDepthExceeded(depth int) bool {
+	if b != nil && b.unlimitedDepth {
+		return false
+	}
+	maxD := emfpMaxRegionDepth
+	if b != nil && b.maxRegionDepth > 0 {
+		maxD = b.maxRegionDepth
+	}
+	if depth < maxD {
+		return false
+	}
+	if b != nil && b.warn != nil && !b.regionWarned {
+		b.regionWarned = true
+		b.warn(Diagnostic{Stage: "render", Code: "metafileRegionDepthExceeded", Message: fmt.Sprintf("emf+ region tree depth %d reached limit %d", depth, maxD)})
+	}
+	return true
+}
+
+// ensureImageCache 返回或惰性创建元文件离屏重绘复用的renderImageCache
+// 返回: *renderImageCache 复用的图像解码缓存指针
+func (b *mfSurfaceBudget) ensureImageCache() *renderImageCache {
+	if b == nil {
+		return nil
+	}
+	if b.imgCache == nil {
+		b.imgCache = newRenderImageCache()
+	}
+	return b.imgCache
+}
+
+// evalRay 利用极角二分在O(log M)时间内计算射线与边界交点参数与插值颜色（非单调时自动回退全边扫描）
+// 入参: dir 射线方向向量
+// 返回: float64 射线参数t, gfxgo.Color 交点插值颜色, bool 是否命中有效交点
+func (idx *emfpRadialPolyIndex) evalRay(dir gfxgo.Point) (float64, gfxgo.Color, bool) {
+	if !idx.monotone {
+		return evalRayPolygonIntersection(idx.center, dir, idx.poly, idx.colors)
+	}
+	rel := math.Atan2(dir.Y, dir.X) - idx.baseAng
+	for rel < 0 {
+		rel += 2 * math.Pi
+	}
+	for rel >= 2*math.Pi {
+		rel -= 2 * math.Pi
+	}
+	n := len(idx.edges)
+	pos := sort.Search(n, func(i int) bool { return idx.edges[i].angEnd >= rel })
+	if pos >= n {
+		pos = n - 1
+	}
+	bestT := math.Inf(1)
+	bestCol := gfxgo.Transparent
+	found := false
+	tryEdge := func(k int) {
+		e := &idx.edges[(k+n)%n]
+		denom := dir.X*e.ey - dir.Y*e.ex
+		if math.Abs(denom) <= 1e-12 {
+			return
+		}
+		t := (e.rx*e.ey - e.ry*e.ex) / denom
+		u := (e.rx*dir.Y - e.ry*dir.X) / denom
+		if t > 1e-9 && u >= -1e-6 && u <= 1.0+1e-6 && t < bestT {
+			bestT = t
+			if len(idx.colors) > 0 {
+				bestCol = lerpColor(e.colA, e.colB, clamp01(u))
+			}
+			found = true
+		}
+	}
+	tryEdge(pos)
+	if !found || math.Abs(rel-idx.edges[pos].angStart) < 1e-5 {
+		tryEdge(pos - 1)
+	}
+	if !found || math.Abs(rel-idx.edges[pos].angEnd) < 1e-5 {
+		tryEdge(pos + 1)
+	}
+	if found {
+		return bestT, bestCol, true
+	}
+	return evalRayPolygonIntersection(idx.center, dir, idx.poly, idx.colors)
 }
