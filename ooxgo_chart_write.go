@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -2862,7 +2861,7 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 	return parsePublicChartXMLWithThemeAndPkg(data, theme, nil, "")
 }
 
-// parsePublicChartXMLWithThemeAndPkg 结合可选OPC包限额与指定文档主题配色反序列化公开Chart模型
+// parsePublicChartXMLWithThemeAndPkg 结合可选OPC文档包与指定文档主题配色反序列化公开Chart模型
 // 入参: data 图表XML原始字节, theme 文档主题数据, pkg 可选OPC文档包, chartPart 图表部件路径
 // 返回: *Chart 反序列化后的图表模型, error 解析失败错误
 func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcPackage, chartPart string) (*Chart, error) {
@@ -2875,11 +2874,7 @@ func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcP
 		return nil, merr
 	}
 	data = processed
-	maxDepth := 0
-	if pkg != nil {
-		maxDepth = pkg.maxDepth
-	}
-	sc := acquireStrictXMLScannerWithDepth(data, maxDepth)
+	sc := acquireStrictXMLScanner(data)
 	defer releaseXMLScanner(sc)
 	rootFound := false
 	rootIsEx := false
@@ -2895,23 +2890,19 @@ func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcP
 		}
 	}
 	if sc.strictErr != nil {
-		if errors.Is(sc.strictErr, ErrLimitExceeded) {
-			return nil, sc.strictErr
-		}
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, sc.strictErr)
 	}
 	if !rootFound {
 		return nil, fmt.Errorf("%w: missing chartSpace root element", ErrUnsupportedFormat)
 	}
-	lim := resolveChartLimits(pkg, nil, chartPart)
 	if rootIsEx || isChartExXMLPreprocessed(data) {
-		ch, err := parsePublicChartExXMLWithLimits(data, theme, lim)
+		ch, err := parsePublicChartExXMLPreprocessed(data, theme)
 		if err == nil && ch != nil {
 			ch.RawXML = bytes.Clone(origData)
 		}
 		return ch, err
 	}
-	cs := parseChartSpacePreprocessed(data, nil, nil, lim)
+	cs := parseChartSpacePreprocessed(data, nil, nil)
 	if cs == nil {
 		return nil, fmt.Errorf("%w: failed to parse chartSpace", ErrUnsupportedFormat)
 	}
@@ -3349,14 +3340,14 @@ func parsePublicChartExXML(data []byte, theme *themeData) (*Chart, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parsePublicChartExXMLWithLimits(processed, theme, resolveChartLimits(nil, nil, ""))
+	return parsePublicChartExXMLPreprocessed(processed, theme)
 }
 
-// parsePublicChartExXMLWithLimits 结合图表限额上下文从已完成MCE预处理的cx:chartSpace反序列化公开Chart模型
-// 入参: data 已预处理的ChartEx XML字节, theme 文档主题数据, lim 图表限额控制对象
+// parsePublicChartExXMLPreprocessed 从已完成MCE预处理的cx:chartSpace反序列化公开Chart模型
+// 入参: data 已预处理的ChartEx XML字节, theme 文档主题数据
 // 返回: *Chart 反序列化后的扩展图表模型, error 解析失败错误
-func parsePublicChartExXMLWithLimits(data []byte, theme *themeData, lim *chartLimits) (*Chart, error) {
-	cx := parseCXChartSpacePreprocessed(data, nil, lim)
+func parsePublicChartExXMLPreprocessed(data []byte, theme *themeData) (*Chart, error) {
+	cx := parseCXChartSpacePreprocessed(data, nil)
 	if cx == nil {
 		return nil, fmt.Errorf("%w: failed to parse cx:chartSpace", ErrUnsupportedFormat)
 	}
@@ -6110,10 +6101,20 @@ func chartPaintEqual(a, b *ScenePaint) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	rotEq := (a.RotateWithShape == nil && b.RotateWithShape == nil) || (a.RotateWithShape != nil && b.RotateWithShape != nil && *a.RotateWithShape == *b.RotateWithShape)
-	homEq := (a.Homography == nil && b.Homography == nil) || (a.Homography != nil && b.Homography != nil && *a.Homography == *b.Homography)
-	effEq := (a.ImageEffects == nil && b.ImageEffects == nil) || (a.ImageEffects != nil && b.ImageEffects != nil && len(a.ImageEffects.Ops) == len(b.ImageEffects.Ops))
-	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Start == b.Start && a.End == b.End && a.StartRadius == b.StartRadius && a.Radius == b.Radius && a.StartAngle == b.StartAngle && a.EndAngle == b.EndAngle && a.Spread == b.Spread && chartGradStopsEqual(a.Stops, b.Stops) && a.Bounds == b.Bounds && a.FillToRect == b.FillToRect && a.TileRect == b.TileRect && a.GradientFlip == b.GradientFlip && a.PathType == b.PathType && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData) && a.ImageFormat == b.ImageFormat && a.Tile == b.Tile && a.TileScaleX == b.TileScaleX && a.TileScaleY == b.TileScaleY && a.TileOffsetX == b.TileOffsetX && a.TileOffsetY == b.TileOffsetY && a.TileFlip == b.TileFlip && a.TileAlign == b.TileAlign && a.Crop == b.Crop && rotEq && homEq && effEq
+	if a.Kind != b.Kind || a.Color != b.Color {
+		return false
+	}
+	var ax, bx ScenePaintExtra
+	if a.Extra != nil {
+		ax = *a.Extra
+	}
+	if b.Extra != nil {
+		bx = *b.Extra
+	}
+	rotEq := (ax.RotateWithShape == nil && bx.RotateWithShape == nil) || (ax.RotateWithShape != nil && bx.RotateWithShape != nil && *ax.RotateWithShape == *bx.RotateWithShape)
+	homEq := (ax.Homography == nil && bx.Homography == nil) || (ax.Homography != nil && bx.Homography != nil && *ax.Homography == *bx.Homography)
+	effEq := (ax.ImageEffects == nil && bx.ImageEffects == nil) || (ax.ImageEffects != nil && bx.ImageEffects != nil && len(ax.ImageEffects.Ops) == len(bx.ImageEffects.Ops))
+	return ax.BackgroundColor == bx.BackgroundColor && ax.Start == bx.Start && ax.End == bx.End && ax.StartRadius == bx.StartRadius && ax.Radius == bx.Radius && ax.StartAngle == bx.StartAngle && ax.EndAngle == bx.EndAngle && ax.Spread == bx.Spread && chartGradStopsEqual(ax.Stops, bx.Stops) && ax.Bounds == bx.Bounds && ax.FillToRect == bx.FillToRect && ax.TileRect == bx.TileRect && ax.GradientFlip == bx.GradientFlip && ax.PathType == bx.PathType && ax.Pattern == bx.Pattern && bytes.Equal(ax.ImageData, bx.ImageData) && ax.ImageFormat == bx.ImageFormat && ax.Tile == bx.Tile && ax.TileScaleX == bx.TileScaleX && ax.TileScaleY == bx.TileScaleY && ax.TileOffsetX == bx.TileOffsetX && ax.TileOffsetY == bx.TileOffsetY && ax.TileFlip == bx.TileFlip && ax.TileAlign == bx.TileAlign && ax.Crop == bx.Crop && rotEq && homEq && effEq
 }
 
 // chartFlattenCategoryLevels 将多级分类切片展平为经典图表可读的单级分类标签切片
@@ -6566,30 +6567,34 @@ func chartHashPaint(h hash.Hash, p *ScenePaint) {
 		chartHashTag(h, 0)
 		return
 	}
+	var ex ScenePaintExtra
+	if p.Extra != nil {
+		ex = *p.Extra
+	}
 	chartHashTag(h, 1)
 	chartHashInt(h, int(p.Kind))
 	chartHashColor(h, p.Color)
-	chartHashColor(h, p.BackgroundColor)
-	chartHashStr(h, p.Pattern)
-	chartHashInt(h, int(p.Spread))
-	chartHashFloat(h, p.Start.X)
-	chartHashFloat(h, p.Start.Y)
-	chartHashFloat(h, p.End.X)
-	chartHashFloat(h, p.End.Y)
-	chartHashFloat(h, p.StartRadius)
-	chartHashFloat(h, p.Radius)
-	chartHashFloat(h, p.StartAngle)
-	chartHashFloat(h, p.EndAngle)
-	chartHashStr(h, p.PathType)
-	chartHashStr(h, p.GradientFlip)
-	chartHashInt(h, len(p.Stops))
-	for _, st := range p.Stops {
+	chartHashColor(h, ex.BackgroundColor)
+	chartHashStr(h, ex.Pattern)
+	chartHashInt(h, int(ex.Spread))
+	chartHashFloat(h, ex.Start.X)
+	chartHashFloat(h, ex.Start.Y)
+	chartHashFloat(h, ex.End.X)
+	chartHashFloat(h, ex.End.Y)
+	chartHashFloat(h, ex.StartRadius)
+	chartHashFloat(h, ex.Radius)
+	chartHashFloat(h, ex.StartAngle)
+	chartHashFloat(h, ex.EndAngle)
+	chartHashStr(h, ex.PathType)
+	chartHashStr(h, ex.GradientFlip)
+	chartHashInt(h, len(ex.Stops))
+	for _, st := range ex.Stops {
 		chartHashFloat(h, st.Offset)
 		chartHashColor(h, st.Color)
 	}
-	chartHashBytes(h, p.ImageData)
-	chartHashStr(h, p.ImageFormat)
-	chartHashBool(h, p.Tile)
+	chartHashBytes(h, ex.ImageData)
+	chartHashStr(h, ex.ImageFormat)
+	chartHashBool(h, ex.Tile)
 }
 
 // chartHashStroke 向哈希器写入SceneStroke描边完整结构
@@ -6605,26 +6610,27 @@ func chartHashStroke(h hash.Hash, s *SceneStroke) {
 	chartHashInt(h, int(s.Cap))
 	chartHashInt(h, int(s.Join))
 	chartHashFloat(h, s.MiterLimit)
-	chartHashStr(h, s.Align)
-	chartHashStr(h, s.Compound)
-	chartHashInt(h, len(s.Dash))
-	for _, d := range s.Dash {
+	chartHashStr(h, s.align())
+	chartHashStr(h, s.compound())
+	dash := s.dash()
+	chartHashInt(h, len(dash))
+	for _, d := range dash {
 		chartHashFloat(h, d)
 	}
-	chartHashFloat(h, s.DashOffset)
-	if s.HeadEnd != nil {
+	chartHashFloat(h, s.dashOffset())
+	if head := s.headEnd(); head != nil {
 		chartHashTag(h, 1)
-		chartHashStr(h, s.HeadEnd.Type)
-		chartHashStr(h, s.HeadEnd.Width)
-		chartHashStr(h, s.HeadEnd.Length)
+		chartHashStr(h, head.Type)
+		chartHashStr(h, head.Width)
+		chartHashStr(h, head.Length)
 	} else {
 		chartHashTag(h, 0)
 	}
-	if s.TailEnd != nil {
+	if tail := s.tailEnd(); tail != nil {
 		chartHashTag(h, 1)
-		chartHashStr(h, s.TailEnd.Type)
-		chartHashStr(h, s.TailEnd.Width)
-		chartHashStr(h, s.TailEnd.Length)
+		chartHashStr(h, tail.Type)
+		chartHashStr(h, tail.Width)
+		chartHashStr(h, tail.Length)
 	} else {
 		chartHashTag(h, 0)
 	}

@@ -214,11 +214,13 @@ type xlsxSharedMasterInfo struct {
 // 入参: cell 目标单元格, raw 是否返回原始值, formula 是否优先返回公式文本
 // 返回: string 读取结果字符串
 func xlsxFormatCellReadValue(cell Cell, raw, formula bool) string {
-	if formula && cell.Formula != "" {
-		if strings.HasPrefix(cell.Formula, "=") {
-			return cell.Formula
+	if formula {
+		if f := cell.formula(); f != "" {
+			if strings.HasPrefix(f, "=") {
+				return f
+			}
+			return "=" + f
 		}
-		return "=" + cell.Formula
 	}
 	if raw {
 		if cell.Raw != "" {
@@ -327,8 +329,8 @@ func xlsxFormatEvalValueAsFormula(v xlsxFormulaValue) string {
 	case xlsxValArray:
 		var sb strings.Builder
 		sb.WriteByte('{')
-		rows := max(v.rows, 1)
-		cols := max(v.cols, 1)
+		rows := max(v.arrRows(), 1)
+		cols := max(v.arrCols(), 1)
 		for r := 0; r < rows; r++ {
 			if r > 0 {
 				sb.WriteByte(';')
@@ -338,8 +340,8 @@ func xlsxFormatEvalValueAsFormula(v xlsxFormulaValue) string {
 					sb.WriteByte(',')
 				}
 				idx := r*cols + c
-				if idx < len(v.items) {
-					sb.WriteString(xlsxFormatEvalValueAsFormula(v.items[idx]))
+				if idx < len(v.arrItems()) {
+					sb.WriteString(xlsxFormatEvalValueAsFormula(v.arrItems()[idx]))
 				}
 			}
 		}
@@ -744,12 +746,8 @@ func xlsxApplyLegacyCSEArrayReadOnly(ev *xlsxFormulaEval, si, r, c int, refStr s
 		ev.roSpillCells = make(map[xlsxCellCoord]xlsxFormulaValue)
 	}
 	rng, ok := xlsxParseRangeRef(refStr)
-	maxCells := ev.arrayCellsLimit()
-	if !ok || (maxCells > 0 && xlsxRangeAreaExceeds(rng, int64(maxCells))) {
+	if !ok {
 		sc := ev.derefScalar(val)
-		if ok && maxCells > 0 && xlsxRangeAreaExceeds(rng, int64(maxCells)) {
-			sc = xlsxFormulaErrVal(xlsxErrValue)
-		}
 		coord := xlsxCellCoord{sheet: si, row: r, col: c}
 		if pinned, isPinned := ev.roPinnedCells[coord]; isPinned {
 			ev.roSpillCells[coord] = pinned
@@ -1381,9 +1379,9 @@ func xlsxMovedMatchMask(oiSeq []int) []bool {
 func xlsxCellCompareValue(cell Cell) string {
 	switch cell.Type {
 	case CellEmpty:
-		if len(cell.RichText) > 0 {
+		if rich := cell.richText(); len(rich) > 0 {
 			var sb strings.Builder
-			for _, run := range cell.RichText {
+			for _, run := range rich {
 				sb.WriteString(run.Text)
 			}
 			return sb.String()
@@ -1408,9 +1406,9 @@ func xlsxCellCompareValue(cell Cell) string {
 		}
 		return cell.Text
 	default:
-		if len(cell.RichText) > 0 {
+		if rich := cell.richText(); len(rich) > 0 {
 			var sb strings.Builder
-			for _, run := range cell.RichText {
+			for _, run := range rich {
 				sb.WriteString(run.Text)
 			}
 			if sb.Len() > 0 {
@@ -1461,15 +1459,15 @@ func xlsxBuildSharedFormulaMasters(s *Sheet) map[int]xlsxSharedMasterInfo {
 		cols := s.Rows[r]
 		for _, c := range xlsxSortedColKeys(cols) {
 			cell := cols[c]
-			if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIndex < 0 || cell.Formula == "" {
+			if !strings.EqualFold(cell.formulaType(), "shared") || cell.formulaSharedIndex() < 0 || cell.formula() == "" {
 				continue
 			}
 			if masters == nil {
 				masters = make(map[int]xlsxSharedMasterInfo)
 			}
-			si := cell.FormulaSharedIndex
-			if _, exists := masters[si]; !exists || cell.FormulaRef != "" {
-				masters[si] = xlsxSharedMasterInfo{row: r, col: c, formula: cell.Formula}
+			si := cell.formulaSharedIndex()
+			if _, exists := masters[si]; !exists || cell.formulaRef() != "" {
+				masters[si] = xlsxSharedMasterInfo{row: r, col: c, formula: cell.formula()}
 			}
 		}
 	}
@@ -1483,12 +1481,12 @@ func xlsxCellFormulaDesc(r, c int, cell Cell, masters map[int]xlsxSharedMasterIn
 	if !xlsxCellHasFormula(cell) {
 		return ""
 	}
-	if strings.EqualFold(cell.FormulaType, "dataTable") {
-		return fmt.Sprintf("dataTable(ref=%s,dt2D=%t,dtr=%t,r1=%s,r2=%s,del1=%t,del2=%t)", cell.FormulaRef, cell.DataTable2D, cell.DataTableRow, cell.DataTableR1, cell.DataTableR2, cell.DataTableDel1, cell.DataTableDel2)
+	if strings.EqualFold(cell.formulaType(), "dataTable") {
+		return fmt.Sprintf("dataTable(ref=%s,dt2D=%t,dtr=%t,r1=%s,r2=%s,del1=%t,del2=%t)", cell.formulaRef(), cell.dataTable2D(), cell.dataTableRow(), cell.dataTableR1(), cell.dataTableR2(), cell.dataTableDel1(), cell.dataTableDel2())
 	}
-	f := strings.TrimSpace(cell.Formula)
-	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 && masters != nil {
-		if m, ok := masters[cell.FormulaSharedIndex]; ok && m.formula != "" {
+	f := strings.TrimSpace(cell.formula())
+	if strings.EqualFold(cell.formulaType(), "shared") && cell.formulaSharedIndex() >= 0 && masters != nil {
+		if m, ok := masters[cell.formulaSharedIndex()]; ok && m.formula != "" {
 			if f == "" {
 				if r != m.row || c != m.col {
 					f = strings.TrimSpace(xlsxShiftFormula(m.formula, r-m.row, c-m.col))
@@ -1502,8 +1500,8 @@ func xlsxCellFormulaDesc(r, c int, cell Cell, masters map[int]xlsxSharedMasterIn
 	if cell.DynamicArray {
 		return "da:" + f
 	}
-	if strings.EqualFold(cell.FormulaType, "array") {
-		return "array[" + cell.FormulaRef + "]:" + f
+	if strings.EqualFold(cell.formulaType(), "array") {
+		return "array[" + cell.formulaRef() + "]:" + f
 	}
 	return f
 }
@@ -1679,7 +1677,7 @@ func xlsxRichRunsStyleSignature(runs []CellRichRun, td *themeData) string {
 // 入参: s 目标工作表, r 0基行号, c 0基列号, cell 单元格值
 // 返回: string 超链接签名字符串
 func xlsxCellLinkSignature(s *Sheet, r, c int, cell Cell) string {
-	uri, loc, tip := cell.LinkURI, cell.LinkLocation, cell.LinkTooltip
+	uri, loc, tip := cell.linkURI(), cell.linkLocation(), cell.linkTooltip()
 	if uri == "" && loc == "" && s != nil {
 		for _, rhl := range s.rangeHyperlinks {
 			if r >= rhl.rng.StartRow && r <= rhl.rng.EndRow && c >= rhl.rng.StartCol && c <= rhl.rng.EndCol {
@@ -2317,8 +2315,8 @@ func xlsxBakeSheetThemeColors(s *Sheet, srcTD *themeData) {
 			if cell.Style != nil {
 				xlsxBakeCellStyleThemeColors(cell.Style, srcTD)
 			}
-			if len(cell.RichText) > 0 {
-				xlsxBakeRichRunsThemeColors(cell.RichText, srcTD)
+			if rich := cell.richText(); len(rich) > 0 {
+				xlsxBakeRichRunsThemeColors(rich, srcTD)
 			}
 			cols[c] = cell
 		}
@@ -2723,32 +2721,34 @@ func xlsxRewriteSheetReferences(sh *Sheet, sheetMap, tableMap map[string]string)
 	for r, cols := range sh.Rows {
 		for c, cell := range cols {
 			changed := false
-			if cell.Formula != "" {
-				if nf := rewrite(cell.Formula); nf != cell.Formula {
-					cell.Formula = nf
+			if cell.Extra != nil {
+				if cell.Extra.Formula != "" {
+					if nf := rewrite(cell.Extra.Formula); nf != cell.Extra.Formula {
+						cell.Extra.Formula = nf
+						changed = true
+					}
+				}
+				if cell.Extra.sharedShiftedFormula != "" {
+					cell.Extra.sharedShiftedFormula = ""
 					changed = true
 				}
-			}
-			if cell.sharedShiftedFormula != "" {
-				cell.sharedShiftedFormula = ""
-				changed = true
-			}
-			if cell.DataTableR1 != "" {
-				if nr := rewrite(cell.DataTableR1); nr != cell.DataTableR1 {
-					cell.DataTableR1 = nr
-					changed = true
+				if cell.Extra.DataTableR1 != "" {
+					if nr := rewrite(cell.Extra.DataTableR1); nr != cell.Extra.DataTableR1 {
+						cell.Extra.DataTableR1 = nr
+						changed = true
+					}
 				}
-			}
-			if cell.DataTableR2 != "" {
-				if nr := rewrite(cell.DataTableR2); nr != cell.DataTableR2 {
-					cell.DataTableR2 = nr
-					changed = true
+				if cell.Extra.DataTableR2 != "" {
+					if nr := rewrite(cell.Extra.DataTableR2); nr != cell.Extra.DataTableR2 {
+						cell.Extra.DataTableR2 = nr
+						changed = true
+					}
 				}
-			}
-			if cell.LinkLocation != "" {
-				if nl := rewrite(cell.LinkLocation); nl != cell.LinkLocation {
-					cell.LinkLocation = nl
-					changed = true
+				if cell.Extra.LinkLocation != "" {
+					if nl := rewrite(cell.Extra.LinkLocation); nl != cell.Extra.LinkLocation {
+						cell.Extra.LinkLocation = nl
+						changed = true
+					}
 				}
 			}
 			if changed {
@@ -3359,25 +3359,27 @@ func (s *Sheet) SetDataTable(rng CellRange, spec DataTableSpec) error {
 			if c < rng.StartCol || c > rng.EndCol || (r == rng.StartRow && c == rng.StartCol) {
 				continue
 			}
-			cell.Formula = ""
-			cell.FormulaType = ""
-			cell.FormulaRef = ""
-			cell.FormulaSharedIndex = -1
-			cell.DataTable2D = false
-			cell.DataTableRow = false
-			cell.DataTableR1 = ""
-			cell.DataTableR2 = ""
-			cell.DataTableDel1 = false
-			cell.DataTableDel2 = false
+			if cell.Extra != nil {
+				cell.Extra.Formula = ""
+				cell.Extra.FormulaType = ""
+				cell.Extra.FormulaRef = ""
+				cell.Extra.FormulaSharedIndex = -1
+				cell.Extra.DataTable2D = false
+				cell.Extra.DataTableRow = false
+				cell.Extra.DataTableR1 = ""
+				cell.Extra.DataTableR2 = ""
+				cell.Extra.DataTableDel1 = false
+				cell.Extra.DataTableDel2 = false
+				cell.Extra.SpillRef = ""
+				cell.Extra.sharedShiftedFormula = ""
+				cell.Extra.RichText = nil
+			}
 			cell.DynamicArray = false
-			cell.SpillRef = ""
 			cell.IsSpill = false
-			cell.sharedShiftedFormula = ""
 			cell.Type = CellEmpty
 			cell.Raw = ""
 			cell.Text = ""
-			cell.RichText = nil
-			cell.hasCachedValue = false
+			cell.setFlag(cellFlagHasCachedValue, false)
 			cols[c] = cell
 			xlsxRemoveCalcChainCell(s, r, c)
 		}
@@ -3386,25 +3388,26 @@ func (s *Sheet) SetDataTable(rng CellRange, spec DataTableSpec) error {
 		s.Rows[rng.StartRow] = make(map[int]Cell)
 	}
 	master := s.Rows[rng.StartRow][rng.StartCol]
-	master.Formula = ""
-	master.FormulaType = "dataTable"
-	master.FormulaRef = xlsxFormatRangeRef(rng)
-	master.FormulaSharedIndex = -1
-	master.DataTable2D = dt2D
-	master.DataTableRow = dtRow
-	master.DataTableR1 = r1
-	master.DataTableR2 = r2
-	master.DataTableDel1 = false
-	master.DataTableDel2 = false
+	mExt := master.ensureExtra()
+	mExt.Formula = ""
+	mExt.FormulaType = "dataTable"
+	mExt.FormulaRef = xlsxFormatRangeRef(rng)
+	mExt.FormulaSharedIndex = -1
+	mExt.DataTable2D = dt2D
+	mExt.DataTableRow = dtRow
+	mExt.DataTableR1 = r1
+	mExt.DataTableR2 = r2
+	mExt.DataTableDel1 = false
+	mExt.DataTableDel2 = false
+	mExt.SpillRef = ""
+	mExt.sharedShiftedFormula = ""
+	mExt.RichText = nil
 	master.DynamicArray = false
-	master.SpillRef = ""
 	master.IsSpill = false
-	master.sharedShiftedFormula = ""
 	master.Type = CellEmpty
 	master.Raw = ""
 	master.Text = ""
-	master.RichText = nil
-	master.hasCachedValue = false
+	master.setFlag(cellFlagHasCachedValue, false)
 	s.Rows[rng.StartRow][rng.StartCol] = master
 	if rng.EndRow > s.MaxRow {
 		s.MaxRow = rng.EndRow
@@ -3446,12 +3449,12 @@ func (s *Sheet) ClearDataTable(rng CellRange) error {
 		cols := s.Rows[r]
 		for _, c := range xlsxSortedColKeys(cols) {
 			cell := cols[c]
-			if !strings.EqualFold(cell.FormulaType, "dataTable") {
+			if !strings.EqualFold(cell.formulaType(), "dataTable") {
 				continue
 			}
 			dtRng := CellRange{StartRow: r, StartCol: c, EndRow: r, EndCol: c}
-			if cell.FormulaRef != "" {
-				if parsed, ok := xlsxParseRangeRef(cell.FormulaRef); ok {
+			if fref := cell.formulaRef(); fref != "" {
+				if parsed, ok := xlsxParseRangeRef(fref); ok {
 					dtRng = parsed
 				}
 			}
@@ -3473,26 +3476,28 @@ func (s *Sheet) ClearDataTable(rng CellRange) error {
 				if c < h.rng.StartCol || c > h.rng.EndCol {
 					continue
 				}
-				cell.Formula = ""
-				cell.FormulaType = ""
-				cell.FormulaRef = ""
-				cell.FormulaSharedIndex = -1
-				cell.DataTable2D = false
-				cell.DataTableRow = false
-				cell.DataTableR1 = ""
-				cell.DataTableR2 = ""
-				cell.DataTableDel1 = false
-				cell.DataTableDel2 = false
+				if cell.Extra != nil {
+					cell.Extra.Formula = ""
+					cell.Extra.FormulaType = ""
+					cell.Extra.FormulaRef = ""
+					cell.Extra.FormulaSharedIndex = -1
+					cell.Extra.DataTable2D = false
+					cell.Extra.DataTableRow = false
+					cell.Extra.DataTableR1 = ""
+					cell.Extra.DataTableR2 = ""
+					cell.Extra.DataTableDel1 = false
+					cell.Extra.DataTableDel2 = false
+					cell.Extra.SpillRef = ""
+					cell.Extra.sharedShiftedFormula = ""
+					cell.Extra.RichText = nil
+				}
 				cell.DynamicArray = false
-				cell.SpillRef = ""
 				cell.IsSpill = false
-				cell.sharedShiftedFormula = ""
 				cell.Type = CellEmpty
 				cell.Raw = ""
 				cell.Text = ""
-				cell.RichText = nil
-				cell.hasCachedValue = false
-				if cell.Style == nil && cell.LinkURI == "" && cell.LinkLocation == "" && cell.Image == nil && !cell.IsCheckbox {
+				cell.setFlag(cellFlagHasCachedValue, false)
+				if cell.Style == nil && cell.linkURI() == "" && cell.linkLocation() == "" && cell.image() == nil && !cell.IsCheckbox {
 					delete(cols, c)
 				} else {
 					cols[c] = cell
@@ -3538,7 +3543,7 @@ func (s *Sheet) RowValues(opts ...SheetReadOptions) ([][]string, error) {
 				continue
 			}
 			val := xlsxFormatCellReadValue(cell, cfg.Raw, cfg.Formula)
-			if val != "" || cell.Type != CellEmpty || cell.Formula != "" {
+			if val != "" || cell.Type != CellEmpty || cell.formula() != "" {
 				hasNonEmpty = true
 				if c > maxCol {
 					maxCol = c
@@ -3630,7 +3635,7 @@ func (s *Sheet) ColValues(opts ...SheetReadOptions) ([][]string, error) {
 				continue
 			}
 			val := xlsxFormatCellReadValue(cell, cfg.Raw, cfg.Formula)
-			if val != "" || cell.Type != CellEmpty || cell.Formula != "" {
+			if val != "" || cell.Type != CellEmpty || cell.formula() != "" {
 				hasNonEmpty = true
 				if c > maxCol {
 					maxCol = c
@@ -3979,14 +3984,14 @@ func (wb *Workbook) GoalSeekContext(ctx context.Context, targetSheet, targetRef 
 				if !xlsxCellHasFormula(cell) {
 					continue
 				}
-				if strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" {
+				if strings.EqualFold(cell.formulaType(), "dataTable") && cell.formulaRef() != "" {
 					hasDataTables = true
 					continue
 				}
-				isCSE := strings.EqualFold(cell.FormulaType, "array") && cell.FormulaRef != "" && !cell.DynamicArray
-				isDyn := cell.DynamicArray || cell.SpillRef != "" || cell.Raw == xlsxErrSpill
-				if !isCSE && !isDyn && cell.Formula != "" {
-					if ast := scanEv.parseCached(cell.Formula); ast != nil && xlsxExprIsDynamicArray(ast) {
+				isCSE := strings.EqualFold(cell.formulaType(), "array") && cell.formulaRef() != "" && !cell.DynamicArray
+				isDyn := cell.DynamicArray || cell.spillRef() != "" || cell.Raw == xlsxErrSpill
+				if !isCSE && !isDyn && cell.formula() != "" {
+					if ast := scanEv.parseCached(cell.formula()); ast != nil && xlsxExprIsDynamicArray(ast) {
 						isDyn = true
 					}
 				}
@@ -3994,8 +3999,8 @@ func (wb *Workbook) GoalSeekContext(ctx context.Context, targetSheet, targetRef 
 					arrayAnchors = append(arrayAnchors, gsArrayAnchor{
 						coord:       xlsxCellCoord{sheet: si, row: r, col: c},
 						isLegacyCSE: isCSE,
-						formulaRef:  cell.FormulaRef,
-						spillRef:    cell.SpillRef,
+						formulaRef:  cell.formulaRef(),
+						spillRef:    cell.spillRef(),
 					})
 				}
 			}
@@ -4061,16 +4066,20 @@ func (wb *Workbook) GoalSeekContext(ctx context.Context, targetSheet, targetRef 
 			cSh.Rows[cr] = rowMap
 		}
 		raw := strconv.FormatFloat(x, 'g', 15, 64)
-		rowMap[cc] = Cell{
-			Type:               CellNumber,
-			Raw:                raw,
-			Text:               raw,
-			FormulaSharedIndex: -1,
-			LinkURI:            origChanging.LinkURI,
-			LinkLocation:       origChanging.LinkLocation,
-			LinkTooltip:        origChanging.LinkTooltip,
-			Style:              origChanging.Style,
+		trialCell := Cell{
+			Type:  CellNumber,
+			Raw:   raw,
+			Text:  raw,
+			Style: origChanging.Style,
 		}
+		if origChanging.linkURI() != "" || origChanging.linkLocation() != "" || origChanging.linkTooltip() != "" {
+			ext := trialCell.ensureExtra()
+			ext.FormulaSharedIndex = -1
+			ext.LinkURI = origChanging.linkURI()
+			ext.LinkLocation = origChanging.linkLocation()
+			ext.LinkTooltip = origChanging.linkTooltip()
+		}
+		rowMap[cc] = trialCell
 	}
 	restoreChanging := func() {
 		if hadChanging {
@@ -4167,7 +4176,6 @@ func (wb *Workbook) GoalSeekContext(ctx context.Context, targetSheet, targetRef 
 		ev.resolver = evalCfg.resolver
 		ev.clock = evalCfg.clock
 		ev.circularZero = evalCfg.circularZero
-		ev.limits = evalCfg.limits
 		if evalCfg.hasRandSeed {
 			ev.rng = rand.New(rand.NewPCG(uint64(evalCfg.randSeed), uint64(evalCfg.randSeed)^0x9e3779b97f4a7c15))
 		}
@@ -4989,7 +4997,7 @@ func (wb *Workbook) TraceFormulaErrors() []FormulaErrorTrace {
 					errColRows[si] = make(map[int][]int, 8)
 				}
 				errColRows[si][c] = append(errColRows[si][c], r)
-				errEntries = append(errEntries, errCellEntry{coord: k, formula: cell.Formula, errCode: errCode})
+				errEntries = append(errEntries, errCellEntry{coord: k, formula: cell.formula(), errCode: errCode})
 			}
 		}
 	}
@@ -5102,14 +5110,14 @@ func (wb *Workbook) TraceFormulaErrors() []FormulaErrorTrace {
 
 // EvaluateStepByStep 按AST后序逐步求值Excel公式并记录每一步子表达式求值过程与当前整式快照
 // 入参: sheetName 工作表名称, ref 目标公式单元格A1引用, opts 可选公式求值选项
-// 返回: []FormulaEvalStep 逐步求值步骤切片, error ErrNilArgument、工作表不存在、引用非法、无公式或求值超限错误
+// 返回: []FormulaEvalStep 逐步求值步骤切片, error ErrNilArgument、工作表不存在、引用非法、无公式或求值错误
 func (wb *Workbook) EvaluateStepByStep(sheetName, ref string, opts ...EvalOption) ([]FormulaEvalStep, error) {
 	return wb.EvaluateStepByStepContext(context.Background(), sheetName, ref, opts...)
 }
 
 // EvaluateStepByStepContext 在支持上下文取消与可选求值选项的前提下按AST后序逐步求值并记录每一步子表达式求值过程与当前整式快照
 // 入参: ctx 取消上下文，nil采用Background, sheetName 工作表名称, ref 目标公式单元格A1引用, opts 可选公式求值选项
-// 返回: []FormulaEvalStep 逐步求值步骤切片, error ErrNilArgument、工作表不存在、引用非法、无公式、取消或求值超限错误
+// 返回: []FormulaEvalStep 逐步求值步骤切片, error ErrNilArgument、工作表不存在、引用非法、无公式、取消或求值错误
 func (wb *Workbook) EvaluateStepByStepContext(ctx context.Context, sheetName, ref string, opts ...EvalOption) ([]FormulaEvalStep, error) {
 	if wb == nil {
 		return nil, fmt.Errorf("%w: workbook", ErrNilArgument)
@@ -5144,7 +5152,6 @@ func (wb *Workbook) EvaluateStepByStepContext(ctx context.Context, sheetName, re
 	ev.resolver = evalCfg.resolver
 	ev.clock = evalCfg.clock
 	ev.circularZero = evalCfg.circularZero
-	ev.limits = evalCfg.limits
 	if evalCfg.hasRandSeed {
 		ev.rng = rand.New(rand.NewPCG(uint64(evalCfg.randSeed), uint64(evalCfg.randSeed)^0x9e3779b97f4a7c15))
 	}
@@ -5167,22 +5174,22 @@ func (wb *Workbook) EvaluateStepByStepContext(ctx context.Context, sheetName, re
 			}
 			for sr, cols := range s.Rows {
 				for sc, scell := range cols {
-					if xlsxCellHasFormula(scell) && (scell.hasCachedValue || scell.Raw != "" || scell.Text != "") {
+					if xlsxCellHasFormula(scell) && (scell.hasFlag(cellFlagHasCachedValue) || scell.Raw != "" || scell.Text != "") {
 						ev.iterPrev[xlsxCellCoord{sheet: si, row: sr, col: sc}] = ev.cellToValue(scell)
 					}
 				}
 			}
 		}
 	}
-	formula := cell.Formula
+	formula := cell.formula()
 	var ast *xlsxExpr
-	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
+	if strings.EqualFold(cell.formulaType(), "shared") && cell.formulaSharedIndex() >= 0 {
 		ev.ensureSharedTemplates(sIdx)
-		if tmpl := ev.sharedTemplates[xlsxSharedKey{sheet: sIdx, si: cell.FormulaSharedIndex}]; tmpl != nil && tmpl.masterFormula != "" {
+		if tmpl := ev.sharedTemplates[xlsxSharedKey{sheet: sIdx, si: cell.formulaSharedIndex()}]; tmpl != nil && tmpl.masterFormula != "" {
 			dr, dc := r-tmpl.masterRow, c-tmpl.masterCol
 			if dr != 0 || dc != 0 {
-				if cell.Formula != "" && cell.Formula == cell.sharedShiftedFormula {
-					formula = cell.Formula
+				if formula != "" && formula == cell.sharedShiftedFormula() {
+					formula = cell.formula()
 				} else {
 					formula = xlsxShiftFormula(tmpl.masterFormula, dr, dc)
 				}
@@ -5197,7 +5204,7 @@ func (wb *Workbook) EvaluateStepByStepContext(ctx context.Context, sheetName, re
 	if ast == nil {
 		return nil, fmt.Errorf("%w: failed to parse formula %q", ErrInvalidArgument, formula)
 	}
-	isLegacyScalar := !cell.DynamicArray && !strings.EqualFold(cell.FormulaType, "array") && !xlsxExprIsDynamicArray(ast)
+	isLegacyScalar := !cell.DynamicArray && !strings.EqualFold(cell.formulaType(), "array") && !xlsxExprIsDynamicArray(ast)
 	if isLegacyScalar {
 		ev.implicitMode = true
 	}
@@ -5335,12 +5342,12 @@ func (wb *Workbook) EvaluateStepByStepContext(ctx context.Context, sheetName, re
 		if ctx.Err() != nil || ev.abortErr != nil {
 			return xlsxFormulaValue{kind: xlsxValEmpty}
 		}
-		if !noImplicit && isLegacyScalar && rawVal.kind == xlsxValRef && (rawVal.ref.endRow > rawVal.ref.startRow || rawVal.ref.endCol > rawVal.ref.startCol || rawVal.ref.sheetSpan > 0) {
+		if !noImplicit && isLegacyScalar && rawVal.kind == xlsxValRef && (rawVal.refVal().endRow > rawVal.refVal().startRow || rawVal.refVal().endCol > rawVal.refVal().startCol || rawVal.refVal().sheetSpan > 0) {
 			rawVal = ev.applyImplicitIntersection(rawVal, r, c)
 		}
 		resVal := rawVal
 		if resVal.kind == xlsxValRef {
-			if resVal.ref.startRow == resVal.ref.endRow && resVal.ref.startCol == resVal.ref.endCol && resVal.ref.sheetSpan == 0 {
+			if resVal.refVal().startRow == resVal.refVal().endRow && resVal.refVal().startCol == resVal.refVal().endCol && resVal.refVal().sheetSpan == 0 {
 				resVal = ev.derefScalar(resVal)
 			} else if mat, ec := ev.expandToMatrix(resVal); ec == "" && len(mat) > 0 {
 				resVal = xlsxMatrixToArrayValue(mat)
@@ -5695,10 +5702,10 @@ func (wb *Workbook) CompareContext(ctx context.Context, other *Workbook, opts ..
 			fB := xlsxCellFormulaDesc(r, c, cellB, mastersB)
 			linkA := xlsxCellLinkSignature(os.sh, r, c, cellA)
 			linkB := xlsxCellLinkSignature(ns.sh, r, c, cellB)
-			imgA := xlsxCellImageSignature(cellA.Image)
-			imgB := xlsxCellImageSignature(cellB.Image)
-			rvA := xlsxCellRichValueSignature(cellA.RichValue)
-			rvB := xlsxCellRichValueSignature(cellB.RichValue)
+			imgA := xlsxCellImageSignature(cellA.image())
+			imgB := xlsxCellImageSignature(cellB.image())
+			rvA := xlsxCellRichValueSignature(cellA.richValue())
+			rvB := xlsxCellRichValueSignature(cellB.richValue())
 			comA := cmA[rc]
 			comB := cmB[rc]
 			stA, stB := "", ""
@@ -5738,8 +5745,8 @@ func (wb *Workbook) CompareContext(ctx context.Context, other *Workbook, opts ..
 					styleChanged = true
 					changes = append(changes, "style changed")
 				}
-				if len(cellA.RichText) > 0 || len(cellB.RichText) > 0 {
-					if xlsxRichRunsStyleSignature(cellA.RichText, tdA) != xlsxRichRunsStyleSignature(cellB.RichText, tdB) {
+				if len(cellA.richText()) > 0 || len(cellB.richText()) > 0 {
+					if xlsxRichRunsStyleSignature(cellA.richText(), tdA) != xlsxRichRunsStyleSignature(cellB.richText(), tdB) {
 						styleChanged = true
 						if !valChanged {
 							changes = append(changes, "rich text formatting changed")
@@ -5920,10 +5927,10 @@ func (wb *Workbook) ImportSheet(src *Workbook, sheetIdx int, opts ...WorkbookImp
 		refIdents := make(map[string]bool)
 		for _, cols := range cp.Rows {
 			for _, cell := range cols {
-				xlsxCollectFormulaIdentifiers(cell.Formula, refIdents)
-				xlsxCollectFormulaIdentifiers(cell.LinkLocation, refIdents)
-				xlsxCollectFormulaIdentifiers(cell.DataTableR1, refIdents)
-				xlsxCollectFormulaIdentifiers(cell.DataTableR2, refIdents)
+				xlsxCollectFormulaIdentifiers(cell.formula(), refIdents)
+				xlsxCollectFormulaIdentifiers(cell.linkLocation(), refIdents)
+				xlsxCollectFormulaIdentifiers(cell.dataTableR1(), refIdents)
+				xlsxCollectFormulaIdentifiers(cell.dataTableR2(), refIdents)
 			}
 		}
 		for _, rhl := range cp.rangeHyperlinks {

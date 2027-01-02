@@ -35,7 +35,6 @@ const (
 	eotFlagCompressed  = 0x00000001
 	eotFlagXOREncrypt  = 0x10000000
 	eotXORMask         = 0x50
-	mtxMaxStreamBytes  = 64 << 20
 	mtxInitBufCap      = 64 << 10
 	mtxDistWidth       = 3
 	mtxLenWidth        = 3
@@ -282,13 +281,6 @@ func encodeEOTFromSFNTAndTables(rawSFNT []byte, tables map[string][]byte, faceIn
 // 入参: data EOT容器原始字节切片
 // 返回: []byte 提取并重建后的标准SFNT字节切片, error 格式或解压错误
 func DecodeEOT(data []byte) ([]byte, error) {
-	return DecodeEOTWithLimit(data, 0)
-}
-
-// DecodeEOTWithLimit 按可配置MTX解压流字节上限解包EOT容器（maxStreamBytes为0使用默认64MiB，负值不限）
-// 入参: data EOT容器原始字节切片, maxStreamBytes MTX解压输出字节上限
-// 返回: []byte 提取并重建后的标准SFNT字节切片, error 格式或解压错误
-func DecodeEOTWithLimit(data []byte, maxStreamBytes int64) ([]byte, error) {
 	if len(data) < 82 {
 		return nil, fmt.Errorf("eot data shorter than 82 bytes")
 	}
@@ -365,7 +357,7 @@ func DecodeEOTWithLimit(data []byte, maxStreamBytes int64) ([]byte, error) {
 		payload = bytes.Clone(raw)
 	}
 	if flags&eotFlagCompressed != 0 {
-		sfnt, err := decompressMTXWithLimit(payload, maxStreamBytes)
+		sfnt, err := decompressMTX(payload)
 		if err != nil {
 			return nil, err
 		}
@@ -562,23 +554,10 @@ func newMTXAHuffTree(symRange int) *mtxAHuffTree {
 	return &mtxAHuffTree{nodes: nodes}
 }
 
-// resolveMTXStreamLimit 解析MTX流字节上限（0取默认64MiB，负值返回math.MaxInt表示不限）
-// 入参: maxStreamBytes 调用方传入字节上限
-// 返回: uint64 生效字节上限
-func resolveMTXStreamLimit(maxStreamBytes int64) uint64 {
-	if maxStreamBytes < 0 {
-		return uint64(math.MaxInt)
-	}
-	if maxStreamBytes == 0 {
-		return mtxMaxStreamBytes
-	}
-	return uint64(maxStreamBytes)
-}
-
-// decompressLZCOMPVersionWithLimit 按指定字节上限解压单路MTX LZCOMP流（v1无1-bit usingRLE标志，v2+含该标志）
-// 入参: src 压缩子流字节切片, hasRLEFlag 头部是否包含RLE标志位, maxStreamBytes 解压输出上限（0默认，负值不限）
+// decompressLZCOMPVersion 解压单路MTX LZCOMP流（v1无1-bit usingRLE标志，v2+含该标志）
+// 入参: src 压缩子流字节切片, hasRLEFlag 头部是否包含RLE标志位
 // 返回: []byte 解压后的原始子流字节切片, error 流截断或非法回溯错误
-func decompressLZCOMPVersionWithLimit(src []byte, hasRLEFlag bool, maxStreamBytes int64) ([]byte, error) {
+func decompressLZCOMPVersion(src []byte, hasRLEFlag bool) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, nil
 	}
@@ -598,10 +577,6 @@ func decompressLZCOMPVersionWithLimit(src []byte, hasRLEFlag bool, maxStreamByte
 	outLen := int(outLenU)
 	if outLen == 0 {
 		return nil, nil
-	}
-	limit := resolveMTXStreamLimit(maxStreamBytes)
-	if uint64(outLen) > limit {
-		return nil, fmt.Errorf("mtx lzcomp output size exceeds limit")
 	}
 	numDistRanges := mtxNumDistRanges(outLenU)
 	dup2 := mtxSymCopyBase + numDistRanges*(1<<mtxLenWidth)
@@ -690,26 +665,18 @@ func decompressLZCOMPVersionWithLimit(src []byte, hasRLEFlag bool, maxStreamByte
 		return nil, fmt.Errorf("mtx lzcomp decoded length mismatch: got %d want %d", len(out), outLen)
 	}
 	if usingRLE != 0 {
-		return decodeMTXRLEWithLimit(out, maxStreamBytes)
+		return decodeMTXRLE(out)
 	}
 	return out, nil
 }
 
 // decodeMTXRLE 解码W3C MTX LZCOMP外层游程编码（首字节为转义字节，0表示字面转义字节，其余为重复计数与重复值）
 // 入参: src RLE编码字节切片
-// 返回: []byte 解码后的原始字节切片, error 格式截断或超限错误
+// 返回: []byte 解码后的原始字节切片, error 格式截断或溢出错误
 func decodeMTXRLE(src []byte) ([]byte, error) {
-	return decodeMTXRLEWithLimit(src, 0)
-}
-
-// decodeMTXRLEWithLimit 按指定字节上限解码W3C MTX LZCOMP外层游程编码
-// 入参: src RLE编码字节切片, maxStreamBytes 输出上限（0默认，负值不限）
-// 返回: []byte 解码后的原始字节切片, error 格式截断或超限错误
-func decodeMTXRLEWithLimit(src []byte, maxStreamBytes int64) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, nil
 	}
-	limit := resolveMTXStreamLimit(maxStreamBytes)
 	escape := src[0]
 	initCap := len(src)
 	if initCap > mtxInitBufCap {
@@ -720,9 +687,6 @@ func decodeMTXRLEWithLimit(src []byte, maxStreamBytes int64) ([]byte, error) {
 		b := src[i]
 		i++
 		if b != escape {
-			if uint64(len(out)) >= limit {
-				return nil, fmt.Errorf("mtx rle output size exceeds limit")
-			}
 			out = append(out, b)
 			continue
 		}
@@ -732,9 +696,6 @@ func decodeMTXRLEWithLimit(src []byte, maxStreamBytes int64) ([]byte, error) {
 		cnt := int(src[i])
 		i++
 		if cnt == 0 {
-			if uint64(len(out)) >= limit {
-				return nil, fmt.Errorf("mtx rle output size exceeds limit")
-			}
 			out = append(out, escape)
 			continue
 		}
@@ -743,8 +704,8 @@ func decodeMTXRLEWithLimit(src []byte, maxStreamBytes int64) ([]byte, error) {
 		}
 		val := src[i]
 		i++
-		if uint64(cnt) > limit-uint64(len(out)) {
-			return nil, fmt.Errorf("mtx rle output size exceeds limit")
+		if uint64(cnt) > uint64(math.MaxInt)-uint64(len(out)) {
+			return nil, fmt.Errorf("mtx rle output size overflow")
 		}
 		for k := 0; k < cnt; k++ {
 			out = append(out, val)
@@ -757,13 +718,6 @@ func decodeMTXRLEWithLimit(src []byte, maxStreamBytes int64) ([]byte, error) {
 // 入参: data 完整MTX压缩载荷字节切片
 // 返回: []byte 重建后的标准TrueType/OpenType SFNT字节切片, error 格式或解压错误
 func decompressMTX(data []byte) ([]byte, error) {
-	return decompressMTXWithLimit(data, 0)
-}
-
-// decompressMTXWithLimit 按指定字节上限解压W3C MTX三流压缩包并将CTF重建为标准SFNT字节流
-// 入参: data 完整MTX压缩载荷字节切片, maxStreamBytes 解压输出上限（0默认，负值不限）
-// 返回: []byte 重建后的标准TrueType/OpenType SFNT字节切片, error 格式或解压错误
-func decompressMTXWithLimit(data []byte, maxStreamBytes int64) ([]byte, error) {
 	if len(data) < 10 {
 		return nil, fmt.Errorf("truncated mtx header")
 	}
@@ -777,33 +731,25 @@ func decompressMTXWithLimit(data []byte, maxStreamBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("invalid mtx stream offsets %d/%d (len=%d)", off2, off3, len(data))
 	}
 	hasRLEFlag := ver >= 2
-	s0, err := decompressLZCOMPVersionWithLimit(data[10:off2], hasRLEFlag, maxStreamBytes)
+	s0, err := decompressLZCOMPVersion(data[10:off2], hasRLEFlag)
 	if err != nil {
 		return nil, fmt.Errorf("mtx stream 0: %w", err)
 	}
-	s1, err := decompressLZCOMPVersionWithLimit(data[off2:off3], hasRLEFlag, maxStreamBytes)
+	s1, err := decompressLZCOMPVersion(data[off2:off3], hasRLEFlag)
 	if err != nil {
 		return nil, fmt.Errorf("mtx stream 1: %w", err)
 	}
-	s2, err := decompressLZCOMPVersionWithLimit(data[off3:], hasRLEFlag, maxStreamBytes)
+	s2, err := decompressLZCOMPVersion(data[off3:], hasRLEFlag)
 	if err != nil {
 		return nil, fmt.Errorf("mtx stream 2: %w", err)
 	}
-	return unpackCTFToSFNTWithLimit(s0, s1, s2, maxStreamBytes)
+	return unpackCTFToSFNT(s0, s1, s2)
 }
 
 // unpackCTFToSFNT 将解压后的MTX三流Compact Table Format重建为标准TrueType SFNT字体
 // 入参: s0 主表与轮廓流, s1 指令push数据流, s2 指令操作码流
 // 返回: []byte 重建后的标准SFNT字节切片, error CTF表格式错误
 func unpackCTFToSFNT(s0, s1, s2 []byte) ([]byte, error) {
-	return unpackCTFToSFNTWithLimit(s0, s1, s2, 0)
-}
-
-// unpackCTFToSFNTWithLimit 按指定字节上限将MTX三流CTF重建为标准TrueType SFNT字体
-// 入参: s0 主表与轮廓流, s1 指令push数据流, s2 指令操作码流, maxStreamBytes 输出上限（0默认，负值不限）
-// 返回: []byte 重建后的标准SFNT字节切片, error CTF表格式错误
-func unpackCTFToSFNTWithLimit(s0, s1, s2 []byte, maxStreamBytes int64) ([]byte, error) {
-	limit := resolveMTXStreamLimit(maxStreamBytes)
 	if len(s0) < 12 {
 		return nil, fmt.Errorf("truncated ctf sfnt header")
 	}
@@ -858,7 +804,7 @@ func unpackCTFToSFNTWithLimit(s0, s1, s2 []byte, maxStreamBytes int64) ([]byte, 
 		if head, hasHead := rawTables["head"]; hasHead && len(head) >= 54 {
 			origIdxFmt = int16(binary.BigEndian.Uint16(head[50:52]))
 		}
-		glyf, loca, idxFmt, err := unpackCTFGlyfWithLimit(glyfRaw, s1, s2, numGlyphs, origIdxFmt, maxStreamBytes)
+		glyf, loca, idxFmt, err := unpackCTFGlyf(glyfRaw, s1, s2, numGlyphs, origIdxFmt)
 		if err != nil {
 			return nil, err
 		}
@@ -872,15 +818,7 @@ func unpackCTFToSFNTWithLimit(s0, s1, s2 []byte, maxStreamBytes int64) ([]byte, 
 	} else if locaRaw, ok := rawTables["loca"]; ok {
 		outTables["loca"] = locaRaw
 	}
-	totalOut := uint64(12) + uint64(len(outTables))*16
-	for _, raw := range outTables {
-		padded := (uint64(len(raw)) + 3) &^ 3
-		if padded > limit || totalOut > limit-padded {
-			return nil, fmt.Errorf("ctf reconstructed sfnt exceeds size limit")
-		}
-		totalOut += padded
-	}
-	return assembleSFNT(outTables, sfntTag), nil
+	return assembleSFNTChecked(outTables, sfntTag)
 }
 
 // unpackCTFCvt 解码CTF差分压缩的cvt控制值表（首USHORT为16位FWORD条目总数）
@@ -906,11 +844,10 @@ func unpackCTFCvt(raw []byte) ([]byte, error) {
 	return out, nil
 }
 
-// unpackCTFGlyfWithLimit 按指定字节上限将无头部标准MTX CTF紧凑glyf流重建为标准TrueType glyf与loca表
-// 入参: glyfRaw CTF主glyf字节切片, pushRaw Stream 1 push数据流, codeRaw Stream 2指令字节流, numGlyphs 来自maxp表的字形总数, origIdxFmt 来自head表的原始indexToLocFormat值, maxStreamBytes 输出上限（0默认，负值不限）
+// unpackCTFGlyf 将无头部标准MTX CTF紧凑glyf流重建为标准TrueType glyf与loca表
+// 入参: glyfRaw CTF主glyf字节切片, pushRaw Stream 1 push数据流, codeRaw Stream 2指令字节流, numGlyphs 来自maxp表的字形总数, origIdxFmt 来自head表的原始indexToLocFormat值
 // 返回: []byte 重建后的标准glyf表, []byte 重建后的标准loca表, int16 head.indexToLocFormat值, error 格式错误
-func unpackCTFGlyfWithLimit(glyfRaw, pushRaw, codeRaw []byte, numGlyphs int, origIdxFmt int16, maxStreamBytes int64) ([]byte, []byte, int16, error) {
-	limit := resolveMTXStreamLimit(maxStreamBytes)
+func unpackCTFGlyf(glyfRaw, pushRaw, codeRaw []byte, numGlyphs int, origIdxFmt int16) ([]byte, []byte, int16, error) {
 	gr := &mtxByteReader{data: glyfRaw}
 	pr := &mtxByteReader{data: pushRaw}
 	cr := &mtxByteReader{data: codeRaw}
@@ -968,8 +905,8 @@ func unpackCTFGlyfWithLimit(glyfRaw, pushRaw, codeRaw []byte, numGlyphs int, ori
 			glyphBytes = simpleBytes
 		}
 		padded := (uint64(len(glyphBytes)) + 3) &^ 3
-		if padded > limit || uint64(len(glyfOut)) > limit-padded {
-			return nil, nil, 0, fmt.Errorf("ctf glyf output size exceeds limit")
+		if padded > uint64(math.MaxInt) || uint64(len(glyfOut)) > uint64(math.MaxInt)-padded {
+			return nil, nil, 0, fmt.Errorf("ctf glyf output size overflow")
 		}
 		glyfOut = append(glyfOut, glyphBytes...)
 		for len(glyfOut)&3 != 0 {
@@ -1003,7 +940,7 @@ func unpackCTFGlyfWithLimit(glyfRaw, pushRaw, codeRaw []byte, numGlyphs int, ori
 // 入参: gr glyf读取器, pr push流读取器, cr code流读取器, numContours 轮廓数量, hasBBox 是否已读取显式边界框, bbox 显式边界框
 // 返回: []byte 标准TrueType简单字形字节切片, error 格式错误
 func unpackCTFSimpleGlyph(gr, pr, cr *mtxByteReader, numContours int, hasBBox bool, bbox [4]int16) ([]byte, error) {
-	if numContours <= 0 || numContours > ttMaxContours {
+	if numContours <= 0 {
 		return nil, fmt.Errorf("invalid ctf contour count %d", numContours)
 	}
 	endPts := make([]uint16, numContours)
@@ -1021,7 +958,7 @@ func unpackCTFSimpleGlyph(gr, pr, cr *mtxByteReader, numContours int, hasBBox bo
 			}
 			totalPts += int(cnt)
 		}
-		if totalPts <= 0 || totalPts > ttMaxPoints {
+		if totalPts <= 0 {
 			return nil, fmt.Errorf("invalid ctf glyph point count %d", totalPts)
 		}
 		endPts[i] = uint16(totalPts - 1)

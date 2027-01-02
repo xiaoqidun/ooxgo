@@ -33,9 +33,8 @@ import (
 	"weak"
 )
 
-// 全局本地字体文件弱缓存单文件上限、本地文件常驻强引用缓存LRU上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
+// 本地文件常驻强引用缓存LRU上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
 const (
-	maxCachedFontFileBytes      = 64 << 20
 	defaultLocalFontPinMaxBytes = 64 << 20
 	defaultSystemPinMaxBytes    = 64 << 20
 	maxBoundedNegQueryEntries   = 1024
@@ -722,7 +721,7 @@ func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
 			return nil, nil, rerr
 		}
 	}
-	if int64(len(data)) <= maxCachedFontFileBytes && int64(len(data)) == sz {
+	if int64(len(data)) == sz {
 		entry := &cachedFontFile{size: sz, modTime: mt, data: data}
 		wp := weak.Make(entry)
 		localFontFileCache.Store(path, wp)

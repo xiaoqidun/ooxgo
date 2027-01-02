@@ -504,6 +504,16 @@ func (f *Face) HasActiveGPOSForPlainLang(script, lang string, enableKern, hasMar
 	return f.shaping.hasActiveGPOSForPlainLang(script, lang, f.varCoords, enableKern, hasMarks, hasCJKPunct)
 }
 
+// IsGIDAffectedByGPOSForPlainLang 精确判断单个字形是否在指定脚本、语言与定位开关下的任意活跃GPOS或kern查找表首字形覆盖集中
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, gid 字形编号, enableKern 是否启用字偶距, hasMarks 是否含组合附标, hasCJKPunct 是否含可挤压CJK标点
+// 返回: bool 该字形是否可能触发GPOS或kern定位调整
+func (f *Face) IsGIDAffectedByGPOSForPlainLang(script, lang string, gid uint16, enableKern, hasMarks, hasCJKPunct bool) bool {
+	if f == nil || f.shaping == nil {
+		return false
+	}
+	return f.shaping.isGIDAffectedByGPOSForPlainLang(script, lang, f.varCoords, gid, enableKern, hasMarks, hasCJKPunct)
+}
+
 // HasGPOSFeature 判断字体在指定脚本下是否包含指定GPOS定位特性（如chws/vchw/halt/vhal/vkrn/vpal）
 // 入参: script OpenType脚本标签, featureTag GPOS特性标签
 // 返回: bool 是否存在该特性查找表
@@ -792,16 +802,6 @@ func (f *Face) ColorGlyphWithPalette(gid uint16, paletteIndex int) ([]ColorGlyph
 	return f.color.layersWithOptions(gid, paletteIndex, f.varCoords)
 }
 
-// ColorGlyphWithOptions 按调色板索引与最大图层限额返回COLR彩色字形矢量图层列表（maxLayers为0默认2048，负值不限）
-// 入参: gid 字形编号, paletteIndex CPAL调色板索引, maxLayers COLR v1最大展开图层数
-// 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否为COLR彩色字形
-func (f *Face) ColorGlyphWithOptions(gid uint16, paletteIndex, maxLayers int) ([]ColorGlyphLayer, bool) {
-	if f == nil || f.color == nil {
-		return nil, false
-	}
-	return f.color.layersWithOptionsAndLimit(gid, paletteIndex, f.varCoords, maxLayers)
-}
-
 // ColorGlyphBitmap 按目标像素字号ppem返回CBDT/CBLC、sbix或SVG彩色字形载荷与格式名
 // 入参: gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 载荷格式名, bool 是否命中彩色字形
@@ -816,17 +816,17 @@ func (f *Face) ColorGlyphBitmap(gid uint16, ppem int) (data []byte, format strin
 // 入参: gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 载荷格式名, ColorGlyphMetrics 彩色字形绘制度量, bool 是否命中彩色字形
 func (f *Face) ColorGlyphBitmapWithMetrics(gid uint16, ppem int) (data []byte, format string, metrics ColorGlyphMetrics, ok bool) {
-	return f.ColorGlyphBitmapWithMetricsContext(context.Background(), gid, ppem, 0, 0)
+	return f.ColorGlyphBitmapWithMetricsContext(context.Background(), gid, ppem)
 }
 
-// ColorGlyphBitmapWithMetricsContext 携带取消上下文与图像探测限额返回CBDT/CBLC、sbix或SVG彩色字形载荷及真实绘制度量（sbix自动叠加hmtx.lsb/glyf.(xMin,yMin)锚点）
-// 入参: ctx 取消上下文, gid 字形编号, ppem 目标像素字号, maxPixels 图像探测像素上限（0采用默认，负值不限）, maxMemoryBytes 图像探测内存上限（0采用默认，负值不限）
+// ColorGlyphBitmapWithMetricsContext 携带取消上下文返回CBDT/CBLC、sbix或SVG彩色字形载荷及真实绘制度量（sbix自动叠加hmtx.lsb/glyf.(xMin,yMin)锚点）
+// 入参: ctx 取消上下文, gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 载荷格式名, ColorGlyphMetrics 彩色字形绘制度量, bool 是否命中彩色字形
-func (f *Face) ColorGlyphBitmapWithMetricsContext(ctx context.Context, gid uint16, ppem int, maxPixels, maxMemoryBytes int64) (data []byte, format string, metrics ColorGlyphMetrics, ok bool) {
+func (f *Face) ColorGlyphBitmapWithMetricsContext(ctx context.Context, gid uint16, ppem int) (data []byte, format string, metrics ColorGlyphMetrics, ok bool) {
 	if f == nil || f.color == nil {
 		return nil, "", ColorGlyphMetrics{}, false
 	}
-	data, format, metrics, ok = f.color.bitmapWithMetricsContext(ctx, gid, ppem, maxPixels, maxMemoryBytes)
+	data, format, metrics, ok = f.color.bitmapWithMetricsContext(ctx, gid, ppem)
 	if !ok {
 		return nil, "", ColorGlyphMetrics{}, false
 	}

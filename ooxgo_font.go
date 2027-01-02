@@ -15,8 +15,9 @@
 package ooxgo
 
 import (
-	"crypto/sha256"
+	"bytes"
 	"fmt"
+	"hash/maphash"
 	"io/fs"
 	"math"
 	"strings"
@@ -45,6 +46,7 @@ const (
 	fontCatalogMaxStyleEntries       = 2048
 	fontCatalogMaxWarnedEntries      = 1024
 	fontCatalogExternalResolverBytes = 64 << 20
+	blobExactCompareMaxBytes         = 64 << 10
 )
 
 // UAX #9双向算法字符方向类型枚举
@@ -100,6 +102,28 @@ const (
 	arabJoinD uint8 = 2
 	arabJoinC uint8 = 3
 	arabJoinT uint8 = 4
+)
+
+// 样式桶无指针uint64字形位布局与字体面预计算OT标志常量
+const (
+	packedGlyphGIDMask     uint64 = 0xFFFF
+	packedGlyphFaceShift          = 16
+	packedGlyphFaceMask    uint64 = 0xFFF
+	packedGlyphMaxFaceIdx         = 0xFFF
+	packedGlyphValid       uint64 = 1 << 28
+	packedGlyphIsMark      uint64 = 1 << 29
+	packedGlyphHasColor    uint64 = 1 << 30
+	packedGlyphPlainOTSafe uint64 = 1 << 31
+	packedGlyphAdvShift           = 32
+	faceFlagBold           uint16 = 1 << 0
+	faceFlagItalic         uint16 = 1 << 1
+	faceFlagHasColor       uint16 = 1 << 2
+	faceFlagPlainDFLTGSUB  uint16 = 1 << 3
+	faceFlagPlainLatnGSUB  uint16 = 1 << 4
+	faceFlagPlainHaniGSUB  uint16 = 1 << 5
+	faceFlagPlainDFLTGPOS  uint16 = 1 << 6
+	faceFlagPlainLatnGPOS  uint16 = 1 << 7
+	faceFlagPlainHaniGPOS  uint16 = 1 << 8
 )
 
 // officeFontAliases 保存Office度量等价字体与中英字体族名双向映射表
@@ -901,6 +925,14 @@ var openTypeStylisticSetTags = [20]string{
 // nextFontCatalogID 为每个fontCatalog实例分配全局唯一递增标识
 var nextFontCatalogID atomic.Uint64
 
+// blobHashSeed1至blobHashSeed4提供进程级随机双组128位maphash种子用于字体与图像高速查重及复核
+var (
+	blobHashSeed1 = maphash.MakeSeed()
+	blobHashSeed2 = maphash.MakeSeed()
+	blobHashSeed3 = maphash.MakeSeed()
+	blobHashSeed4 = maphash.MakeSeed()
+)
+
 // bidiType 表示UAX #9双向字符分类类型
 type bidiType uint8
 
@@ -1060,10 +1092,43 @@ type fontRuneKey struct {
 	r      rune
 }
 
-// fontBlobKey 按内容SHA-256摘要与TTC集合索引唯一标识已解析字体面
+// blobHash128 保存双种子128位maphash指纹与字节长度
+type blobHash128 struct {
+	h1 uint64
+	h2 uint64
+	n  int
+}
+
+// blobVerify 保存缓存条目的内容复核凭据（小切片存独立副本精确比对，大切片存独立双种子128位复核摘要）
+type blobVerify struct {
+	raw   []byte
+	alt   blobHash128
+	exact bool
+}
+
+// fontBlobKey 按128位maphash指纹与TTC集合索引标识已解析字体面桶键
 type fontBlobKey struct {
-	sum   [32]byte
+	hash  blobHash128
 	index int
+}
+
+// fontBlobEntry 保存哈希桶内单个字体的内容复核凭据与已解析字体面
+type fontBlobEntry struct {
+	verify blobVerify
+	face   *basefont.Face
+}
+
+// fontFaceSlot 保存无锁字面表中的字体面指针与预计算OpenType默认特性位掩码
+type fontFaceSlot struct {
+	face  *basefont.Face
+	flags uint16
+}
+
+// sceneGlyphFontKey 标识共享只读SceneGlyphFont缓存键
+type sceneGlyphFontKey struct {
+	face   *basefont.Face
+	family string
+	weight int
 }
 
 // fontVarFaceKey 按基础字体面唯一ID、有效字重与斜体状态标识可变字体实例缓存键
@@ -1082,14 +1147,9 @@ type resolvedGlyph struct {
 	hasColor bool
 }
 
-// fontNonASCIIEntry 保存单个非ASCII码点在样式桶中的无锁缓存解析结果与常用度量
-type fontNonASCIIEntry struct {
-	r        rune
-	face     *basefont.Face
-	gid      uint16
-	adv1000  float64
-	isMark   bool
-	hasColor bool
+// fontBMPPage 为单个BMP 256码点页提供100%无指针noscan原子打包字形缓存
+type fontBMPPage struct {
+	slots [256]atomic.Uint64
 }
 
 // embeddedFontEntry 保存文档内嵌字体及其规范化族名、字重与粗斜体属性
@@ -1119,13 +1179,13 @@ type fontLineMetricsVal struct {
 	gap1000  float64
 }
 
-// fontStyleBucket 为单个规范化字体样式提供0..127 ASCII与512槽非ASCII无锁扁平快查缓存
+// fontStyleBucket 为单个规范化字体样式提供无指针uint64打包ASCII与BMP 256-rune懒分页无锁快查缓存
 type fontStyleBucket struct {
-	ascii    [128]atomic.Pointer[resolvedGlyph]
-	nonASCII [512]atomic.Pointer[fontNonASCIIEntry]
+	ascii    [128]atomic.Uint64
+	bmpPages [256]atomic.Pointer[fontBMPPage]
 }
 
-// resolvedFontStyle 缓存原始族名与样式解析后的规范化族名、有效字重粗斜体及ASCII无锁快查桶
+// resolvedFontStyle 缓存原始族名与样式解析后的规范化族名、有效字重粗斜体及无锁快查桶
 type resolvedFontStyle struct {
 	fam       string
 	norm      string
@@ -1181,11 +1241,14 @@ type fontCatalog struct {
 	dirResolver       *basefont.Resolver
 	resolver          *basefont.Resolver
 	sharedBase        *fontCatalog
+	faceSlots         atomic.Pointer[[]fontFaceSlot]
 	mu                sync.RWMutex
 	cacheGen          uint64
 	embedded          map[fontStyleKey]*basefont.Face
 	embeddedList      []embeddedFontEntry
-	parsedByHash      map[fontBlobKey]*basefont.Face
+	parsedByHash      map[fontBlobKey][]fontBlobEntry
+	faceSlotIndex     map[*basefont.Face]uint16
+	glyphFontCache    map[sceneGlyphFontKey]*SceneGlyphFont
 	resolveCache      map[fontStyleKey]resolvedFaceEntry
 	runeCache         map[fontRuneKey]resolvedGlyph
 	styleBuckets      map[fontStyleKey]*fontStyleBucket
@@ -1194,15 +1257,242 @@ type fontCatalog struct {
 	lineMetricsCache  map[fontLineMetricsKey]fontLineMetricsVal
 	styleCache        map[fontLineMetricsKey]resolvedFontStyle
 	warnedFallback    map[string]bool
-	maxEOTStreamBytes int64
-	maxColorLayers    int
 }
 
-// fontNonASCIISlot 将非ASCII码点通过无除法乘法散列映射到512槽无锁缓存索引
+// hashBlob128 计算字节切片的128位双maphash摘要
+// 入参: data 待计算摘要的字节切片
+// 返回: blobHash128 128位摘要与长度
+func hashBlob128(data []byte) blobHash128 {
+	return blobHash128{
+		h1: maphash.Bytes(blobHashSeed1, data),
+		h2: maphash.Bytes(blobHashSeed2, data),
+		n:  len(data),
+	}
+}
+
+// hashBlob128Alt 使用第二组独立随机种子计算字节切片的128位maphash复核摘要
+// 入参: data 待计算摘要的字节切片
+// 返回: blobHash128 128位复核摘要与长度
+func hashBlob128Alt(data []byte) blobHash128 {
+	return blobHash128{
+		h1: maphash.Bytes(blobHashSeed3, data),
+		h2: maphash.Bytes(blobHashSeed4, data),
+		n:  len(data),
+	}
+}
+
+// makeBlobVerify 构造不强引用外部可变缓冲的缓存内容复核凭据
+// 入参: data 原始字节切片
+// 返回: blobVerify 内容复核凭据
+func makeBlobVerify(data []byte) blobVerify {
+	if len(data) <= blobExactCompareMaxBytes {
+		return blobVerify{raw: bytes.Clone(data), exact: true}
+	}
+	return blobVerify{alt: hashBlob128Alt(data)}
+}
+
+// blobVerifyMatches 校验目标字节切片是否与缓存内容复核凭据完全匹配
+// 入参: v 缓存内容复核凭据, data 待校验字节切片
+// 返回: bool 内容是否一致
+func blobVerifyMatches(v blobVerify, data []byte) bool {
+	if v.exact {
+		return bytes.Equal(v.raw, data)
+	}
+	return len(data) > blobExactCompareMaxBytes && v.alt == hashBlob128Alt(data)
+}
+
+// computeFaceDefaultOTFlags 预计算字体面物理粗斜体、彩色表及默认语言下常见脚本GSUB/GPOS活性位掩码
+// 入参: face 目标字体面
+// 返回: uint16 预计算标志位掩码
+func computeFaceDefaultOTFlags(face *basefont.Face) uint16 {
+	if face == nil {
+		return 0
+	}
+	var fl uint16
+	if face.Info.Bold || basefont.EffectiveWeight(face.Info.Weight, face.Info.Bold) >= 600 {
+		fl |= faceFlagBold
+	}
+	if face.Info.Italic {
+		fl |= faceFlagItalic
+	}
+	if face.HasColorTable() {
+		fl |= faceFlagHasColor
+	}
+	if face.HasActiveGSUBForLang("DFLT", "", "ccmp", "rlig") {
+		fl |= faceFlagPlainDFLTGSUB
+	}
+	if face.HasActiveGSUBForLang("latn", "", "ccmp", "rlig", "calt") {
+		fl |= faceFlagPlainLatnGSUB
+	}
+	if face.HasActiveGSUBForLang("hani", "", "ccmp", "rlig") {
+		fl |= faceFlagPlainHaniGSUB
+	}
+	if face.HasActiveGPOSForPlainLang("DFLT", "", false, false, false) {
+		fl |= faceFlagPlainDFLTGPOS
+	}
+	if face.HasActiveGPOSForPlainLang("latn", "", false, false, false) {
+		fl |= faceFlagPlainLatnGPOS
+	}
+	if face.HasActiveGPOSForPlainLang("hani", "", false, false, false) {
+		fl |= faceFlagPlainHaniGPOS
+	}
+	return fl
+}
+
+// isPlainFastGlyphRune 判断码点是否允许参与零栈帧纯宽度快路（排除控制符、变体选择符、Emoji、复杂脚本、组合附标与压缩标点）
 // 入参: r 目标Unicode码点
-// 返回: uint32 范围0..511的槽索引
-func fontNonASCIISlot(r rune) uint32 {
-	return (uint32(r) * 2654435761) >> 23
+// 返回: bool 是否允许参与纯宽度快路
+func isPlainFastGlyphRune(r rune) bool {
+	if r < 0 || r > 0xFFFF {
+		return false
+	}
+	if r < 0x80 {
+		return r != '\r' && r != '\n' && r != 0
+	}
+	if r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || isVariationSelectorRune(r) || isEmojiRegionalIndicator(r) || isEmojiRune(r) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || isCombiningMarkRune(r) {
+		return false
+	}
+	if r >= 0x0590 && classifyComplexOpenTypeScript(r) != "" {
+		return false
+	}
+	return cjkPunctCompressionKind(r) == 0
+}
+
+// isPlainOTSafeGlyph 判断单字形在默认无语言无Kern无标点压缩条件下是否绝不受GSUB与GPOS影响
+// 入参: r 原始码点, face 字体面, faceFlags 预计算字面位掩码, gid 字形编号, isMark 是否附标, hasColor 是否彩色表字体
+// 返回: bool 是否可直接累加前进宽度而免GSUB/GPOS塑形
+func isPlainOTSafeGlyph(r rune, face *basefont.Face, faceFlags uint16, gid uint16, isMark, hasColor bool) bool {
+	if face == nil || gid == 0 || isMark || hasColor || !isPlainFastGlyphRune(r) {
+		return false
+	}
+	var sc string
+	if r < 0x80 {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			sc = "latn"
+		}
+	} else {
+		sc = classifyBasicOpenTypeScript(r)
+	}
+	var gidArr [1]uint16
+	gidArr[0] = gid
+	switch sc {
+	case "latn":
+		if faceFlags&faceFlagPlainLatnGSUB != 0 && face.IsAnyGIDAffectedByGSUBForLang("latn", "", gidArr[:], "ccmp", "rlig", "calt") {
+			return false
+		}
+		if faceFlags&faceFlagPlainLatnGPOS != 0 && face.IsGIDAffectedByGPOSForPlainLang("latn", "", gid, false, false, false) {
+			return false
+		}
+		return true
+	case "hani":
+		if faceFlags&faceFlagPlainHaniGSUB != 0 && face.IsAnyGIDAffectedByGSUBForLang("hani", "", gidArr[:], "ccmp", "rlig") {
+			return false
+		}
+		if faceFlags&faceFlagPlainHaniGPOS != 0 && face.IsGIDAffectedByGPOSForPlainLang("hani", "", gid, false, false, false) {
+			return false
+		}
+		return true
+	case "":
+		if faceFlags&faceFlagPlainDFLTGSUB != 0 && face.IsAnyGIDAffectedByGSUBForLang("DFLT", "", gidArr[:], "ccmp", "rlig") {
+			return false
+		}
+		if faceFlags&faceFlagPlainDFLTGPOS != 0 && face.IsGIDAffectedByGPOSForPlainLang("DFLT", "", gid, false, false, false) {
+			return false
+		}
+		if faceFlags&faceFlagPlainLatnGSUB != 0 && face.IsAnyGIDAffectedByGSUBForLang("latn", "", gidArr[:], "ccmp", "rlig", "calt") {
+			return false
+		}
+		if faceFlags&faceFlagPlainLatnGPOS != 0 && face.IsGIDAffectedByGPOSForPlainLang("latn", "", gid, false, false, false) {
+			return false
+		}
+		if faceFlags&faceFlagPlainHaniGSUB != 0 && face.IsAnyGIDAffectedByGSUBForLang("hani", "", gidArr[:], "ccmp", "rlig") {
+			return false
+		}
+		if faceFlags&faceFlagPlainHaniGPOS != 0 && face.IsGIDAffectedByGPOSForPlainLang("hani", "", gid, false, false, false) {
+			return false
+		}
+		return true
+	default:
+		if sc == "cyrl" || sc == "grek" {
+			if face.HasActiveGSUBForLang(sc, "", "ccmp", "rlig", "calt") && face.IsAnyGIDAffectedByGSUBForLang(sc, "", gidArr[:], "ccmp", "rlig", "calt") {
+				return false
+			}
+		} else {
+			if face.HasActiveGSUBForLang(sc, "", "ccmp", "rlig") && face.IsAnyGIDAffectedByGSUBForLang(sc, "", gidArr[:], "ccmp", "rlig") {
+				return false
+			}
+		}
+		if face.HasActiveGPOSForPlainLang(sc, "", false, false, false) && face.IsGIDAffectedByGPOSForPlainLang(sc, "", gid, false, false, false) {
+			return false
+		}
+		return true
+	}
+}
+
+// packResolvedGlyph 将解析后的字形与字体槽索引打包为无指针uint64缓存值
+// 入参: r 原始码点, faceIdx 1基字面槽索引, faceFlags 预计算字面位掩码, rg 已计算字形缓存记录
+// 返回: uint64 打包值（不可入桶时返回0）
+func packResolvedGlyph(r rune, faceIdx uint16, faceFlags uint16, rg resolvedGlyph) uint64 {
+	if rg.face != nil && faceIdx == 0 {
+		return 0
+	}
+	v := uint64(rg.gid) | (uint64(faceIdx) << packedGlyphFaceShift) | packedGlyphValid | (uint64(math.Float32bits(float32(rg.adv1000))) << packedGlyphAdvShift)
+	if rg.isMark {
+		v |= packedGlyphIsMark
+	}
+	if rg.hasColor {
+		v |= packedGlyphHasColor
+	}
+	if isPlainOTSafeGlyph(r, rg.face, faceFlags, rg.gid, rg.isMark, rg.hasColor) {
+		v |= packedGlyphPlainOTSafe
+	}
+	return v
+}
+
+// makeSceneGlyphFont 构造单个只读SceneGlyphFont实例
+// 入参: face 底层字体面指针（可为nil）, family 目标字体族名, weight 请求字重
+// 返回: *SceneGlyphFont 只读字体引用对象
+func makeSceneGlyphFont(face *basefont.Face, family string, weight int) *SceneGlyphFont {
+	gf := &SceneGlyphFont{
+		Family: family,
+		Weight: weight,
+	}
+	if face != nil {
+		gf.face = face
+		gf.Data = face.RawData()
+		gf.Index = face.FaceIndex()
+		gf.Bold = face.Info.Bold || basefont.EffectiveWeight(face.Info.Weight, face.Info.Bold) >= 600
+		gf.Italic = face.Info.Italic
+		if face.Info.Family != "" {
+			gf.Family = face.Info.Family
+		}
+		if nc := face.NormalizedCoords(); len(nc) > 0 {
+			vc := make([]float32, len(nc))
+			for i, v := range nc {
+				vc[i] = float32(v)
+			}
+			gf.VariationCoords = vc
+		}
+	}
+	return gf
+}
+
+// unpackFaceFromSlots 按打包字形值从无锁字面槽快照解析字体面指针与字形编号
+// 入参: slotsPtr 无锁字面槽切片指针, packed 打包字形值
+// 返回: *basefont.Face 字体面指针, uint16 字形编号, bool 槽索引是否有效
+func unpackFaceFromSlots(slotsPtr *[]fontFaceSlot, packed uint64) (*basefont.Face, uint16, bool) {
+	if packed&packedGlyphValid == 0 {
+		return nil, 0, false
+	}
+	gid := uint16(packed & packedGlyphGIDMask)
+	fidx := int((packed >> packedGlyphFaceShift) & packedGlyphFaceMask)
+	if fidx == 0 {
+		return nil, gid, true
+	}
+	if slotsPtr == nil || fidx > len(*slotsPtr) {
+		return nil, 0, false
+	}
+	return (*slotsPtr)[fidx-1].face, gid, true
 }
 
 // makeResolvedGlyph 构造包含预计算1000-EM前进宽度、附标与彩色表标志的缓存字形记录
@@ -1216,20 +1506,6 @@ func makeResolvedGlyph(face *basefont.Face, gid uint16) resolvedGlyph {
 		rg.hasColor = face.HasColorTable()
 	}
 	return rg
-}
-
-// makeFontNonASCIIEntry 将缓存字形记录打包为非ASCII无锁槽条目
-// 入参: r 目标Unicode码点, rg 已计算的字形缓存记录
-// 返回: *fontNonASCIIEntry 不可变非ASCII缓存条目指针
-func makeFontNonASCIIEntry(r rune, rg resolvedGlyph) *fontNonASCIIEntry {
-	return &fontNonASCIIEntry{
-		r:        r,
-		face:     rg.face,
-		gid:      rg.gid,
-		adv1000:  rg.adv1000,
-		isMark:   rg.isMark,
-		hasColor: rg.hasColor,
-	}
 }
 
 // NewFontCache 使用指定FontOptions创建可跨多次打开、渲染与元文件展开复用的共享字体缓存句柄
@@ -1303,7 +1579,9 @@ func newFontCatalogWithOptions(opts FontOptions, warn WarningFunc) *fontCatalog 
 		dirResolver:       dirRes,
 		resolver:          sysRes,
 		embedded:          make(map[fontStyleKey]*basefont.Face),
-		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
+		parsedByHash:      make(map[fontBlobKey][]fontBlobEntry),
+		faceSlotIndex:     make(map[*basefont.Face]uint16),
+		glyphFontCache:    make(map[sceneGlyphFontKey]*SceneGlyphFont),
 		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),
 		runeCache:         make(map[fontRuneKey]resolvedGlyph),
 		styleBuckets:      make(map[fontStyleKey]*fontStyleBucket),
@@ -3219,37 +3497,11 @@ func isSFNTHeader(data []byte) bool {
 	return len(data) >= 4 && data[0] == 1 && data[1] == 0 && data[2] >= 4 && data[3] >= 1 && data[3] <= 4
 }
 
-// resolveEOTStreamLimit 根据容器限额解析EOT内嵌MTX解压流字节上限（0采用默认64MiB，负值不限）
-// 入参: limits 容器资源上限
-// 返回: int64 生效MTX解压流字节上限
-func resolveEOTStreamLimit(limits ContainerLimits) int64 {
-	if limits.MaxPartBytes < 0 || limits.MaxTotalBytes < 0 {
-		return -1
-	}
-	if limits.MaxPartBytes > 0 {
-		return limits.MaxPartBytes
-	}
-	if limits.MaxTotalBytes > 0 {
-		return limits.MaxTotalBytes
-	}
-	return 0
-}
-
-// resolveColorGlyphMaxLayersFromContainer 根据容器限额解析COLR v1最大展开图层数（0采用默认2048，负值不限）
-// 入参: limits 容器资源上限
-// 返回: int 生效COLR v1最大图层数
-func resolveColorGlyphMaxLayersFromContainer(limits ContainerLimits) int {
-	if limits.MaxDepth < 0 || limits.MaxPartBytes < 0 || limits.MaxTotalBytes < 0 {
-		return -1
-	}
-	return 0
-}
-
-// extractEOTFontData 按W3C EOT规范及指定流上限解包PowerPoint内嵌.fntdata，支持XOR混淆与MicroType Express(MTX/LZCOMP)解压
-// 入参: data EOT容器原始字节, maxStreamBytes MTX解压流字节上限（0默认64MiB，负值不限）
+// extractEOTFontData 按W3C EOT规范解包PowerPoint内嵌.fntdata，支持XOR混淆与MicroType Express(MTX/LZCOMP)解压
+// 入参: data EOT容器原始字节
 // 返回: []byte 提取出的SFNT字体字节, bool 是否解包成功
-func extractEOTFontData(data []byte, maxStreamBytes int64) ([]byte, bool) {
-	out, err := basefont.DecodeEOTWithLimit(data, maxStreamBytes)
+func extractEOTFontData(data []byte) ([]byte, bool) {
+	out, err := basefont.DecodeEOT(data)
 	if err != nil || !isSFNTHeader(out) {
 		return nil, false
 	}
@@ -3622,26 +3874,27 @@ func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.
 			}
 			useFg[i] = st.UseForeground
 		}
-		sp := &ScenePaint{
+		ext := &ScenePaintExtra{
 			Spread: colrExtendToSpread(cl.Extend),
 			Stops:  stops,
 		}
+		sp := &ScenePaint{Extra: ext}
 		switch cl.PaintKind {
 		case basefont.ColorPaintLinearGradient:
 			sp.Kind = ScenePaintLinear
-			sp.Start = gfxgo.Pt(cl.X0, cl.Y0)
-			sp.End = gfxgo.Pt(cl.X1, cl.Y1)
+			ext.Start = gfxgo.Pt(cl.X0, cl.Y0)
+			ext.End = gfxgo.Pt(cl.X1, cl.Y1)
 		case basefont.ColorPaintRadialGradient:
 			sp.Kind = ScenePaintRadial
-			sp.Start = gfxgo.Pt(cl.X0, cl.Y0)
-			sp.End = gfxgo.Pt(cl.X1, cl.Y1)
-			sp.StartRadius = cl.R0
-			sp.Radius = cl.R1
+			ext.Start = gfxgo.Pt(cl.X0, cl.Y0)
+			ext.End = gfxgo.Pt(cl.X1, cl.Y1)
+			ext.StartRadius = cl.R0
+			ext.Radius = cl.R1
 		case basefont.ColorPaintSweepGradient:
 			sp.Kind = ScenePaintSweep
-			sp.Start = gfxgo.Pt(cl.X0, cl.Y0)
-			sp.StartAngle = cl.StartAngle
-			sp.EndAngle = cl.EndAngle
+			ext.Start = gfxgo.Pt(cl.X0, cl.Y0)
+			ext.StartAngle = cl.StartAngle
+			ext.EndAngle = cl.EndAngle
 		}
 		layer.Paint = sp
 		layer.StopUseForeground = useFg
@@ -5120,6 +5373,111 @@ func classifyBasicOpenTypeScriptFast(r rune) string {
 	return classifyBasicOpenTypeScript(r)
 }
 
+// loadPacked 从样式桶按ASCII或BMP 256-rune懒分页原子读取无指针打包字形值
+// 入参: r 目标Unicode码点
+// 返回: uint64 打包字形值（未命中或非BMP码点返回0）
+func (b *fontStyleBucket) loadPacked(r rune) uint64 {
+	if b == nil || r < 0 || r > 0xFFFF {
+		return 0
+	}
+	if r < 128 {
+		return b.ascii[r].Load()
+	}
+	if pg := b.bmpPages[r>>8].Load(); pg != nil {
+		return pg.slots[r&0xFF].Load()
+	}
+	return 0
+}
+
+// storePacked 向样式桶ASCII数组或按需懒分配的BMP 256-rune noscan页写入无指针打包字形值
+// 入参: r 目标Unicode码点, packed 打包字形值
+func (b *fontStyleBucket) storePacked(r rune, packed uint64) {
+	if b == nil || packed == 0 || r < 0 || r > 0xFFFF {
+		return
+	}
+	if r < 128 {
+		b.ascii[r].Store(packed)
+		return
+	}
+	pageIdx := r >> 8
+	pg := b.bmpPages[pageIdx].Load()
+	if pg == nil {
+		next := new(fontBMPPage)
+		if b.bmpPages[pageIdx].CompareAndSwap(nil, next) {
+			pg = next
+		} else {
+			pg = b.bmpPages[pageIdx].Load()
+		}
+	}
+	pg.slots[r&0xFF].Store(packed)
+}
+
+// internSceneGlyphFont 在字体目录内按(face, family, weight)并发安全共享只读SceneGlyphFont实例
+// 入参: face 底层字体面指针（可为nil）, family 目标字体族名, weight 请求字重
+// 返回: *SceneGlyphFont 共享只读字体引用对象
+func (c *fontCatalog) internSceneGlyphFont(face *basefont.Face, family string, weight int) *SceneGlyphFont {
+	if c == nil {
+		return makeSceneGlyphFont(face, family, weight)
+	}
+	key := sceneGlyphFontKey{face: face, family: family, weight: weight}
+	if face != nil && face.Info.Family != "" {
+		key.family = ""
+	}
+	c.mu.RLock()
+	if gf, ok := c.glyphFontCache[key]; ok {
+		c.mu.RUnlock()
+		return gf
+	}
+	c.mu.RUnlock()
+	gf := makeSceneGlyphFont(face, family, weight)
+	c.mu.Lock()
+	if c.glyphFontCache == nil {
+		c.glyphFontCache = make(map[sceneGlyphFontKey]*SceneGlyphFont, 16)
+	}
+	if existing, ok := c.glyphFontCache[key]; ok {
+		c.mu.Unlock()
+		return existing
+	}
+	evictMapBatch(c.glyphFontCache, fontCatalogMaxStyleEntries)
+	c.glyphFontCache[key] = gf
+	c.mu.Unlock()
+	return gf
+}
+
+// registerFaceSlotLocked 在持有c.mu写锁前提下为字体面登记无锁槽索引与预计算OT标志
+// 入参: face 目标字体面指针
+// 返回: uint16 1基槽索引（face为nil或超4095时返回0）, uint16 预计算字面位掩码
+func (c *fontCatalog) registerFaceSlotLocked(face *basefont.Face) (uint16, uint16) {
+	if face == nil {
+		return 0, 0
+	}
+	if c.faceSlotIndex != nil {
+		if idx, ok := c.faceSlotIndex[face]; ok {
+			if cur := c.faceSlots.Load(); cur != nil && int(idx) <= len(*cur) {
+				return idx, (*cur)[idx-1].flags
+			}
+		}
+	}
+	var cur []fontFaceSlot
+	if p := c.faceSlots.Load(); p != nil {
+		cur = *p
+	}
+	if len(cur) >= packedGlyphMaxFaceIdx {
+		return 0, 0
+	}
+	fl := computeFaceDefaultOTFlags(face)
+	next := make([]fontFaceSlot, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = fontFaceSlot{face: face, flags: fl}
+	idx := uint16(len(next))
+	if c.faceSlotIndex == nil {
+		c.faceSlotIndex = make(map[*basefont.Face]uint16, 16)
+	}
+	c.faceSlotIndex[face] = idx
+	c.faceSlots.Store(&next)
+	return idx, fl
+}
+
 // MemoryBytes 估算共享字体缓存句柄当前已缓存字体的去重总字节数，nil或已关闭时安全返回0
 // 返回: int64 已缓存字体字节总量估算值
 func (c *FontCache) MemoryBytes() int64 {
@@ -5157,8 +5515,10 @@ func (c *FontCache) MemoryBytes() int64 {
 		seenBlobs[ref] = struct{}{}
 		total += int64(len(raw))
 	}
-	for _, f := range cat.parsedByHash {
-		addFace(f)
+	for _, list := range cat.parsedByHash {
+		for _, ent := range list {
+			addFace(ent.face)
+		}
 	}
 	for _, ent := range cat.resolveCache {
 		addFace(ent.face)
@@ -5166,19 +5526,9 @@ func (c *FontCache) MemoryBytes() int64 {
 	for _, rg := range cat.runeCache {
 		addFace(rg.face)
 	}
-	for _, bkt := range cat.styleBuckets {
-		if bkt == nil {
-			continue
-		}
-		for i := range bkt.ascii {
-			if rg := bkt.ascii[i].Load(); rg != nil {
-				addFace(rg.face)
-			}
-		}
-		for i := range bkt.nonASCII {
-			if ent := bkt.nonASCII[i].Load(); ent != nil {
-				addFace(ent.face)
-			}
+	if slotsPtr := cat.faceSlots.Load(); slotsPtr != nil {
+		for _, sl := range *slotsPtr {
+			addFace(sl.face)
 		}
 	}
 	for _, f := range cat.varFaceCache {
@@ -5281,7 +5631,9 @@ func (c *FontCache) catalogFor(warn WarningFunc) *fontCatalog {
 		resolver:          cat.resolver,
 		sharedBase:        cat,
 		embedded:          make(map[fontStyleKey]*basefont.Face),
-		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
+		parsedByHash:      make(map[fontBlobKey][]fontBlobEntry),
+		faceSlotIndex:     make(map[*basefont.Face]uint16),
+		glyphFontCache:    make(map[sceneGlyphFontKey]*SceneGlyphFont),
 		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),
 		runeCache:         make(map[fontRuneKey]resolvedGlyph),
 		styleBuckets:      make(map[fontStyleKey]*fontStyleBucket),
@@ -5300,6 +5652,9 @@ func (c *fontCatalog) clearCaches() {
 	c.mu.Lock()
 	c.cacheGen++
 	clear(c.parsedByHash)
+	clear(c.faceSlotIndex)
+	c.faceSlots.Store(nil)
+	clear(c.glyphFontCache)
 	clear(c.resolveCache)
 	clear(c.runeCache)
 	clear(c.styleBuckets)
@@ -5401,7 +5756,9 @@ func (c *fontCatalog) cloneWithSharedCatalog(shared *fontCatalog, warn WarningFu
 		resolver:          shared.resolver,
 		sharedBase:        sharedBase,
 		embedded:          make(map[fontStyleKey]*basefont.Face),
-		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
+		parsedByHash:      make(map[fontBlobKey][]fontBlobEntry),
+		faceSlotIndex:     make(map[*basefont.Face]uint16),
+		glyphFontCache:    make(map[sceneGlyphFontKey]*SceneGlyphFont),
 		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),
 		runeCache:         make(map[fontRuneKey]resolvedGlyph),
 		styleBuckets:      make(map[fontStyleKey]*fontStyleBucket),
@@ -5409,25 +5766,17 @@ func (c *fontCatalog) cloneWithSharedCatalog(shared *fontCatalog, warn WarningFu
 		varFaceCoordCache: make(map[string]*basefont.Face),
 		lineMetricsCache:  make(map[fontLineMetricsKey]fontLineMetricsVal),
 		styleCache:        make(map[fontLineMetricsKey]resolvedFontStyle),
-		maxEOTStreamBytes: shared.maxEOTStreamBytes,
-		maxColorLayers:    shared.maxColorLayers,
 	}
 	if c == nil {
 		return dst
 	}
 	c.mu.RLock()
-	if c.maxEOTStreamBytes != 0 {
-		dst.maxEOTStreamBytes = c.maxEOTStreamBytes
-	}
-	if c.maxColorLayers != 0 {
-		dst.maxColorLayers = c.maxColorLayers
-	}
 	for k, f := range c.embedded {
 		dst.embedded[k] = f
 	}
 	dst.embeddedList = append(dst.embeddedList, c.embeddedList...)
-	for k, f := range c.parsedByHash {
-		dst.parsedByHash[k] = f
+	for k, list := range c.parsedByHash {
+		dst.parsedByHash[k] = append([]fontBlobEntry(nil), list...)
 	}
 	c.mu.RUnlock()
 	return dst
@@ -5442,42 +5791,23 @@ func (c *fontCatalog) cloneWithOptions(opts FontOptions, warn WarningFunc) *font
 		return dst
 	}
 	c.mu.RLock()
-	dst.maxEOTStreamBytes = c.maxEOTStreamBytes
-	dst.maxColorLayers = c.maxColorLayers
 	for k, f := range c.embedded {
 		dst.embedded[k] = f
 	}
 	dst.embeddedList = append(dst.embeddedList, c.embeddedList...)
-	for k, f := range c.parsedByHash {
-		dst.parsedByHash[k] = f
+	for k, list := range c.parsedByHash {
+		dst.parsedByHash[k] = append([]fontBlobEntry(nil), list...)
 	}
 	c.mu.RUnlock()
 	return dst
-}
-
-// applyContainerLimits 将容器级资源限额同步至字体目录的EOT解压与COLR彩色图层上限
-// 入参: limits 容器资源上限
-func (c *fontCatalog) applyContainerLimits(limits ContainerLimits) {
-	if c == nil {
-		return
-	}
-	eotLim := resolveEOTStreamLimit(limits)
-	colrLim := resolveColorGlyphMaxLayersFromContainer(limits)
-	c.mu.Lock()
-	c.maxEOTStreamBytes = eotLim
-	c.maxColorLayers = colrLim
-	c.mu.Unlock()
 }
 
 // registerEmbedded 注册文档内嵌字体，自动识别EOT解包并在提供odttfGUID时执行ECMA-376 ODTTF去混淆
 // 入参: family 字体族名, style 字体样式名, data 字体原始字节, odttfGUID ODTTF去混淆GUID（无混淆时为空）
 // 返回: error 去混淆或字体解析错误
 func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfGUID string) error {
-	c.mu.RLock()
-	eotLim := c.maxEOTStreamBytes
-	c.mu.RUnlock()
 	raw := data
-	if sfnt, ok := extractEOTFontData(raw, eotLim); ok {
+	if sfnt, ok := extractEOTFontData(raw); ok {
 		raw = sfnt
 	} else if odttfGUID != "" {
 		var err error
@@ -5485,7 +5815,7 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 		if err != nil {
 			return err
 		}
-		if sfnt, ok := extractEOTFontData(raw, eotLim); ok {
+		if sfnt, ok := extractEOTFontData(raw); ok {
 			raw = sfnt
 		}
 	}
@@ -5542,6 +5872,7 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 	clear(c.resolveCache)
 	clear(c.runeCache)
 	clear(c.styleBuckets)
+	clear(c.glyphFontCache)
 	clear(c.varFaceCache)
 	clear(c.varFaceCoordCache)
 	clear(c.lineMetricsCache)
@@ -5550,49 +5881,50 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 	return nil
 }
 
-// parseAndCache 按内容SHA-256摘要与TTC索引去重解析字体面并施加有界缓存上限
+// parseAndCache 按全内容128位maphash与独立内容复核凭据去重解析并缓存字体面
 // 入参: data 字体原始字节, faceIndex TTC字体集合索引
 // 返回: *basefont.Face 解析后的字体面, error 解析错误
 func (c *fontCatalog) parseAndCache(data []byte, faceIndex int) (*basefont.Face, error) {
 	if len(data) == 0 {
 		return basefont.Parse(data, faceIndex)
 	}
-	key := fontBlobKey{sum: sha256.Sum256(data), index: faceIndex}
-	return c.parseAndCacheByKey(data, key)
-}
-
-// parseAndCacheByKey 按已计算的内容SHA-256摘要键查表或解析并缓存字体面
-// 入参: data 字体原始字节, key 字体内容哈希键
-// 返回: *basefont.Face 解析后的字体面, error 解析错误
-func (c *fontCatalog) parseAndCacheByKey(data []byte, key fontBlobKey) (*basefont.Face, error) {
 	if c.sharedBase != nil {
-		return c.sharedBase.parseAndCacheByKey(data, key)
+		return c.sharedBase.parseAndCache(data, faceIndex)
 	}
+	hKey := fontBlobKey{hash: hashBlob128(data), index: faceIndex}
 	c.mu.RLock()
 	gen := c.cacheGen
-	if cached, ok := c.parsedByHash[key]; ok {
-		c.mu.RUnlock()
-		return cached, nil
+	if bucket := c.parsedByHash[hKey]; len(bucket) > 0 {
+		for _, ent := range bucket {
+			if blobVerifyMatches(ent.verify, data) {
+				face := ent.face
+				c.mu.RUnlock()
+				return face, nil
+			}
+		}
 	}
 	c.mu.RUnlock()
-	face, err := basefont.Parse(data, key.index)
+	face, err := basefont.Parse(data, faceIndex)
 	if err != nil {
 		return nil, err
 	}
+	verify := makeBlobVerify(data)
 	c.mu.Lock()
 	if c.cacheGen != gen {
 		c.mu.Unlock()
 		return face, nil
 	}
 	if c.parsedByHash == nil {
-		c.parsedByHash = make(map[fontBlobKey]*basefont.Face, 8)
+		c.parsedByHash = make(map[fontBlobKey][]fontBlobEntry, 8)
 	}
-	if cached, ok := c.parsedByHash[key]; ok {
-		c.mu.Unlock()
-		return cached, nil
+	for _, ent := range c.parsedByHash[hKey] {
+		if blobVerifyMatches(ent.verify, data) {
+			c.mu.Unlock()
+			return ent.face, nil
+		}
 	}
 	evictMapBatch(c.parsedByHash, fontCatalogMaxParsedFaces)
-	c.parsedByHash[key] = face
+	c.parsedByHash[hKey] = append(c.parsedByHash[hKey], fontBlobEntry{verify: verify, face: face})
 	c.mu.Unlock()
 	return face, nil
 }
@@ -5875,13 +6207,9 @@ func (c *fontCatalog) resolveGlyphWithWeight(family string, weight int, bold, it
 	}
 	st := c.resolveCachedStyle(family, weight, bold, italic)
 	if st.bucket != nil {
-		if r >= 0 && r < 128 {
-			if p := st.bucket.ascii[r].Load(); p != nil {
-				return p.face, p.gid
-			}
-		} else {
-			if p := st.bucket.nonASCII[fontNonASCIISlot(r)].Load(); p != nil && p.r == r {
-				return p.face, p.gid
+		if packed := st.bucket.loadPacked(r); packed != 0 {
+			if face, gid, ok := unpackFaceFromSlots(c.faceSlots.Load(), packed); ok {
+				return face, gid
 			}
 		}
 	}
@@ -5906,30 +6234,30 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 	key := fontRuneKey{family: norm, weight: effWeight, italic: effItalic, r: r}
 	sKey := fontStyleKey{family: norm, weight: effWeight, italic: effItalic}
 	var gen uint64
-	if r >= 0 && r < 128 {
+	if r >= 0 && r <= 0xFFFF {
 		c.mu.RLock()
 		gen = c.cacheGen
 		bkt := c.styleBuckets[sKey]
 		c.mu.RUnlock()
 		if bkt != nil {
-			if p := bkt.ascii[r].Load(); p != nil {
-				return p.face, p.gid
+			if packed := bkt.loadPacked(r); packed != 0 {
+				if face, gid, ok := unpackFaceFromSlots(c.faceSlots.Load(), packed); ok {
+					return face, gid
+				}
 			}
+		}
+		if r >= 128 {
+			c.mu.RLock()
+			if cached, ok := c.runeCache[key]; ok {
+				c.mu.RUnlock()
+				return cached.face, cached.gid
+			}
+			c.mu.RUnlock()
 		}
 	} else {
 		c.mu.RLock()
 		gen = c.cacheGen
-		bkt := c.styleBuckets[sKey]
-		if bkt != nil {
-			if p := bkt.nonASCII[fontNonASCIISlot(r)].Load(); p != nil && p.r == r {
-				c.mu.RUnlock()
-				return p.face, p.gid
-			}
-		}
 		if cached, ok := c.runeCache[key]; ok {
-			if bkt != nil {
-				bkt.nonASCII[fontNonASCIISlot(r)].Store(makeFontNonASCIIEntry(r, cached))
-			}
 			c.mu.RUnlock()
 			return cached.face, cached.gid
 		}
@@ -6159,25 +6487,39 @@ func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid u
 	c.storeRuneCacheGen(key, face, gid, gen)
 }
 
-// storeRuneCacheGen 按缓存代次校验将码点回退结果写入ASCII/非ASCII无锁分桶与并发安全映射缓存
+// storeRuneCacheGen 按缓存代次校验将码点回退结果打包写入ASCII/BMP无指针noscan分桶与并发安全映射缓存
 // 入参: key 字体样式与码点组合缓存键, face 命中的字体面, gid 对应字形编号, gen 发起解析时的缓存代次
 func (c *fontCatalog) storeRuneCacheGen(key fontRuneKey, face *basefont.Face, gid uint16, gen uint64) {
 	rg := makeResolvedGlyph(face, gid)
 	sKey := fontStyleKey{family: key.family, weight: key.weight, italic: key.italic}
-	if key.r >= 0 && key.r < 128 {
+	isBMP := key.r >= 0 && key.r <= 0xFFFF
+	if isBMP {
 		c.mu.RLock()
 		if c.cacheGen != gen {
 			c.mu.RUnlock()
 			return
 		}
 		bkt := c.styleBuckets[sKey]
-		if bkt != nil {
-			rgCopy := rg
-			bkt.ascii[key.r].Store(&rgCopy)
-			c.mu.RUnlock()
-			return
+		var fidx, fflags uint16
+		haveSlot := face == nil
+		if face != nil && c.faceSlotIndex != nil {
+			if idx, ok := c.faceSlotIndex[face]; ok {
+				if cur := c.faceSlots.Load(); cur != nil && int(idx) <= len(*cur) {
+					fidx = idx
+					fflags = (*cur)[idx-1].flags
+					haveSlot = true
+				}
+			}
 		}
-		c.mu.RUnlock()
+		if bkt != nil && haveSlot {
+			c.mu.RUnlock()
+			if packed := packResolvedGlyph(key.r, fidx, fflags, rg); packed != 0 {
+				bkt.storePacked(key.r, packed)
+				return
+			}
+		} else {
+			c.mu.RUnlock()
+		}
 		c.mu.Lock()
 		if c.cacheGen != gen {
 			c.mu.Unlock()
@@ -6192,39 +6534,15 @@ func (c *fontCatalog) storeRuneCacheGen(key fontRuneKey, face *basefont.Face, gi
 			bkt = &fontStyleBucket{}
 			c.styleBuckets[sKey] = bkt
 		}
-		rgCopy := rg
-		bkt.ascii[key.r].Store(&rgCopy)
+		fidx, fflags = c.registerFaceSlotLocked(face)
 		c.mu.Unlock()
-		return
-	}
-	ent := makeFontNonASCIIEntry(key.r, rg)
-	slot := fontNonASCIISlot(key.r)
-	c.mu.RLock()
-	if c.cacheGen != gen {
-		c.mu.RUnlock()
-		return
-	}
-	bkt := c.styleBuckets[sKey]
-	if bkt != nil {
-		bkt.nonASCII[slot].Store(ent)
-		if _, exists := c.runeCache[key]; exists {
-			c.mu.RUnlock()
+		if packed := packResolvedGlyph(key.r, fidx, fflags, rg); packed != 0 {
+			bkt.storePacked(key.r, packed)
 			return
 		}
 	}
-	c.mu.RUnlock()
 	c.mu.Lock()
 	if c.cacheGen == gen {
-		if c.styleBuckets == nil {
-			c.styleBuckets = make(map[fontStyleKey]*fontStyleBucket, 16)
-		}
-		bkt = c.styleBuckets[sKey]
-		if bkt == nil {
-			c.evictStyleBucketsLocked()
-			bkt = &fontStyleBucket{}
-			c.styleBuckets[sKey] = bkt
-		}
-		bkt.nonASCII[slot].Store(ent)
 		evictMapBatch(c.runeCache, fontCatalogMaxRuneEntries)
 		c.runeCache[key] = rg
 	}
@@ -6413,27 +6731,28 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		needRuneLock := false
 		needSlow := false
 		if bkt != nil {
+			slotsPtr := c.faceSlots.Load()
 			for i := range raw {
 				if raw[i].zero || raw[i].isIgnorable {
 					continue
 				}
 				r := raw[i].r
-				if r >= 0 && r < 128 {
-					if p := bkt.ascii[r].Load(); p != nil {
-						raw[i].face = p.face
-						raw[i].gid = p.gid
-						raw[i].cached = true
-					} else {
-						needSlow = true
+				if r >= 0 && r <= 0xFFFF {
+					if packed := bkt.loadPacked(r); packed != 0 {
+						if face, gid, ok := unpackFaceFromSlots(slotsPtr, packed); ok {
+							raw[i].face = face
+							raw[i].gid = gid
+							raw[i].cached = true
+							continue
+						}
 					}
-				} else {
-					if p := bkt.nonASCII[fontNonASCIISlot(r)].Load(); p != nil && p.r == r {
-						raw[i].face = p.face
-						raw[i].gid = p.gid
-						raw[i].cached = true
+					if r < 128 {
+						needSlow = true
 					} else {
 						needRuneLock = true
 					}
+				} else {
+					needRuneLock = true
 				}
 			}
 		} else {
@@ -6454,9 +6773,6 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 						raw[i].face = cached.face
 						raw[i].gid = cached.gid
 						raw[i].cached = true
-						if bkt != nil && (raw[i].r < 0 || raw[i].r >= 128) {
-							bkt.nonASCII[fontNonASCIISlot(raw[i].r)].Store(makeFontNonASCIIEntry(raw[i].r, cached))
-						}
 					} else {
 						needSlow = true
 					}
@@ -6643,8 +6959,17 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 					segScript = "DFLT"
 				}
 				if f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, false, segHasPunct) {
-					fastOK = false
-					break
+					gposHit := false
+					for k := s; k < e; k++ {
+						if f.IsGIDAffectedByGPOSForPlainLang(segScript, lang, raw[k].gid, enableKern, false, segHasPunct) {
+							gposHit = true
+							break
+						}
+					}
+					if gposHit {
+						fastOK = false
+						break
+					}
 				}
 				hasGSUB := f.HasActiveGSUBForLang(segScript, lang, "ccmp", "rlig")
 				if hasLang && !hasGSUB {
@@ -7559,7 +7884,18 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				segHasPunct = true
 			}
 		}
-		if !f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, segHasMark, segHasPunct) {
+		needGPOS := f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, segHasMark, segHasPunct)
+		if needGPOS {
+			gposHit := false
+			for _, si := range seg {
+				if f.IsGIDAffectedByGPOSForPlainLang(segScript, lang, si.gid, enableKern, segHasMark, segHasPunct) {
+					gposHit = true
+					break
+				}
+			}
+			needGPOS = gposHit
+		}
+		if !needGPOS {
 			for _, si := range seg {
 				advEM := f.Advance(si.gid)
 				if needSynBoldFace && si.r != ' ' && si.r != '\t' && !si.isMark && advEM > 0 {
@@ -7568,7 +7904,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				adv := advEM * scale
 				var colorInfo *positionedGlyphColor
 				if hasColor && si.gid != 0 {
-					if layers, ok := f.ColorGlyphWithOptions(si.gid, 0, c.maxColorLayers); ok && len(layers) > 0 {
+					if layers, ok := f.ColorGlyphWithPalette(si.gid, 0); ok && len(layers) > 0 {
 						colorInfo = &positionedGlyphColor{ColorLayers: layers}
 					} else if data, format, metrics, ok := f.ColorGlyphBitmapWithMetrics(si.gid, ppem); ok && len(data) > 0 {
 						colorInfo = &positionedGlyphColor{
@@ -7634,7 +7970,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 			}
 			var colorInfo *positionedGlyphColor
 			if hasColor && si.gid != 0 {
-				if layers, ok := f.ColorGlyphWithOptions(si.gid, 0, c.maxColorLayers); ok && len(layers) > 0 {
+				if layers, ok := f.ColorGlyphWithPalette(si.gid, 0); ok && len(layers) > 0 {
 					colorInfo = &positionedGlyphColor{ColorLayers: layers}
 				} else if data, format, metrics, ok := f.ColorGlyphBitmapWithMetrics(si.gid, ppem); ok && len(data) > 0 {
 					colorInfo = &positionedGlyphColor{
@@ -7861,7 +8197,86 @@ func (c *fontCatalog) measureTextWidthWithOpenType(family string, weight int, bo
 	return c.measureTextWidthWithOpenTypeOpts(family, weight, bold, italic, sizePt, text, ot, "", false)
 }
 
-// measureTextWidthWithOpenTypeOpts 按语言系统locl与显式标点压缩开关计算文本总排版宽度（支持中英混排多字体多脚本零positionedGlyph分配快路径）
+// measurePlainTextWidthFast 极小栈帧无锁纯宽度累加快路，命中预计算无GSUB/GPOS安全标记时零堆分配直算返回
+// 入参: st 已解析样式与无锁快查桶, sizePt 字号pt, text 待测量文本
+// 返回: float64 文本总排版宽度pt, bool 是否完全命中快路
+func (c *fontCatalog) measurePlainTextWidthFast(st resolvedFontStyle, sizePt float64, text string) (float64, bool) {
+	bkt := st.bucket
+	if bkt == nil {
+		return 0, false
+	}
+	slotsPtr := c.faceSlots.Load()
+	if slotsPtr == nil {
+		return 0, false
+	}
+	slots := *slotsPtr
+	effBold := st.effBold
+	effItalic := st.effItalic
+	synBoldEM := fontSyntheticBoldAdvanceRatio * 1000.0
+	var totalEM float64
+	var lastNonSpaceEM float64
+	var lastNonSpaceFaceIdx int
+	hasNonSpace := false
+	hasNeutral := false
+	hasOtherScript := false
+	for off := 0; off < len(text); {
+		var r rune
+		var packed uint64
+		if b := text[off]; b < 0x80 {
+			r = rune(b)
+			off++
+			packed = bkt.ascii[r].Load()
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+				hasNeutral = true
+			}
+		} else {
+			var sz int
+			r, sz = utf8.DecodeRuneInString(text[off:])
+			off += sz
+			if r > 0xFFFF {
+				return 0, false
+			}
+			pg := bkt.bmpPages[r>>8].Load()
+			if pg == nil {
+				return 0, false
+			}
+			packed = pg.slots[r&0xFF].Load()
+			if !((r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) || (r >= 0xF900 && r <= 0xFAFF)) {
+				hasOtherScript = true
+			}
+		}
+		if packed&packedGlyphPlainOTSafe == 0 {
+			return 0, false
+		}
+		if hasNeutral && hasOtherScript {
+			return 0, false
+		}
+		fidx := int((packed >> packedGlyphFaceShift) & packedGlyphFaceMask)
+		if fidx == 0 || fidx > len(slots) {
+			return 0, false
+		}
+		advEM := float64(math.Float32frombits(uint32(packed >> packedGlyphAdvShift)))
+		if effBold && r != ' ' && r != '\t' && advEM > 0 && slots[fidx-1].flags&faceFlagBold == 0 {
+			advEM += synBoldEM
+		}
+		totalEM += advEM
+		if r != ' ' && r != '\t' {
+			lastNonSpaceEM = totalEM
+			lastNonSpaceFaceIdx = fidx
+			hasNonSpace = true
+		}
+	}
+	scale := sizePt / 1000.0
+	totalW := totalEM * scale
+	if effItalic && hasNonSpace && slots[lastNonSpaceFaceIdx-1].flags&faceFlagItalic == 0 {
+		if rightEdge := lastNonSpaceEM*scale + sizePt*fontSyntheticItalicOverhangRatio; rightEdge > totalW {
+			totalW = rightEdge
+		}
+	}
+	return totalW, true
+}
+
+// measureTextWidthWithOpenTypeOpts 按语言系统locl与显式标点压缩开关计算文本总排版宽度（优先走极小栈帧无锁快路）
 // 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待测量文本, ot Run级OpenType特性（可为nil）, lang BCP47或OpenType语言标签, disablePunctCompress 是否禁用CJK标点压缩
 // 返回: float64 文本总排版宽度pt
 func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int, bold, italic bool, sizePt float64, text string, ot *OpenTypeFeatures, lang string, disablePunctCompress bool) float64 {
@@ -7870,93 +8285,116 @@ func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int
 	}
 	if c != nil && !hasExtraOpenTypeGSUBFeatures(ot) {
 		st := c.resolveCachedStyle(family, weight, bold, italic)
-		fam, norm, effWeight, effBold, effItalic, bkt := st.fam, st.norm, st.effWeight, st.effBold, st.effItalic, st.bucket
-		noExt := c.hasNoExternalSource()
-		type plainWidthItem struct {
-			face    *basefont.Face
-			r       rune
-			gid     uint16
-			adv1000 float64
-			script  string
-			punct   uint8
-			cached  bool
-			hasMeta bool
-		}
-		var itemStack [128]plainWidthItem
-		var items []plainWidthItem
-		if len(text) <= len(itemStack) {
-			items = itemStack[:0]
-		} else {
-			items = make([]plainWidthItem, 0, utf8.RuneCountInString(text))
-		}
-		fastOK := true
-		needRuneLock := false
-		needSlow := false
-		prevPunct := uint8(0)
-		for off := 0; off < len(text); {
-			var r rune
-			var sz int
-			if b := text[off]; b < 0x80 {
-				r = rune(b)
-				sz = 1
-			} else {
-				r, sz = utf8.DecodeRuneInString(text[off:])
+		if lang == "" && (ot == nil || (!(ot.KernThreshold > 0 && sizePt >= ot.KernThreshold) && (ot.ContextualAlts == nil || *ot.ContextualAlts))) {
+			if w, ok := c.measurePlainTextWidthFast(st, sizePt, text); ok {
+				return w
 			}
-			off += sz
-			if r < 0x80 {
-				if r == '\r' || r == '\n' || r == 0 {
-					fastOK = false
-					break
-				}
-				prevPunct = 0
-				it := plainWidthItem{r: r}
-				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-					it.script = "latn"
-				}
-				if bkt != nil {
-					if p := bkt.ascii[r].Load(); p != nil {
-						if p.face == nil || p.gid == 0 || p.hasColor || p.isMark {
+		}
+		if w, ok := c.measureTextWidthWithOpenTypeSlow(st, sizePt, text, ot, lang, disablePunctCompress); ok {
+			return w
+		}
+	}
+	_, totalW := c.measureRunesWithOpenTypeOpts(family, weight, bold, italic, sizePt, text, false, ot, lang, disablePunctCompress)
+	return totalW
+}
+
+// measureTextWidthWithOpenTypeSlow 处理冷启动填桶、带语言/Kern/标点压缩与精确单GID GSUB/GPOS覆盖过滤的宽度计算路径
+// 入参: st 已解析样式与无锁快查桶, sizePt 字号pt, text 待测量文本, ot Run级OpenType特性, lang 语言标签, disablePunctCompress 是否禁用CJK标点压缩
+// 返回: float64 文本总排版宽度pt, bool 是否在纯宽度管线内完成
+func (c *fontCatalog) measureTextWidthWithOpenTypeSlow(st resolvedFontStyle, sizePt float64, text string, ot *OpenTypeFeatures, lang string, disablePunctCompress bool) (float64, bool) {
+	fam, norm, effWeight, effBold, effItalic, bkt := st.fam, st.norm, st.effWeight, st.effBold, st.effItalic, st.bucket
+	noExt := c.hasNoExternalSource()
+	slotsPtr := c.faceSlots.Load()
+	type plainWidthItem struct {
+		face    *basefont.Face
+		r       rune
+		gid     uint16
+		adv1000 float64
+		script  string
+		punct   uint8
+		cached  bool
+		hasMeta bool
+	}
+	var itemStack [128]plainWidthItem
+	var items []plainWidthItem
+	if len(text) <= len(itemStack) {
+		items = itemStack[:0]
+	} else {
+		items = make([]plainWidthItem, 0, utf8.RuneCountInString(text))
+	}
+	fastOK := true
+	needRuneLock := false
+	needSlow := false
+	prevPunct := uint8(0)
+	for off := 0; off < len(text); {
+		var r rune
+		var sz int
+		if b := text[off]; b < 0x80 {
+			r = rune(b)
+			sz = 1
+		} else {
+			r, sz = utf8.DecodeRuneInString(text[off:])
+		}
+		off += sz
+		if r < 0x80 {
+			if r == '\r' || r == '\n' || r == 0 {
+				fastOK = false
+				break
+			}
+			prevPunct = 0
+			it := plainWidthItem{r: r}
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				it.script = "latn"
+			}
+			if bkt != nil {
+				if packed := bkt.ascii[r].Load(); packed != 0 {
+					if face, gid, ok := unpackFaceFromSlots(slotsPtr, packed); ok {
+						if face == nil || gid == 0 || packed&(packedGlyphHasColor|packedGlyphIsMark) != 0 {
 							fastOK = false
 							break
 						}
-						it.face = p.face
-						it.gid = p.gid
-						it.adv1000 = p.adv1000
+						it.face = face
+						it.gid = gid
+						it.adv1000 = float64(math.Float32frombits(uint32(packed >> packedGlyphAdvShift)))
 						it.cached = true
 						it.hasMeta = true
 					} else {
 						needSlow = true
 					}
 				} else {
-					needRuneLock = true
+					needSlow = true
 				}
-				items = append(items, it)
-				continue
+			} else {
+				needRuneLock = true
 			}
-			if r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || isVariationSelectorRune(r) || isEmojiRegionalIndicator(r) || isEmojiRune(r) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || isCombiningMarkRune(r) {
-				fastOK = false
-				break
-			}
-			if r >= 0x0590 && classifyComplexOpenTypeScript(r) != "" {
-				fastOK = false
-				break
-			}
-			curPunct := cjkPunctCompressionKind(r)
-			if !disablePunctCompress && prevPunct != 0 && curPunct != 0 {
-				fastOK = false
-				break
-			}
-			prevPunct = curPunct
-			it := plainWidthItem{r: r, script: classifyBasicOpenTypeScript(r), punct: curPunct}
-			if bkt != nil {
-				if p := bkt.nonASCII[fontNonASCIISlot(r)].Load(); p != nil && p.r == r {
-					if p.face == nil || p.gid == 0 || p.hasColor || p.isMark {
+			items = append(items, it)
+			continue
+		}
+		if r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || isVariationSelectorRune(r) || isEmojiRegionalIndicator(r) || isEmojiRune(r) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || isCombiningMarkRune(r) {
+			fastOK = false
+			break
+		}
+		if r >= 0x0590 && classifyComplexOpenTypeScript(r) != "" {
+			fastOK = false
+			break
+		}
+		curPunct := cjkPunctCompressionKind(r)
+		if !disablePunctCompress && prevPunct != 0 && curPunct != 0 {
+			fastOK = false
+			break
+		}
+		prevPunct = curPunct
+		it := plainWidthItem{r: r, script: classifyBasicOpenTypeScript(r), punct: curPunct}
+		if bkt != nil && r <= 0xFFFF {
+			if packed := bkt.loadPacked(r); packed != 0 {
+				if face, gid, ok := unpackFaceFromSlots(slotsPtr, packed); ok {
+					if face == nil || gid == 0 || packed&(packedGlyphHasColor|packedGlyphIsMark) != 0 {
 						fastOK = false
 						break
 					}
-					it.face = p.face
-					it.gid = p.gid
-					it.adv1000 = p.adv1000
+					it.face = face
+					it.gid = gid
+					it.adv1000 = float64(math.Float32frombits(uint32(packed >> packedGlyphAdvShift)))
 					it.cached = true
 					it.hasMeta = true
 				} else {
@@ -7965,297 +8403,313 @@ func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int
 			} else {
 				needRuneLock = true
 			}
-			items = append(items, it)
+		} else {
+			needRuneLock = true
 		}
-		if fastOK && len(items) > 0 {
-			emptyEmbedded := false
-			if needRuneLock || (noExt && needSlow) {
-				baseKey := fontRuneKey{family: norm, weight: effWeight, italic: effItalic}
-				c.mu.RLock()
-				emptyEmbedded = noExt && len(c.embeddedList) == 0
-				if !emptyEmbedded && needRuneLock {
-					for i := range items {
-						if items[i].cached {
-							continue
-						}
-						baseKey.r = items[i].r
-						if cached, ok := c.runeCache[baseKey]; ok {
-							items[i].face = cached.face
-							items[i].gid = cached.gid
-							items[i].adv1000 = cached.adv1000
-							items[i].cached = true
-							items[i].hasMeta = true
-							if bkt != nil && (items[i].r < 0 || items[i].r >= 128) {
-								bkt.nonASCII[fontNonASCIISlot(items[i].r)].Store(makeFontNonASCIIEntry(items[i].r, cached))
-							}
-							if cached.face == nil || cached.gid == 0 || cached.hasColor || cached.isMark {
-								fastOK = false
-								break
-							}
-						} else {
-							needSlow = true
-						}
-					}
-				}
-				c.mu.RUnlock()
-			}
-			if emptyEmbedded {
-				fastOK = false
-			} else if fastOK && needSlow {
-				for i := range items {
-					if items[i].cached {
-						continue
-					}
-					items[i].face, items[i].gid = c.resolveGlyphNormalized(fam, norm, effWeight, effBold, effItalic, items[i].r)
-				}
-			}
-		}
-		if fastOK && len(items) > 0 && needSlow {
+		items = append(items, it)
+	}
+	if !fastOK || len(items) == 0 {
+		return 0, false
+	}
+	emptyEmbedded := false
+	if needRuneLock || (noExt && needSlow) {
+		baseKey := fontRuneKey{family: norm, weight: effWeight, italic: effItalic}
+		c.mu.RLock()
+		emptyEmbedded = noExt && len(c.embeddedList) == 0
+		if !emptyEmbedded && needRuneLock {
 			for i := range items {
-				if items[i].hasMeta {
+				if items[i].cached {
 					continue
 				}
-				f := items[i].face
-				if f == nil || items[i].gid == 0 || f.HasColorTable() || f.IsMarkGlyph(items[i].gid) {
-					fastOK = false
-					break
-				}
-				items[i].adv1000 = f.Advance(items[i].gid)
-				items[i].hasMeta = true
-			}
-		}
-		if fastOK && len(items) > 0 {
-			scale := sizePt / 1000.0
-			enableKern := ot != nil && ot.KernThreshold > 0 && sizePt >= ot.KernThreshold
-			hasLang := strings.TrimSpace(lang) != ""
-			caltAllowed := ot == nil || ot.ContextualAlts == nil || *ot.ContextualAlts
-			synBoldEM := fontSyntheticBoldAdvanceRatio * 1000.0
-			totalW := 0.0
-			lastNonSpaceEnd := 0.0
-			var lastNonSpaceFace *basefont.Face
-			hasNonSpace := false
-			var gidStack [128]uint16
-			var gsubStack [128]basefont.ShapedGlyph
-			var advStack [128]float64
-			var compStack [128]int
-			var posStack [128]basefont.GlyphPos
-			for s := 0; s < len(items); {
-				f := items[s].face
-				firstBasic := items[s].script
-				segHasPunct := !disablePunctCompress && items[s].punct != 0
-				e := s + 1
-				for e < len(items) && items[e].face == f {
-					nb := items[e].script
-					if firstBasic != "" && nb != "" && nb != firstBasic {
+				baseKey.r = items[i].r
+				if cached, ok := c.runeCache[baseKey]; ok {
+					items[i].face = cached.face
+					items[i].gid = cached.gid
+					items[i].adv1000 = cached.adv1000
+					items[i].cached = true
+					items[i].hasMeta = true
+					if cached.face == nil || cached.gid == 0 || cached.hasColor || cached.isMark {
+						fastOK = false
 						break
 					}
-					if firstBasic == "" && nb != "" {
-						firstBasic = nb
-					}
-					if !disablePunctCompress && !segHasPunct && items[e].punct != 0 {
-						segHasPunct = true
-					}
-					e++
-				}
-				segScript := firstBasic
-				if segScript == "" {
-					segScript = "DFLT"
-				}
-				needSynBold := effBold && !f.Info.Bold && basefont.EffectiveWeight(f.Info.Weight, f.Info.Bold) < 600
-				needGSUB := f.HasActiveGSUBForLang(segScript, lang, "ccmp", "rlig")
-				if hasLang && !needGSUB {
-					needGSUB = f.HasActiveGSUBForLang(segScript, lang, "locl")
-				}
-				enableCalt := caltAllowed && (segScript == "latn" || segScript == "cyrl" || segScript == "grek")
-				if enableCalt && !needGSUB {
-					needGSUB = f.HasActiveGSUBForLang(segScript, lang, "calt")
-				}
-				needGPOS := f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, false, segHasPunct)
-				if needGSUB {
-					segLen := e - s
-					var segGIDs []uint16
-					if segLen <= len(gidStack) {
-						segGIDs = gidStack[:segLen]
-					} else {
-						segGIDs = make([]uint16, segLen)
-					}
-					for k := 0; k < segLen; k++ {
-						segGIDs[k] = items[s+k].gid
-					}
-					var featBuf [4]string
-					feats := featBuf[:0]
-					if hasLang {
-						feats = append(feats, "locl")
-					}
-					feats = append(feats, "ccmp", "rlig")
-					if enableCalt {
-						feats = append(feats, "calt")
-					}
-					if !f.IsAnyGIDAffectedByGSUBForLang(segScript, lang, segGIDs, feats...) {
-						needGSUB = false
-					}
-				}
-				if !needGSUB && !needGPOS {
-					for k := s; k < e; k++ {
-						it := items[k]
-						advEM := it.adv1000
-						if needSynBold && it.r != ' ' && it.r != '\t' && advEM > 0 {
-							advEM += synBoldEM
-						}
-						totalW += advEM * scale
-						if it.r != ' ' && it.r != '\t' {
-							lastNonSpaceEnd = totalW
-							lastNonSpaceFace = f
-							hasNonSpace = true
-						}
-					}
-					s = e
-					continue
-				}
-				segLen := e - s
-				var segGIDs []uint16
-				if segLen <= len(gidStack) {
-					segGIDs = gidStack[:segLen]
 				} else {
-					segGIDs = make([]uint16, segLen)
-				}
-				for k := 0; k < segLen; k++ {
-					segGIDs[k] = items[s+k].gid
-				}
-				var shapedOut []basefont.ShapedGlyph
-				outLen := segLen
-				if needGSUB {
-					var featBuf [4]string
-					feats := featBuf[:0]
-					if hasLang {
-						feats = append(feats, "locl")
-					}
-					feats = append(feats, "ccmp", "rlig")
-					if enableCalt {
-						feats = append(feats, "calt")
-					}
-					shapedOut = f.ApplyGSUBFeaturesForLangInto(gsubStack[:0], segScript, lang, segGIDs, feats...)
-					outLen = len(shapedOut)
-					if !needGPOS {
-						for _, sg := range shapedOut {
-							if sg.GID != 0 && f.IsMarkGlyph(sg.GID) {
-								needGPOS = f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, true, segHasPunct)
-								break
-							}
-						}
-					}
-				}
-				if !needGPOS {
-					for _, sg := range shapedOut {
-						srcIdx := sg.SourceIndex
-						if srcIdx < 0 {
-							srcIdx = 0
-						} else if srcIdx >= segLen {
-							srcIdx = segLen - 1
-						}
-						r := items[s+srcIdx].r
-						isMk := sg.GID != 0 && f.IsMarkGlyph(sg.GID)
-						advEM := f.Advance(sg.GID)
-						if needSynBold && r != ' ' && r != '\t' && !isMk && advEM > 0 {
-							advEM += synBoldEM
-						}
-						totalW += advEM * scale
-						if !isMk && r != ' ' && r != '\t' {
-							lastNonSpaceEnd = totalW
-							lastNonSpaceFace = f
-							hasNonSpace = true
-						}
-					}
-					s = e
-					continue
-				}
-				var gposGIDs []uint16
-				var origAdvs []float64
-				var compIdxs []int
-				if outLen <= len(gidStack) {
-					gposGIDs = gidStack[:outLen]
-					origAdvs = advStack[:outLen]
-					compIdxs = compStack[:outLen]
-				} else {
-					gposGIDs = make([]uint16, outLen)
-					origAdvs = make([]float64, outLen)
-					compIdxs = make([]int, outLen)
-				}
-				if needGSUB {
-					for k, sg := range shapedOut {
-						srcIdx := sg.SourceIndex
-						if srcIdx < 0 {
-							srcIdx = 0
-						} else if srcIdx >= segLen {
-							srcIdx = segLen - 1
-						}
-						r := items[s+srcIdx].r
-						isMk := sg.GID != 0 && f.IsMarkGlyph(sg.GID)
-						gposGIDs[k] = sg.GID
-						compIdxs[k] = sg.CompIndex
-						advEM := f.Advance(sg.GID)
-						if needSynBold && r != ' ' && r != '\t' && !isMk && advEM > 0 {
-							advEM += synBoldEM
-						}
-						origAdvs[k] = advEM
-					}
-				} else {
-					for k := 0; k < segLen; k++ {
-						it := items[s+k]
-						gposGIDs[k] = it.gid
-						compIdxs[k] = -1
-						advEM := it.adv1000
-						if needSynBold && it.r != ' ' && it.r != '\t' && advEM > 0 {
-							advEM += synBoldEM
-						}
-						origAdvs[k] = advEM
-					}
-				}
-				var posList []basefont.GlyphPos
-				if disablePunctCompress {
-					posList = f.ApplyGPOSWithDirForLangInto(posStack[:0], segScript, lang, gposGIDs, origAdvs, compIdxs, enableKern, false)
-				} else {
-					posList = f.ApplyGPOSWithDirForLangInto(posStack[:0], segScript, lang, gposGIDs, origAdvs, compIdxs, enableKern, false, "chws")
-				}
-				for k := 0; k < outLen; k++ {
-					gp := posList[k]
-					adv := (origAdvs[k] + gp.XAdvance) * scale
-					if gp.Attached {
-						adv = 0
-					}
-					var r rune
-					var isMk bool
-					if needGSUB {
-						srcIdx := shapedOut[k].SourceIndex
-						if srcIdx < 0 {
-							srcIdx = 0
-						} else if srcIdx >= segLen {
-							srcIdx = segLen - 1
-						}
-						r = items[s+srcIdx].r
-						isMk = shapedOut[k].GID != 0 && f.IsMarkGlyph(shapedOut[k].GID)
-					} else {
-						r = items[s+k].r
-					}
-					if !isMk && r != ' ' && r != '\t' {
-						lastNonSpaceEnd = totalW + gp.XOffset*scale + adv
-						lastNonSpaceFace = f
-						hasNonSpace = true
-					}
-					totalW += adv
-				}
-				s = e
-			}
-			if effItalic && hasNonSpace && (lastNonSpaceFace == nil || !lastNonSpaceFace.Info.Italic) {
-				if rightEdge := lastNonSpaceEnd + sizePt*fontSyntheticItalicOverhangRatio; rightEdge > totalW {
-					totalW = rightEdge
+					needSlow = true
 				}
 			}
-			return totalW
+		}
+		c.mu.RUnlock()
+	}
+	if emptyEmbedded || !fastOK {
+		return 0, false
+	}
+	if needSlow {
+		for i := range items {
+			if items[i].cached {
+				continue
+			}
+			items[i].face, items[i].gid = c.resolveGlyphNormalized(fam, norm, effWeight, effBold, effItalic, items[i].r)
+		}
+		for i := range items {
+			if items[i].hasMeta {
+				continue
+			}
+			f := items[i].face
+			if f == nil || items[i].gid == 0 || f.HasColorTable() || f.IsMarkGlyph(items[i].gid) {
+				return 0, false
+			}
+			items[i].adv1000 = f.Advance(items[i].gid)
+			items[i].hasMeta = true
 		}
 	}
-	_, totalW := c.measureRunesWithOpenTypeOpts(family, weight, bold, italic, sizePt, text, false, ot, lang, disablePunctCompress)
-	return totalW
+	scale := sizePt / 1000.0
+	enableKern := ot != nil && ot.KernThreshold > 0 && sizePt >= ot.KernThreshold
+	hasLang := strings.TrimSpace(lang) != ""
+	caltAllowed := ot == nil || ot.ContextualAlts == nil || *ot.ContextualAlts
+	synBoldEM := fontSyntheticBoldAdvanceRatio * 1000.0
+	totalW := 0.0
+	lastNonSpaceEnd := 0.0
+	var lastNonSpaceFace *basefont.Face
+	hasNonSpace := false
+	var gidStack [128]uint16
+	var gsubStack [128]basefont.ShapedGlyph
+	var advStack [128]float64
+	var compStack [128]int
+	var posStack [128]basefont.GlyphPos
+	for s := 0; s < len(items); {
+		f := items[s].face
+		firstBasic := items[s].script
+		segHasPunct := !disablePunctCompress && items[s].punct != 0
+		e := s + 1
+		for e < len(items) && items[e].face == f {
+			nb := items[e].script
+			if firstBasic != "" && nb != "" && nb != firstBasic {
+				break
+			}
+			if firstBasic == "" && nb != "" {
+				firstBasic = nb
+			}
+			if !disablePunctCompress && !segHasPunct && items[e].punct != 0 {
+				segHasPunct = true
+			}
+			e++
+		}
+		segScript := firstBasic
+		if segScript == "" {
+			segScript = "DFLT"
+		}
+		needSynBold := effBold && !f.Info.Bold && basefont.EffectiveWeight(f.Info.Weight, f.Info.Bold) < 600
+		needGSUB := f.HasActiveGSUBForLang(segScript, lang, "ccmp", "rlig")
+		if hasLang && !needGSUB {
+			needGSUB = f.HasActiveGSUBForLang(segScript, lang, "locl")
+		}
+		enableCalt := caltAllowed && (segScript == "latn" || segScript == "cyrl" || segScript == "grek")
+		if enableCalt && !needGSUB {
+			needGSUB = f.HasActiveGSUBForLang(segScript, lang, "calt")
+		}
+		needGPOS := f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, false, segHasPunct)
+		if needGSUB {
+			segLen := e - s
+			var segGIDs []uint16
+			if segLen <= len(gidStack) {
+				segGIDs = gidStack[:segLen]
+			} else {
+				segGIDs = make([]uint16, segLen)
+			}
+			for k := 0; k < segLen; k++ {
+				segGIDs[k] = items[s+k].gid
+			}
+			var featBuf [4]string
+			feats := featBuf[:0]
+			if hasLang {
+				feats = append(feats, "locl")
+			}
+			feats = append(feats, "ccmp", "rlig")
+			if enableCalt {
+				feats = append(feats, "calt")
+			}
+			if !f.IsAnyGIDAffectedByGSUBForLang(segScript, lang, segGIDs, feats...) {
+				needGSUB = false
+			}
+		}
+		if !needGSUB && needGPOS {
+			gposHit := false
+			for k := s; k < e; k++ {
+				if f.IsGIDAffectedByGPOSForPlainLang(segScript, lang, items[k].gid, enableKern, false, segHasPunct) {
+					gposHit = true
+					break
+				}
+			}
+			needGPOS = gposHit
+		}
+		if !needGSUB && !needGPOS {
+			for k := s; k < e; k++ {
+				it := items[k]
+				advEM := it.adv1000
+				if needSynBold && it.r != ' ' && it.r != '\t' && advEM > 0 {
+					advEM += synBoldEM
+				}
+				totalW += advEM * scale
+				if it.r != ' ' && it.r != '\t' {
+					lastNonSpaceEnd = totalW
+					lastNonSpaceFace = f
+					hasNonSpace = true
+				}
+			}
+			s = e
+			continue
+		}
+		segLen := e - s
+		var segGIDs []uint16
+		if segLen <= len(gidStack) {
+			segGIDs = gidStack[:segLen]
+		} else {
+			segGIDs = make([]uint16, segLen)
+		}
+		for k := 0; k < segLen; k++ {
+			segGIDs[k] = items[s+k].gid
+		}
+		var shapedOut []basefont.ShapedGlyph
+		outLen := segLen
+		if needGSUB {
+			var featBuf [4]string
+			feats := featBuf[:0]
+			if hasLang {
+				feats = append(feats, "locl")
+			}
+			feats = append(feats, "ccmp", "rlig")
+			if enableCalt {
+				feats = append(feats, "calt")
+			}
+			shapedOut = f.ApplyGSUBFeaturesForLangInto(gsubStack[:0], segScript, lang, segGIDs, feats...)
+			outLen = len(shapedOut)
+			segHasMark := false
+			for _, sg := range shapedOut {
+				if sg.GID != 0 && f.IsMarkGlyph(sg.GID) {
+					segHasMark = true
+					break
+				}
+			}
+			if !needGPOS && segHasMark {
+				needGPOS = f.HasActiveGPOSForPlainLang(segScript, lang, enableKern, true, segHasPunct)
+			}
+			if needGPOS {
+				gposHit := false
+				for _, sg := range shapedOut {
+					if f.IsGIDAffectedByGPOSForPlainLang(segScript, lang, sg.GID, enableKern, segHasMark, segHasPunct) {
+						gposHit = true
+						break
+					}
+				}
+				needGPOS = gposHit
+			}
+		}
+		if !needGPOS {
+			for _, sg := range shapedOut {
+				srcIdx := sg.SourceIndex
+				if srcIdx < 0 {
+					srcIdx = 0
+				} else if srcIdx >= segLen {
+					srcIdx = segLen - 1
+				}
+				r := items[s+srcIdx].r
+				isMk := sg.GID != 0 && f.IsMarkGlyph(sg.GID)
+				advEM := f.Advance(sg.GID)
+				if needSynBold && r != ' ' && r != '\t' && !isMk && advEM > 0 {
+					advEM += synBoldEM
+				}
+				totalW += advEM * scale
+				if !isMk && r != ' ' && r != '\t' {
+					lastNonSpaceEnd = totalW
+					lastNonSpaceFace = f
+					hasNonSpace = true
+				}
+			}
+			s = e
+			continue
+		}
+		var gposGIDs []uint16
+		var origAdvs []float64
+		var compIdxs []int
+		if outLen <= len(gidStack) {
+			gposGIDs = gidStack[:outLen]
+			origAdvs = advStack[:outLen]
+			compIdxs = compStack[:outLen]
+		} else {
+			gposGIDs = make([]uint16, outLen)
+			origAdvs = make([]float64, outLen)
+			compIdxs = make([]int, outLen)
+		}
+		if needGSUB {
+			for k, sg := range shapedOut {
+				srcIdx := sg.SourceIndex
+				if srcIdx < 0 {
+					srcIdx = 0
+				} else if srcIdx >= segLen {
+					srcIdx = segLen - 1
+				}
+				r := items[s+srcIdx].r
+				isMk := sg.GID != 0 && f.IsMarkGlyph(sg.GID)
+				gposGIDs[k] = sg.GID
+				compIdxs[k] = sg.CompIndex
+				advEM := f.Advance(sg.GID)
+				if needSynBold && r != ' ' && r != '\t' && !isMk && advEM > 0 {
+					advEM += synBoldEM
+				}
+				origAdvs[k] = advEM
+			}
+		} else {
+			for k := 0; k < segLen; k++ {
+				it := items[s+k]
+				gposGIDs[k] = it.gid
+				compIdxs[k] = -1
+				advEM := it.adv1000
+				if needSynBold && it.r != ' ' && it.r != '\t' && advEM > 0 {
+					advEM += synBoldEM
+				}
+				origAdvs[k] = advEM
+			}
+		}
+		var posList []basefont.GlyphPos
+		if disablePunctCompress {
+			posList = f.ApplyGPOSWithDirForLangInto(posStack[:0], segScript, lang, gposGIDs, origAdvs, compIdxs, enableKern, false)
+		} else {
+			posList = f.ApplyGPOSWithDirForLangInto(posStack[:0], segScript, lang, gposGIDs, origAdvs, compIdxs, enableKern, false, "chws")
+		}
+		for k := 0; k < outLen; k++ {
+			gp := posList[k]
+			adv := (origAdvs[k] + gp.XAdvance) * scale
+			if gp.Attached {
+				adv = 0
+			}
+			var r rune
+			var isMk bool
+			if needGSUB {
+				srcIdx := shapedOut[k].SourceIndex
+				if srcIdx < 0 {
+					srcIdx = 0
+				} else if srcIdx >= segLen {
+					srcIdx = segLen - 1
+				}
+				r = items[s+srcIdx].r
+				isMk = shapedOut[k].GID != 0 && f.IsMarkGlyph(shapedOut[k].GID)
+			} else {
+				r = items[s+k].r
+			}
+			if !isMk && r != ' ' && r != '\t' {
+				lastNonSpaceEnd = totalW + gp.XOffset*scale + adv
+				lastNonSpaceFace = f
+				hasNonSpace = true
+			}
+			totalW += adv
+		}
+		s = e
+	}
+	if effItalic && hasNonSpace && (lastNonSpaceFace == nil || !lastNonSpaceFace.Info.Italic) {
+		if rightEdge := lastNonSpaceEnd + sizePt*fontSyntheticItalicOverhangRatio; rightEdge > totalW {
+			totalW = rightEdge
+		}
+	}
+	return totalW, true
 }
 
 // measureText 计算指定字族、样式与字号下文本字符串的总排版宽度（单位pt）

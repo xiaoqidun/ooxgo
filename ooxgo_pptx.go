@@ -54,9 +54,6 @@ const (
 	pptxDefaultFontSizePt          = 18.0
 	pptxDefaultLineSpacing         = 1.0
 	pptxDefaultTabSizePt           = 72.0
-	pptxMaxGroupDepth              = 64
-	pptxMaxTimingDepth             = 64
-	pptxMaxTimingNodes             = 16384
 	pptxSlideCacheMaxEntries       = 64
 	pptxMasterBgCacheMaxEntries    = 64
 	pptxDecorCacheMaxEntries       = 256
@@ -1716,6 +1713,9 @@ type pptxParsedSlide struct {
 	rootNS           map[string]string
 	theme            *pptxThemeStyle
 	clrMap           map[string]string
+	transSoundPart   string
+	exportMetaMu     sync.Mutex
+	exportMetaLoaded bool
 	modelMu          sync.Mutex
 	slideModel       *Slide
 }
@@ -1790,6 +1790,13 @@ type pptxAutofitMeasureScratch struct {
 	lines      []pptxMeasureLine
 }
 
+// pptxFlight 协调多协程并发加载同一PPTX部件时的SingleFlight去重状态
+type pptxFlight[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
 // pptxProvider 实现documentProvider内部接口并提供PPTX懒加载缓存与渲染场景构建
 type pptxProvider struct {
 	pkg                      *opcPackage
@@ -1797,7 +1804,6 @@ type pptxProvider struct {
 	skipHiddenSlides         bool
 	includeNotesPages        bool
 	showComments             *bool
-	maxPages                 int
 	layoutWorkers            int
 	presPath                 string
 	width                    float64
@@ -1843,6 +1849,11 @@ type pptxProvider struct {
 	layouts                  map[string]*pptxLayout
 	slideCache               map[int]*pptxParsedSlide
 	slideLRU                 []int
+	themeFlights             map[string]*pptxFlight[*pptxThemeStyle]
+	themeOvrFlights          map[string]*pptxFlight[*pptxThemeStyle]
+	masterFlights            map[string]*pptxFlight[*pptxMaster]
+	layoutFlights            map[string]*pptxFlight[*pptxLayout]
+	slideFlights             map[int]*pptxFlight[*pptxParsedSlide]
 	bgCache                  map[pptxMasterBgCacheKey]*pptxCachedBgResult
 	decorCache               map[pptxDecorCacheKey]*pptxResolvedElement
 	notesMasterCached        *SlideNotesMaster
@@ -2038,6 +2049,7 @@ type pptxGroupScaleMap struct {
 	zoomDepth        int
 	renderZoomTarget func(targetSlidePath string, targetSlideID int64) *PageScene
 	srcPkg           *opcPackage
+	shapeAutoFit     map[uint32]pptxShapeConnAnchor
 }
 
 // pptxBaseToken 缓存横排normAutofit迭代所需的预分词词元与1pt基准字体度量
@@ -2058,11 +2070,13 @@ type pptxBaseToken struct {
 	hasKernThreshold bool
 }
 
-// pptxShapeConnAnchor 记录经spAutoFit展开后的形状变换与几何供连接符动态重连端点使用
+// pptxShapeConnAnchor 记录经spAutoFit展开后的形状变换、预折行结果与几何供连接符动态重连及形状渲染复用
 type pptxShapeConnAnchor struct {
-	xf       dmlTransform
-	sp       dmlShapeProps
-	expanded bool
+	xf          dmlTransform
+	sp          dmlShapeProps
+	expanded    bool
+	autoFitDone bool
+	preLayout   pptxCellPreLayout
 }
 
 // pptxBasePara 缓存单段横排normAutofit预分词结果与1pt项目符号度量
@@ -2099,25 +2113,15 @@ type pptxBaseVertPara struct {
 	bulletLinear    bool
 }
 
-// pptxCellPreLayout 保存表格测高阶段已完成折行的结果以供单元格渲染直接复用
+// pptxCellPreLayout 保存测高或AutoFit阶段已完成折行的结果以供文本框与单元格渲染直接复用
 type pptxCellPreLayout struct {
 	valid        bool
 	colW         float64
+	wrap         bool
+	hasWrapFlag  bool
 	spcFirstLast bool
 	lines        []pptxVisualLine
 	totalH       float64
-}
-
-// pptxParseLimits 管理PPTX解析、提取与渲染期间的组嵌套深度与时间轴深度/节点上限及触限诊断告警
-type pptxParseLimits struct {
-	maxGroupDepth  int
-	maxTimingDepth int
-	maxTimingNodes int
-	warn           WarningFunc
-	part           string
-	warnedGroup    bool
-	warnedTimDepth bool
-	warnedTimNodes bool
 }
 
 // pptxAcquireStrictXMLScanner 从全局XMLScanner池借出严格XML语法校验模式扫描器
@@ -2149,81 +2153,6 @@ func pptxEmitWarning(pkg *opcPackage, fonts *fontCatalog, stage, code, part, msg
 	}
 }
 
-// resolvePPTXLimits 根据OPC包ContainerLimits与诊断回调构造PPTX限额控制对象（MaxDepth<0或MaxPartBytes<0时放开对应保护）
-// 入参: pkg OPC文档包（可为nil）, fonts 字体目录（可为nil）, part 关联部件路径
-// 返回: *pptxParseLimits PPTX限额控制对象
-func resolvePPTXLimits(pkg *opcPackage, fonts *fontCatalog, part string) *pptxParseLimits {
-	lim := &pptxParseLimits{
-		maxGroupDepth:  resolveOPCDepthLimit(pkg, pptxMaxGroupDepth),
-		maxTimingDepth: resolveOPCDepthLimit(pkg, pptxMaxTimingDepth),
-		maxTimingNodes: pptxMaxTimingNodes,
-		part:           part,
-	}
-	if pkg != nil && (pkg.maxDepth < 0 || pkg.rawMaxPartBytes < 0) {
-		lim.maxTimingNodes = 0
-	}
-	if pkg != nil && pkg.warning != nil {
-		lim.warn = pkg.warning
-	} else if fonts != nil && fonts.warning != nil {
-		lim.warn = fonts.warning
-	}
-	return lim
-}
-
-// pptxLimitsGroupDepthExceeded 检查PPTX组合嵌套深度是否触及上限并在触限时发出单次去重诊断告警
-// 入参: lim PPTX限额控制对象, depth 当前递归深度, stage 处理阶段名
-// 返回: bool 是否已触及组深度上限
-func pptxLimitsGroupDepthExceeded(lim *pptxParseLimits, depth int, stage string) bool {
-	maxD := pptxMaxGroupDepth
-	if lim != nil {
-		maxD = lim.maxGroupDepth
-	}
-	if maxD <= 0 || depth < maxD {
-		return false
-	}
-	if lim != nil && lim.warn != nil && !lim.warnedGroup {
-		lim.warnedGroup = true
-		lim.warn(Diagnostic{Stage: stage, Code: "pptxGroupDepthLimit", Part: lim.part, Message: fmt.Sprintf("pptx group nesting depth %d reached limit %d", depth, maxD)})
-	}
-	return true
-}
-
-// pptxLimitsTimingDepthExceeded 检查PPTX时间轴嵌套深度是否触及上限并在触限时发出单次去重诊断告警
-// 入参: lim PPTX限额控制对象, depth 当前时间轴嵌套深度
-// 返回: bool 是否已触及时间轴深度上限
-func pptxLimitsTimingDepthExceeded(lim *pptxParseLimits, depth int) bool {
-	maxD := pptxMaxTimingDepth
-	if lim != nil {
-		maxD = lim.maxTimingDepth
-	}
-	if maxD <= 0 || depth < maxD {
-		return false
-	}
-	if lim != nil && lim.warn != nil && !lim.warnedTimDepth {
-		lim.warnedTimDepth = true
-		lim.warn(Diagnostic{Stage: "parse", Code: "pptxTimingDepthLimit", Part: lim.part, Message: fmt.Sprintf("pptx timing nesting depth %d reached limit %d", depth, maxD)})
-	}
-	return true
-}
-
-// pptxLimitsTimingNodesExceeded 检查PPTX时间轴节点总数是否触及上限并在触限时发出单次去重诊断告警
-// 入参: lim PPTX限额控制对象, count 当前累计时间轴节点或动画数
-// 返回: bool 是否已触及时间轴节点上限
-func pptxLimitsTimingNodesExceeded(lim *pptxParseLimits, count int) bool {
-	maxN := pptxMaxTimingNodes
-	if lim != nil {
-		maxN = lim.maxTimingNodes
-	}
-	if maxN <= 0 || count < maxN {
-		return false
-	}
-	if lim != nil && lim.warn != nil && !lim.warnedTimNodes {
-		lim.warnedTimNodes = true
-		lim.warn(Diagnostic{Stage: "parse", Code: "pptxTimingNodeLimit", Part: lim.part, Message: fmt.Sprintf("pptx timing node count %d reached limit %d", count, maxN)})
-	}
-	return true
-}
-
 // newPPTXProvider 基于已打开OPC包创建PPTX文档提供者并解析演示文稿主目录
 // 入参: pkg 已打开的OPC容器包, cfg 阅读器内部配置
 // 返回: documentProvider PPTX文档提供者实例, error 格式不支持或解析错误
@@ -2239,10 +2168,8 @@ func newPPTXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 	skipHidden := cfg != nil && cfg.skipHiddenSlides
 	includeNotes := cfg != nil && cfg.includeNotesPages
 	var showComments *bool
-	maxPages := 0
 	layoutWorkers := 0
 	if cfg != nil {
-		maxPages = cfg.maxPages
 		layoutWorkers = cfg.layoutWorkers
 		if cfg.showComments != nil {
 			v := *cfg.showComments
@@ -2255,7 +2182,6 @@ func newPPTXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 		skipHiddenSlides:  skipHidden,
 		includeNotesPages: includeNotes,
 		showComments:      showComments,
-		maxPages:          maxPages,
 		layoutWorkers:     layoutWorkers,
 		presPath:          presPath,
 		width:             pptxDefaultWidthPt,
@@ -2284,7 +2210,7 @@ func newPPTXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 	return prov, nil
 }
 
-// pptxIsFatalPartErr 判断部件读取错误是否必须上报（严格模式下全部报错，非严格模式下除ErrNotFound外的I/O、CRC与限额错误均上报）
+// pptxIsFatalPartErr 判断部件读取错误是否必须上报（严格模式下全部报错，非严格模式下除ErrNotFound外的I/O与CRC错误均上报）
 // 入参: err 原始读取错误, strict 是否启用严格解析模式
 // 返回: bool 是否必须中断并上报错误
 func pptxIsFatalPartErr(err error, strict bool) bool {
@@ -2559,29 +2485,13 @@ func pptxFindRelBySuffix(pkg *opcPackage, part, exact, suffix string) string {
 	return ""
 }
 
-// pptxScanAlternateContent 按mc:Choice/Fallback单次协商解析AlternateContent（受支持Choice选定后绝不回退重扫Fallback，并限制嵌套深度防DoS与栈溢出）
+// pptxScanAlternateContent 按mc:Choice/Fallback单次协商解析AlternateContent（受支持Choice选定后绝不回退重扫Fallback）
 // 入参: sc 指向AlternateContent起始标签的XML扫描器, parseBranch 解析选定分支内容的回调
 func pptxScanAlternateContent(sc *xmlScanner, parseBranch func(branchSc *xmlScanner) bool) {
-	pptxScanAlternateContentDepth(sc, 0, parseBranch)
-}
-
-// pptxScanAlternateContentDepth 带嵌套深度保护地单次协商解析<mc:AlternateContent>
-// 入参: sc 指向AlternateContent起始标签的XML扫描器, depth 当前嵌套深度, parseBranch 解析选定分支内容的回调
-func pptxScanAlternateContentDepth(sc *xmlScanner, depth int, parseBranch func(branchSc *xmlScanner) bool) {
-	pptxScanAlternateContentDepthWithLimits(sc, depth, parseBranch, nil)
-}
-
-// pptxScanAlternateContentDepthWithLimits 在给定PPTX限额下带嵌套深度保护地单次协商解析<mc:AlternateContent>
-// 入参: sc 指向AlternateContent起始标签的XML扫描器, depth 当前嵌套深度, parseBranch 解析选定分支内容的回调, lim PPTX限额控制对象
-func pptxScanAlternateContentDepthWithLimits(sc *xmlScanner, depth int, parseBranch func(branchSc *xmlScanner) bool, lim *pptxParseLimits) {
 	if sc.kind != xmlStart {
 		return
 	}
-	maxD := pptxMaxGroupDepth
-	if lim != nil {
-		maxD = lim.maxGroupDepth
-	}
-	if parseBranch == nil || pptxLimitsGroupDepthExceeded(lim, depth, "parse") || (maxD > 0 && sc.depth > maxD*2) {
+	if parseBranch == nil {
 		sc.skipElement()
 		return
 	}
@@ -4511,13 +4421,6 @@ func pptxListStyleToPublicWithPkg(ls pptxListStyle, th *themeData, clrMap map[st
 // 入参: sc 指向timing起始标签的XML扫描器
 // 返回: map[string]pptxMediaTiming 媒体播放配置, []SlideAnimation 对象动画列表, *SlideTimeNode 完整嵌套时间树根节点, []SlideBuildEntry 构建配置列表, []byte 原始timing XML
 func pptxScanTiming(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAnimation, *SlideTimeNode, []SlideBuildEntry, []byte) {
-	return pptxScanTimingWithLimits(sc, nil)
-}
-
-// pptxScanTimingWithLimits 在给定PPTX限额下扫描幻灯片/版式/母版<p:timing>完整时间轴并在触限时发出诊断告警
-// 入参: sc 指向timing起始标签的XML扫描器, lim PPTX限额控制对象
-// 返回: map[string]pptxMediaTiming 媒体播放配置, []SlideAnimation 对象动画列表, *SlideTimeNode 完整嵌套时间树根节点, []SlideBuildEntry 构建配置列表, []byte 原始timing XML
-func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]pptxMediaTiming, []SlideAnimation, *SlideTimeNode, []SlideBuildEntry, []byte) {
 	if sc.kind != xmlStart {
 		return nil, nil, nil, nil, nil
 	}
@@ -4597,7 +4500,6 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 	var interStack []interSeqFrame
 	var treeStack []treeFrame
 	exclDepth := 0
-	nodeCount := 0
 	inBldGraphic := false
 	bldGraphicIdx := -1
 	buildBySpid := make(map[uint32]SlideBuildEntry)
@@ -4640,13 +4542,6 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 		case xmlStart, xmlSelfClose:
 			loc := string(sc.local)
 			if loc == "par" || loc == "seq" || loc == "excl" || loc == "audio" || loc == "video" {
-				if pptxLimitsTimingDepthExceeded(lim, len(treeStack)) || pptxLimitsTimingNodesExceeded(lim, nodeCount) {
-					if sc.kind == xmlStart {
-						sc.skipElement()
-					}
-					continue
-				}
-				nodeCount++
 				tn := &SlideTimeNode{Kind: loc}
 				if len(treeStack) > 0 {
 					parent := treeStack[len(treeStack)-1].node
@@ -4937,10 +4832,6 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 						interStack[len(interStack)-1].stCondDepth = depth
 					}
 					if cls := mapPresetClass(sc.attrValue("presetClass")); cls != "" && sc.kind == xmlStart {
-						if pptxLimitsTimingDepthExceeded(lim, len(aStack)) || pptxLimitsTimingNodesExceeded(lim, len(anims)) {
-							sc.skipElement()
-							continue
-						}
 						pid, _ := parseIntBytes(attrOrEmpty(sc, "presetID"))
 						psub, _ := parseIntBytes(attrOrEmpty(sc, "presetSubtype"))
 						dur, _ := parseIntBytes(attrOrEmpty(sc, "dur"))
@@ -6278,18 +6169,11 @@ func pptxMapVAlign(anchor string) string {
 // 入参: sc 指向spTree或grpSp起始标签的XML扫描器, partPath 所属源部件路径
 // 返回: []*pptxRawElement 解析后的原始元素列表
 func pptxScanShapeTree(sc *xmlScanner, partPath string) []*pptxRawElement {
-	return pptxScanShapeTreeWithLimits(sc, partPath, nil)
-}
-
-// pptxScanShapeTreeWithLimits 在给定PPTX限额下扫描<p:spTree>或<p:grpSp>中的全部有序子元素节点
-// 入参: sc 指向spTree或grpSp起始标签的XML扫描器, partPath 所属源部件路径, lim PPTX限额控制对象
-// 返回: []*pptxRawElement 解析后的原始元素列表
-func pptxScanShapeTreeWithLimits(sc *xmlScanner, partPath string, lim *pptxParseLimits) []*pptxRawElement {
 	if sc.kind != xmlStart {
 		return nil
 	}
 	var elems []*pptxRawElement
-	pptxScanShapeTreeContentDepthWithLimits(sc, partPath, &elems, 0, lim)
+	pptxScanShapeTreeContent(sc, partPath, &elems)
 	if partPath != "" {
 		pptxTagElementsPartPath(elems, partPath)
 	}
@@ -6405,15 +6289,11 @@ func pptxShouldPreserveAC(raw []byte) bool {
 	return pptxScanACPreserve(raw, true)
 }
 
-// pptxScanShapeTreeContentDepthWithLimits 在给定PPTX限额下扫描容器内所有图形树子元素并追加至elems
-// 入参: sc 指向容器起始标签的XML扫描器, partPath 所属源部件路径, elems 接收原始元素的切片指针, nestDepth 当前组合与MC嵌套深度, lim PPTX限额控制对象
+// pptxScanShapeTreeContent 扫描容器内所有图形树子元素并追加至elems
+// 入参: sc 指向容器起始标签的XML扫描器, partPath 所属源部件路径, elems 接收原始元素的切片指针
 // 返回: bool 本次扫描是否新增有效元素
-func pptxScanShapeTreeContentDepthWithLimits(sc *xmlScanner, partPath string, elems *[]*pptxRawElement, nestDepth int, lim *pptxParseLimits) bool {
+func pptxScanShapeTreeContent(sc *xmlScanner, partPath string, elems *[]*pptxRawElement) bool {
 	if sc.kind != xmlStart {
-		return false
-	}
-	if pptxLimitsGroupDepthExceeded(lim, nestDepth, "parse") {
-		sc.skipElement()
 		return false
 	}
 	before := len(*elems)
@@ -6427,9 +6307,9 @@ func pptxScanShapeTreeContentDepthWithLimits(sc *xmlScanner, partPath string, el
 					if sc.kind == xmlStart {
 						acStart := sc.tagStart
 						prevN := len(*elems)
-						pptxScanAlternateContentDepthWithLimits(sc, nestDepth+1, func(bSc *xmlScanner) bool {
-							return pptxScanShapeTreeContentDepthWithLimits(bSc, partPath, elems, nestDepth+1, lim)
-						}, lim)
+						pptxScanAlternateContent(sc, func(bSc *xmlScanner) bool {
+							return pptxScanShapeTreeContent(bSc, partPath, elems)
+						})
 						if acStart >= 0 && acStart < sc.pos && sc.pos <= len(sc.data) {
 							rawSlice := sc.data[acStart:sc.pos]
 							if pptxIsModernACGraphic(rawSlice) {
@@ -6482,7 +6362,7 @@ func pptxScanShapeTreeContentDepthWithLimits(sc *xmlScanner, partPath string, el
 					}
 					continue
 				case "grpSp":
-					if el := pptxScanGroupElementDepthWithLimits(sc, partPath, nestDepth+1, lim); el != nil {
+					if el := pptxScanGroupElement(sc, partPath); el != nil {
 						*elems = append(*elems, el)
 					}
 					continue
@@ -7950,16 +7830,12 @@ func pptxScanTableCellProps(sc *xmlScanner, tc *pptxRawTableCell) {
 	}
 }
 
-// pptxScanGroupElementDepthWithLimits 在给定PPTX限额下递归扫描<p:grpSp>组合节点及子元素树
-// 入参: sc 指向grpSp起始标签的XML扫描器, partPath 所属源部件路径, nestDepth 当前组合嵌套深度, lim PPTX限额控制对象
-// 返回: *pptxRawElement 解析后的原始组合元素，超深时返回nil
-func pptxScanGroupElementDepthWithLimits(sc *xmlScanner, partPath string, nestDepth int, lim *pptxParseLimits) *pptxRawElement {
+// pptxScanGroupElement 递归扫描<p:grpSp>组合节点及子元素树
+// 入参: sc 指向grpSp起始标签的XML扫描器, partPath 所属源部件路径
+// 返回: *pptxRawElement 解析后的原始组合元素
+func pptxScanGroupElement(sc *xmlScanner, partPath string) *pptxRawElement {
 	if sc.kind != xmlStart {
 		return &pptxRawElement{kind: "group", partPath: partPath}
-	}
-	if pptxLimitsGroupDepthExceeded(lim, nestDepth, "parse") {
-		sc.skipElement()
-		return nil
 	}
 	el := &pptxRawElement{kind: "group", partPath: partPath}
 	depth := 1
@@ -7978,9 +7854,9 @@ func pptxScanGroupElementDepthWithLimits(sc *xmlScanner, partPath string, nestDe
 					if sc.kind == xmlStart {
 						acStart := sc.tagStart
 						prevN := len(el.children)
-						pptxScanAlternateContentDepthWithLimits(sc, nestDepth+1, func(bSc *xmlScanner) bool {
-							return pptxScanShapeTreeContentDepthWithLimits(bSc, partPath, &el.children, nestDepth+1, lim)
-						}, lim)
+						pptxScanAlternateContent(sc, func(bSc *xmlScanner) bool {
+							return pptxScanShapeTreeContent(bSc, partPath, &el.children)
+						})
 						if acStart >= 0 && acStart < sc.pos && sc.pos <= len(sc.data) {
 							rawSlice := sc.data[acStart:sc.pos]
 							if pptxIsModernACGraphic(rawSlice) {
@@ -8037,7 +7913,7 @@ func pptxScanGroupElementDepthWithLimits(sc *xmlScanner, partPath string, nestDe
 					}
 					continue
 				case "grpSp":
-					if child := pptxScanGroupElementDepthWithLimits(sc, partPath, nestDepth+1, lim); child != nil {
+					if child := pptxScanGroupElement(sc, partPath); child != nil {
 						el.children = append(el.children, child)
 					}
 					continue
@@ -8056,21 +7932,12 @@ func pptxScanGroupElementDepthWithLimits(sc *xmlScanner, partPath string, nestDe
 // pptxCollectPlaceholders 递归检索图形树及组合节点内的全部占位符模板并映射到页面坐标系
 // 入参: elems 原始元素指针切片, out 接收占位符模板的切片指针
 func pptxCollectPlaceholders(elems []*pptxRawElement, out *[]*pptxRawElement) {
-	pptxCollectPlaceholdersInGroupWithLimits(elems, nil, out, 0, nil)
+	pptxCollectPlaceholdersInGroup(elems, nil, out)
 }
 
-// pptxCollectPlaceholdersWithLimits 在给定PPTX限额下递归检索图形树及组合节点内的全部占位符模板
-// 入参: elems 原始元素指针切片, out 接收占位符模板的切片指针, lim PPTX限额控制对象
-func pptxCollectPlaceholdersWithLimits(elems []*pptxRawElement, out *[]*pptxRawElement, lim *pptxParseLimits) {
-	pptxCollectPlaceholdersInGroupWithLimits(elems, nil, out, 0, lim)
-}
-
-// pptxCollectPlaceholdersInGroupWithLimits 在给定PPTX限额与父组合坐标系下递归收集占位符模板
-// 入参: elems 原始元素指针切片, parentGrp 父组合变换信息，顶级调用传nil, out 接收占位符模板的切片指针, depth 当前递归深度, lim PPTX限额控制对象
-func pptxCollectPlaceholdersInGroupWithLimits(elems []*pptxRawElement, parentGrp *dmlTransform, out *[]*pptxRawElement, depth int, lim *pptxParseLimits) {
-	if pptxLimitsGroupDepthExceeded(lim, depth, "parse") {
-		return
-	}
+// pptxCollectPlaceholdersInGroup 在父组合坐标系下递归收集占位符模板
+// 入参: elems 原始元素指针切片, parentGrp 父组合变换信息，顶级调用传nil, out 接收占位符模板的切片指针
+func pptxCollectPlaceholdersInGroup(elems []*pptxRawElement, parentGrp *dmlTransform, out *[]*pptxRawElement) {
 	mapTransform := func(xf dmlTransform, parent *dmlTransform) dmlTransform {
 		if parent == nil || parent.W <= 0 || parent.H <= 0 || parent.ChW <= 0 || parent.ChH <= 0 {
 			return xf
@@ -8112,15 +7979,15 @@ func pptxCollectPlaceholdersInGroupWithLimits(elems []*pptxRawElement, parentGrp
 				xf := mapTransform(el.shapeProps.Transform, parentGrp)
 				grpXF = &xf
 			}
-			pptxCollectPlaceholdersInGroupWithLimits(el.children, grpXF, out, depth+1, lim)
+			pptxCollectPlaceholdersInGroup(el.children, grpXF, out)
 		}
 	}
 }
 
-// pptxParseMasterXMLWithLimits 在给定PPTX限额下单遍严格校验并解析slideMaster*.xml母版配色映射、背景、文本样式、占位符与时间轴
-// 入参: data slideMaster XML字节, partPath 母版部件路径, errPath 错误定位部件路径, rawXML 可选未预处理原始XML字节, lim PPTX限额控制对象
+// pptxParseMasterXML 单遍严格校验并解析slideMaster*.xml母版配色映射、背景、文本样式、占位符与时间轴
+// 入参: data slideMaster XML字节, partPath 母版部件路径, errPath 错误定位部件路径, rawXML 可选未预处理原始XML字节
 // 返回: *pptxMaster 解析后的母版数据指针, error XML语法校验错误
-func pptxParseMasterXMLWithLimits(data []byte, partPath, errPath string, rawXML []byte, lim *pptxParseLimits) (*pptxMaster, error) {
+func pptxParseMasterXML(data []byte, partPath, errPath string, rawXML []byte) (*pptxMaster, error) {
 	origRaw := rawXML
 	if len(origRaw) == 0 {
 		origRaw = data
@@ -8168,7 +8035,7 @@ func pptxParseMasterXMLWithLimits(data []byte, partPath, errPath string, rawXML 
 				}
 			case "spTree":
 				if sc.kind == xmlStart {
-					m.elements = pptxScanShapeTreeWithLimits(sc, partPath, lim)
+					m.elements = pptxScanShapeTree(sc, partPath)
 					if inCSld {
 						cSldDepth--
 					}
@@ -8210,7 +8077,7 @@ func pptxParseMasterXMLWithLimits(data []byte, partPath, errPath string, rawXML 
 				}
 			case "timing":
 				if sc.kind == xmlStart {
-					_, m.animations, m.timingRoot, m.buildList, _ = pptxScanTimingWithLimits(sc, lim)
+					_, m.animations, m.timingRoot, m.buildList, _ = pptxScanTiming(sc)
 				}
 			}
 		case xmlEnd:
@@ -8234,14 +8101,14 @@ func pptxParseMasterXMLWithLimits(data []byte, partPath, errPath string, rawXML 
 	pptxTagListStylePartPath(&m.bodyStyle, partPath)
 	pptxTagListStylePartPath(&m.otherStyle, partPath)
 	pptxTagElementsPartPath(m.elements, partPath)
-	pptxCollectPlaceholdersWithLimits(m.elements, &m.placeholders, lim)
+	pptxCollectPlaceholders(m.elements, &m.placeholders)
 	return m, nil
 }
 
-// pptxParseLayoutXMLWithLimits 在给定PPTX限额下单遍严格校验并解析slideLayout*.xml版式背景、占位符与时间轴
-// 入参: data slideLayout XML字节, partPath 版式部件路径, errPath 错误定位部件路径, rawXML 可选未预处理原始XML字节, lim PPTX限额控制对象
+// pptxParseLayoutXML 单遍严格校验并解析slideLayout*.xml版式背景、占位符与时间轴
+// 入参: data slideLayout XML字节, partPath 版式部件路径, errPath 错误定位部件路径, rawXML 可选未预处理原始XML字节
 // 返回: *pptxLayout 解析后的版式数据指针, error XML语法校验错误
-func pptxParseLayoutXMLWithLimits(data []byte, partPath, errPath string, rawXML []byte, lim *pptxParseLimits) (*pptxLayout, error) {
+func pptxParseLayoutXML(data []byte, partPath, errPath string, rawXML []byte) (*pptxLayout, error) {
 	origRaw := rawXML
 	if len(origRaw) == 0 {
 		origRaw = data
@@ -8307,7 +8174,7 @@ func pptxParseLayoutXMLWithLimits(data []byte, partPath, errPath string, rawXML 
 				}
 			case "spTree":
 				if sc.kind == xmlStart {
-					l.elements = pptxScanShapeTreeWithLimits(sc, partPath, lim)
+					l.elements = pptxScanShapeTree(sc, partPath)
 					if inCSld {
 						cSldDepth--
 					}
@@ -8337,7 +8204,7 @@ func pptxParseLayoutXMLWithLimits(data []byte, partPath, errPath string, rawXML 
 				}
 			case "timing":
 				if sc.kind == xmlStart {
-					_, l.animations, l.timingRoot, l.buildList, _ = pptxScanTimingWithLimits(sc, lim)
+					_, l.animations, l.timingRoot, l.buildList, _ = pptxScanTiming(sc)
 				}
 			}
 		case xmlEnd:
@@ -8358,7 +8225,7 @@ func pptxParseLayoutXMLWithLimits(data []byte, partPath, errPath string, rawXML 
 		return nil, fmt.Errorf("malformed xml in %q: %w", loc, sc.strictErr)
 	}
 	pptxTagElementsPartPath(l.elements, partPath)
-	pptxCollectPlaceholdersWithLimits(l.elements, &l.placeholders, lim)
+	pptxCollectPlaceholders(l.elements, &l.placeholders)
 	return l, nil
 }
 
@@ -8380,12 +8247,11 @@ func pptxParseNotesContentWithChain(pkg *opcPackage, data []byte, partPath strin
 		slideNum = 1
 	}
 	var elems []*pptxRawElement
-	notesLim := resolvePPTXLimits(pkg, nil, partPath)
 	sc := acquireXMLScanner(data)
 	defer releaseXMLScanner(sc)
 	for sc.next() {
 		if sc.kind == xmlStart && sc.isLocal("spTree") {
-			elems = pptxScanShapeTreeWithLimits(sc, partPath, notesLim)
+			elems = pptxScanShapeTree(sc, partPath)
 			break
 		}
 	}
@@ -10548,8 +10414,8 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 					fp := pptxFillToScenePaint(effRun.fill, effRun.gradFlip, gfxgo.RectXYWH(0, 0, 100, 100), th, clrMap, nil)
 					if fp.Kind != ScenePaintNone {
 						textFill = &fp
-						if len(fp.Stops) > 0 {
-							col = fp.Stops[0].Color
+						if stops := fp.stops(); len(stops) > 0 {
+							col = stops[0].Color
 						} else if fp.Kind == ScenePaintPattern {
 							col = fp.Color
 						}
@@ -10584,15 +10450,16 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 						}
 						if ok && len(imgData) > 0 {
 							fp := ImageScenePaint(imgData, imgFmt, gfxgo.RectXYWH(0, 0, 100, 100))
-							fp.Crop = dmlSrcRectToCrop(effRun.fill.SrcRect)
-							fp.Tile = effRun.fill.Tile
-							fp.TileScaleX = effRun.fill.TileSpec.SX
-							fp.TileScaleY = effRun.fill.TileSpec.SY
-							fp.TileOffsetX = effRun.fill.TileSpec.TX
-							fp.TileOffsetY = effRun.fill.TileSpec.TY
-							fp.TileFlip = effRun.fill.TileSpec.Flip
-							fp.TileAlign = effRun.fill.TileSpec.Align
-							fp.ImageEffects = dmlBlipEffectsToSceneImageEffects(effRun.fill, th, clrMap, nil)
+							ex := fp.ensureExtra()
+							ex.Crop = dmlSrcRectToCrop(effRun.fill.SrcRect)
+							ex.Tile = effRun.fill.Tile
+							ex.TileScaleX = effRun.fill.TileSpec.SX
+							ex.TileScaleY = effRun.fill.TileSpec.SY
+							ex.TileOffsetX = effRun.fill.TileSpec.TX
+							ex.TileOffsetY = effRun.fill.TileSpec.TY
+							ex.TileFlip = effRun.fill.TileSpec.Flip
+							ex.TileAlign = effRun.fill.TileSpec.Align
+							ex.ImageEffects = dmlBlipEffectsToSceneImageEffects(effRun.fill, th, clrMap, nil)
 							textFill = &fp
 						}
 					}
@@ -10939,16 +10806,10 @@ func pptxCollectChartPlainText(ch *Chart, out *[]string) {
 	}
 }
 
-// pptxCollectElementTextDepth 带深度保护递归提取单个元素及子元素的全部可见纯文本（过滤隐藏元素并补齐图表文本）
+// pptxCollectElementTextDepth 递归提取单个元素及子元素的全部可见纯文本（过滤隐藏元素并补齐图表文本）
 // 入参: el 幻灯片元素模型, out 追加纯文本片段的切片指针, depth 当前组合递归深度
 func pptxCollectElementTextDepth(el SlideElement, out *[]string, depth int) {
-	pptxCollectElementTextDepthWithLimits(el, out, depth, nil)
-}
-
-// pptxCollectElementTextDepthWithLimits 在给定PPTX限额下递归提取单个元素及子元素的全部可见纯文本
-// 入参: el 幻灯片元素模型, out 追加纯文本片段的切片指针, depth 当前组合递归深度, lim PPTX限额控制对象
-func pptxCollectElementTextDepthWithLimits(el SlideElement, out *[]string, depth int, lim *pptxParseLimits) {
-	if el.Hidden || pptxLimitsGroupDepthExceeded(lim, depth, "extract") {
+	if el.Hidden {
 		return
 	}
 	switch el.Kind {
@@ -10970,7 +10831,7 @@ func pptxCollectElementTextDepthWithLimits(el SlideElement, out *[]string, depth
 		pptxCollectChartPlainText(el.Chart, out)
 	case "group":
 		for _, ch := range el.Children {
-			pptxCollectElementTextDepthWithLimits(ch, out, depth+1, lim)
+			pptxCollectElementTextDepth(ch, out, depth+1)
 		}
 	default:
 		txt := strings.TrimSpace(pptxParagraphsPlainText(el.Paragraphs))
@@ -12356,11 +12217,15 @@ func pptxSameTextGradient(a, b *ScenePaint) bool {
 	if a.Kind != b.Kind || (a.Kind != ScenePaintLinear && a.Kind != ScenePaintRadial && a.Kind != ScenePaintPathGradient) {
 		return false
 	}
-	if len(a.Stops) != len(b.Stops) || math.Abs(a.Start.X-b.Start.X) > 1e-4 || math.Abs(a.Start.Y-b.Start.Y) > 1e-4 || math.Abs(a.End.X-b.End.X) > 1e-4 || math.Abs(a.End.Y-b.End.Y) > 1e-4 || math.Abs(a.Bounds.Width()-b.Bounds.Width()) > 1e-4 || math.Abs(a.Bounds.Height()-b.Bounds.Height()) > 1e-4 {
+	ea, eb := a.Extra, b.Extra
+	if ea == nil || eb == nil {
+		return ea == eb
+	}
+	if len(ea.Stops) != len(eb.Stops) || math.Abs(ea.Start.X-eb.Start.X) > 1e-4 || math.Abs(ea.Start.Y-eb.Start.Y) > 1e-4 || math.Abs(ea.End.X-eb.End.X) > 1e-4 || math.Abs(ea.End.Y-eb.End.Y) > 1e-4 || math.Abs(ea.Bounds.Width()-eb.Bounds.Width()) > 1e-4 || math.Abs(ea.Bounds.Height()-eb.Bounds.Height()) > 1e-4 {
 		return false
 	}
-	for i := range a.Stops {
-		if math.Abs(a.Stops[i].Offset-b.Stops[i].Offset) > 1e-4 || a.Stops[i].Color != b.Stops[i].Color {
+	for i := range ea.Stops {
+		if math.Abs(ea.Stops[i].Offset-eb.Stops[i].Offset) > 1e-4 || ea.Stops[i].Color != eb.Stops[i].Color {
 			return false
 		}
 	}
@@ -12390,25 +12255,26 @@ func pptxApplyBulletRunStyle(bt *SceneText, br SlideRun, rect gfxgo.Rect, opts p
 		bt.Color = gfxgo.Transparent
 		bt.Fill = nil
 	} else if br.UseGroupFill && opts.grpFillPaint != nil {
-		gp := *opts.grpFillPaint
+		gp := *cloneScenePaintPtr(opts.grpFillPaint)
 		if !opts.grpFillBounds.Empty() && (gp.Kind == ScenePaintLinear || gp.Kind == ScenePaintRadial || gp.Kind == ScenePaintPathGradient || gp.Kind == ScenePaintImage) {
 			if inv, ok := opts.textToGroupMat.Invert(); ok {
+				ex := gp.ensureExtra()
 				switch gp.Kind {
 				case ScenePaintLinear:
-					gp.Start = inv.TransformPoint(gp.Start)
-					gp.End = inv.TransformPoint(gp.End)
+					ex.Start = inv.TransformPoint(ex.Start)
+					ex.End = inv.TransformPoint(ex.End)
 				case ScenePaintRadial:
-					gp.Start = inv.TransformPoint(gp.Start)
-					gp.End = inv.TransformPoint(gp.End)
+					ex.Start = inv.TransformPoint(ex.Start)
+					ex.End = inv.TransformPoint(ex.End)
 					a := inv.AffineParams()
 					sc := 0.5 * (math.Hypot(a[0], a[1]) + math.Hypot(a[2], a[3]))
 					if sc > 1e-6 {
-						gp.Radius *= sc
-						gp.StartRadius *= sc
+						ex.Radius *= sc
+						ex.StartRadius *= sc
 					}
-					gp.Bounds = opts.grpFillBounds.Transform(inv)
+					ex.Bounds = opts.grpFillBounds.Transform(inv)
 				case ScenePaintPathGradient, ScenePaintImage:
-					gp.Bounds = opts.grpFillBounds.Transform(inv)
+					ex.Bounds = opts.grpFillBounds.Transform(inv)
 				}
 			}
 		}
@@ -13198,22 +13064,26 @@ func pptxRemapTextPaint(p *ScenePaint, rect gfxgo.Rect) *ScenePaint {
 		return nil
 	}
 	cp := cloneScenePaintPtr(p)
+	if cp.Kind == ScenePaintNone || cp.Kind == ScenePaintSolid || cp.Kind == ScenePaintPattern {
+		return cp
+	}
+	ex := cp.ensureExtra()
 	switch cp.Kind {
 	case ScenePaintLinear:
-		cp.Start = gfxgo.Pt(rect.Min.X+(cp.Start.X/100.0)*rect.Width(), rect.Min.Y+(cp.Start.Y/100.0)*rect.Height())
-		cp.End = gfxgo.Pt(rect.Min.X+(cp.End.X/100.0)*rect.Width(), rect.Min.Y+(cp.End.Y/100.0)*rect.Height())
+		ex.Start = gfxgo.Pt(rect.Min.X+(ex.Start.X/100.0)*rect.Width(), rect.Min.Y+(ex.Start.Y/100.0)*rect.Height())
+		ex.End = gfxgo.Pt(rect.Min.X+(ex.End.X/100.0)*rect.Width(), rect.Min.Y+(ex.End.Y/100.0)*rect.Height())
 	case ScenePaintRadial:
-		cp.Start = gfxgo.Pt(rect.Min.X+(cp.Start.X/100.0)*rect.Width(), rect.Min.Y+(cp.Start.Y/100.0)*rect.Height())
-		cp.End = cp.Start
-		cp.Radius = math.Max(rect.Width(), rect.Height()) * 0.5
-		cp.Bounds = rect
+		ex.Start = gfxgo.Pt(rect.Min.X+(ex.Start.X/100.0)*rect.Width(), rect.Min.Y+(ex.Start.Y/100.0)*rect.Height())
+		ex.End = ex.Start
+		ex.Radius = math.Max(rect.Width(), rect.Height()) * 0.5
+		ex.Bounds = rect
 	case ScenePaintPathGradient, ScenePaintImage:
-		cp.Bounds = rect
+		ex.Bounds = rect
 	}
-	if !cp.TileRect.Empty() {
-		cp.TileRect = gfxgo.Rect{
-			Min: gfxgo.Pt(rect.Min.X+(cp.TileRect.Min.X/100.0)*rect.Width(), rect.Min.Y+(cp.TileRect.Min.Y/100.0)*rect.Height()),
-			Max: gfxgo.Pt(rect.Min.X+(cp.TileRect.Max.X/100.0)*rect.Width(), rect.Min.Y+(cp.TileRect.Max.Y/100.0)*rect.Height()),
+	if !ex.TileRect.Empty() {
+		ex.TileRect = gfxgo.Rect{
+			Min: gfxgo.Pt(rect.Min.X+(ex.TileRect.Min.X/100.0)*rect.Width(), rect.Min.Y+(ex.TileRect.Min.Y/100.0)*rect.Height()),
+			Max: gfxgo.Pt(rect.Min.X+(ex.TileRect.Max.X/100.0)*rect.Width(), rect.Min.Y+(ex.TileRect.Max.Y/100.0)*rect.Height()),
 		}
 	}
 	return cp
@@ -13832,25 +13702,26 @@ func pptxRenderLineRunsWithOpts(scene *PageScene, fonts *fontCatalog, vl pptxVis
 			st.Color = gfxgo.Transparent
 			st.Fill = nil
 		} else if vr.run.UseGroupFill && opts.grpFillPaint != nil {
-			gp := *opts.grpFillPaint
+			gp := *cloneScenePaintPtr(opts.grpFillPaint)
 			if !opts.grpFillBounds.Empty() && (gp.Kind == ScenePaintLinear || gp.Kind == ScenePaintRadial || gp.Kind == ScenePaintPathGradient || gp.Kind == ScenePaintImage) {
 				if inv, ok := opts.textToGroupMat.Invert(); ok {
+					ex := gp.ensureExtra()
 					switch gp.Kind {
 					case ScenePaintLinear:
-						gp.Start = inv.TransformPoint(gp.Start)
-						gp.End = inv.TransformPoint(gp.End)
+						ex.Start = inv.TransformPoint(ex.Start)
+						ex.End = inv.TransformPoint(ex.End)
 					case ScenePaintRadial:
-						gp.Start = inv.TransformPoint(gp.Start)
-						gp.End = inv.TransformPoint(gp.End)
+						ex.Start = inv.TransformPoint(ex.Start)
+						ex.End = inv.TransformPoint(ex.End)
 						a := inv.AffineParams()
 						sc := 0.5 * (math.Hypot(a[0], a[1]) + math.Hypot(a[2], a[3]))
 						if sc > 1e-6 {
-							gp.Radius *= sc
-							gp.StartRadius *= sc
+							ex.Radius *= sc
+							ex.StartRadius *= sc
 						}
-						gp.Bounds = opts.grpFillBounds.Transform(inv)
+						ex.Bounds = opts.grpFillBounds.Transform(inv)
 					case ScenePaintPathGradient, ScenePaintImage:
-						gp.Bounds = opts.grpFillBounds.Transform(inv)
+						ex.Bounds = opts.grpFillBounds.Transform(inv)
 					}
 				}
 			}
@@ -15732,15 +15603,18 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 								if w <= 0 {
 									w = math.Max(el.Text.FontSize*0.065, 0.5)
 								}
+								st := &SceneStroke{
+									Paint: SolidScenePaint(sd.color),
+									Width: w,
+									Cap:   gfxgo.CapRound,
+									Join:  gfxgo.JoinRound,
+								}
+								if len(sd.dash) > 0 {
+									st.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+								}
 								scene.AddPath(&ScenePath{
-									Path: projSD,
-									Stroke: &SceneStroke{
-										Paint: SolidScenePaint(sd.color),
-										Width: w,
-										Dash:  append([]float64(nil), sd.dash...),
-										Cap:   gfxgo.CapRound,
-										Join:  gfxgo.JoinRound,
-									},
+									Path:    projSD,
+									Stroke:  st,
 									Matrix:  shapeMat,
 									Opacity: 1,
 								})
@@ -15819,34 +15693,36 @@ func pptxIsFollowPathWarp(warp string) bool {
 // 入参: p dstBox空间中的场景画刷, pt 字符锚点坐标, ang 字符切线旋转角(弧度), offX 局部路径附加X偏移, offY 局部路径附加Y偏移
 // 返回: ScenePaint 映射至字符局部坐标系后的场景画刷
 func pptxTransformPaintToLocal(p ScenePaint, pt gfxgo.Point, ang, offX, offY float64) ScenePaint {
-	if p.Kind == ScenePaintNone || p.Kind == ScenePaintSolid || p.Kind == ScenePaintPattern {
+	if p.Kind == ScenePaintNone || p.Kind == ScenePaintSolid || p.Kind == ScenePaintPattern || p.Extra == nil {
 		return p
 	}
 	cp := *cloneScenePaintPtr(&p)
+	ex := cp.Extra
+	src := p.Extra
 	inv := gfxgo.Translate(offX, offY).Mul(gfxgo.Rotate(-ang)).Mul(gfxgo.Translate(-pt.X, -pt.Y))
 	switch cp.Kind {
 	case ScenePaintLinear:
-		cp.Start = inv.TransformPoint(p.Start)
-		cp.End = inv.TransformPoint(p.End)
-		if !p.Bounds.Empty() {
-			cp.Bounds = p.Bounds.Transform(inv)
+		ex.Start = inv.TransformPoint(src.Start)
+		ex.End = inv.TransformPoint(src.End)
+		if !src.Bounds.Empty() {
+			ex.Bounds = src.Bounds.Transform(inv)
 		}
 	case ScenePaintRadial:
-		cp.Start = inv.TransformPoint(p.Start)
-		cp.End = inv.TransformPoint(p.End)
-		if !p.Bounds.Empty() {
+		ex.Start = inv.TransformPoint(src.Start)
+		ex.End = inv.TransformPoint(src.End)
+		if !src.Bounds.Empty() {
 			dx, dy := offX-pt.X, offY-pt.Y
-			cp.Bounds = gfxgo.Rect{
-				Min: gfxgo.Pt(p.Bounds.Min.X+dx, p.Bounds.Min.Y+dy),
-				Max: gfxgo.Pt(p.Bounds.Max.X+dx, p.Bounds.Max.Y+dy),
+			ex.Bounds = gfxgo.Rect{
+				Min: gfxgo.Pt(src.Bounds.Min.X+dx, src.Bounds.Min.Y+dy),
+				Max: gfxgo.Pt(src.Bounds.Max.X+dx, src.Bounds.Max.Y+dy),
 			}
 		}
 	case ScenePaintPathGradient, ScenePaintImage:
-		if !p.Bounds.Empty() {
+		if !src.Bounds.Empty() {
 			dx, dy := offX-pt.X, offY-pt.Y
-			cp.Bounds = gfxgo.Rect{
-				Min: gfxgo.Pt(p.Bounds.Min.X+dx, p.Bounds.Min.Y+dy),
-				Max: gfxgo.Pt(p.Bounds.Max.X+dx, p.Bounds.Max.Y+dy),
+			ex.Bounds = gfxgo.Rect{
+				Min: gfxgo.Pt(src.Bounds.Min.X+dx, src.Bounds.Min.Y+dy),
+				Max: gfxgo.Pt(src.Bounds.Max.X+dx, src.Bounds.Max.Y+dy),
 			}
 		}
 	}
@@ -15951,9 +15827,13 @@ func pptxRenderFollowPathWordArt(scene *PageScene, fonts *fontCatalog, temp *Pag
 					if w <= 0 {
 						w = math.Max(st.FontSize*0.065, 0.5)
 					}
+					stStroke := &SceneStroke{Paint: SolidScenePaint(sd.color), Width: w, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound}
+					if len(sd.dash) > 0 {
+						stStroke.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+					}
 					scene.AddPath(&ScenePath{
 						Path:    ws,
-						Stroke:  &SceneStroke{Paint: SolidScenePaint(sd.color), Width: w, Dash: append([]float64(nil), sd.dash...), Cap: gfxgo.CapRound, Join: gfxgo.JoinRound},
+						Stroke:  stStroke,
 						Matrix:  warpMat,
 						Opacity: 1,
 					})
@@ -16403,9 +16283,13 @@ func pptxRenderFollowPathWordArt(scene *PageScene, fonts *fontCatalog, temp *Pag
 						if w <= 0 {
 							w = math.Max(st.FontSize*0.065, 0.5)
 						}
+						stStroke := &SceneStroke{Paint: SolidScenePaint(sd.color), Width: w, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound}
+						if len(sd.dash) > 0 {
+							stStroke.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+						}
 						scene.AddPath(&ScenePath{
 							Path:    sd.path,
-							Stroke:  &SceneStroke{Paint: SolidScenePaint(sd.color), Width: w, Dash: append([]float64(nil), sd.dash...), Cap: gfxgo.CapRound, Join: gfxgo.JoinRound},
+							Stroke:  stStroke,
 							Matrix:  charMat,
 							Opacity: 1,
 						})
@@ -16993,19 +16877,22 @@ func pptxRenderWarpedTextBox(scene *PageScene, fonts *fontCatalog, lines []pptxV
 							if z < 0 {
 								spPaint = applyGeomPartFillMode(spPaint, "darkenLess")
 							}
+							stStroke := &SceneStroke{
+								Paint: spPaint,
+								Width: w,
+								Cap:   gfxgo.CapRound,
+								Join:  gfxgo.JoinRound,
+							}
+							if len(sd.dash) > 0 {
+								stStroke.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+							}
 							ringItems = append(ringItems, ringItem{
 								z: z,
 								elem: SceneElement{
 									Kind: SceneElementPath,
 									Path: &ScenePath{
-										Path: ws,
-										Stroke: &SceneStroke{
-											Paint: spPaint,
-											Width: w,
-											Dash:  append([]float64(nil), sd.dash...),
-											Cap:   gfxgo.CapRound,
-											Join:  gfxgo.JoinRound,
-										},
+										Path:    ws,
+										Stroke:  stStroke,
 										Matrix:  warpMat,
 										Opacity: 1,
 									},
@@ -17257,15 +17144,18 @@ func pptxRenderWarpedTextBox(scene *PageScene, fonts *fontCatalog, lines []pptxV
 				if w <= 0 {
 					w = math.Max(st.FontSize*0.065, 0.5)
 				}
+				stStroke := &SceneStroke{
+					Paint: SolidScenePaint(sd.color),
+					Width: w,
+					Cap:   gfxgo.CapRound,
+					Join:  gfxgo.JoinRound,
+				}
+				if len(sd.dash) > 0 {
+					stStroke.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+				}
 				scene.AddPath(&ScenePath{
-					Path: ws,
-					Stroke: &SceneStroke{
-						Paint: SolidScenePaint(sd.color),
-						Width: w,
-						Dash:  append([]float64(nil), sd.dash...),
-						Cap:   gfxgo.CapRound,
-						Join:  gfxgo.JoinRound,
-					},
+					Path:    ws,
+					Stroke:  stStroke,
 					Matrix:  warpMat,
 					Opacity: 1,
 				})
@@ -17682,7 +17572,9 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 		usedCachedAutofit = true
 	}
 	if !usedCachedAutofit {
-		if pre.valid && pre.spcFirstLast == opts.spcFirstLastPara && !opts.compatLnSpc && !opts.nonStrictKinsoku && math.Abs(pre.colW-colW) < 1e-6 && opts.autoFit != "norm" {
+		preWrapOK := !pre.hasWrapFlag || pre.wrap == opts.wrap
+		preWidthOK := (!opts.wrap && pre.hasWrapFlag && !pre.wrap) || math.Abs(pre.colW-colW) < 1e-6
+		if pre.valid && preWrapOK && preWidthOK && pre.spcFirstLast == opts.spcFirstLastPara && !opts.compatLnSpc && !opts.nonStrictKinsoku && opts.autoFit != "norm" && opts.lnSpcRed == 0 {
 			lines, totalH = pre.lines, pre.totalH
 		} else {
 			workParas := paras
@@ -17765,9 +17657,10 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 			if el.Kind == SceneElementText && el.Text != nil && len(el.Text.Glyphs) > 0 {
 				var gpb gfxgo.PathBuilder
 				for _, g := range el.Text.Glyphs {
-					ol := g.Outline
-					if ol.Empty() && g.face != nil && g.GID != 0 {
-						if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+					ol := g.outline()
+					gf := g.glyphFace()
+					if ol.Empty() && gf != nil && g.GID != 0 {
+						if p, ok, err := gf.Outline(g.GID); err == nil && ok {
 							ol = p
 						}
 					}
@@ -17947,8 +17840,17 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 // 入参: xf 原始形状变换参数, sp 形状几何与样式属性, m 幻灯片元素模型, fonts 字体目录
 // 返回: dmlTransform 调整宽高与锚点后的变换参数
 func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fonts *fontCatalog) dmlTransform {
+	outXF, _ := pptxApplyShapeAutoFitWithLayout(xf, sp, m, fonts)
+	return outXF
+}
+
+// pptxApplyShapeAutoFitWithLayout 按PowerPoint spAutoFit规则调整形状宽高并透传最终横排预折行结果以消除后续渲染二遍重排
+// 入参: xf 原始形状变换参数, sp 形状几何与样式属性, m 幻灯片元素模型, fonts 字体目录
+// 返回: dmlTransform 调整宽高与锚点后的变换参数, pptxCellPreLayout 可复用的预折行排版结果
+func pptxApplyShapeAutoFitWithLayout(xf dmlTransform, sp dmlShapeProps, m SlideElement, fonts *fontCatalog) (dmlTransform, pptxCellPreLayout) {
+	var pre pptxCellPreLayout
 	if m.TextAutoFit != "shape" || len(m.Paragraphs) == 0 {
-		return xf
+		return xf, pre
 	}
 	tr := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
 	isNonRect := false
@@ -18087,6 +17989,7 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 		}
 		if !pptxElemTextWrap(m) {
 			lines, totalH := pptxLayoutParagraphs(m.Paragraphs, 0, false, spcFirstLast, fonts)
+			pre = pptxCellPreLayout{valid: true, colW: 0, wrap: false, hasWrapFlag: true, spcFirstLast: spcFirstLast, lines: lines, totalH: totalH}
 			maxLW := 0.0
 			for _, vl := range lines {
 				if lw := vl.indent + vl.width + vl.indentRight; lw > maxLW {
@@ -18103,6 +18006,7 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 					colW = math.Max((inW-spcCol*float64(numCol-1))/float64(numCol), 8.0)
 				}
 				lines, totalH := pptxLayoutParagraphs(m.Paragraphs, colW, true, spcFirstLast, fonts)
+				pre = pptxCellPreLayout{valid: true, colW: colW, wrap: true, hasWrapFlag: true, spcFirstLast: spcFirstLast, lines: lines, totalH: totalH}
 				if numCol > 1 {
 					totalH = pptxBalancedColumnsHeight(lines, numCol)
 				}
@@ -18121,6 +18025,7 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 	default:
 		if !pptxElemTextWrap(m) {
 			lines, totalH := pptxLayoutParagraphs(m.Paragraphs, 0, false, spcFirstLast, fonts)
+			pre = pptxCellPreLayout{valid: true, colW: 0, wrap: false, hasWrapFlag: true, spcFirstLast: spcFirstLast, lines: lines, totalH: totalH}
 			maxLW := 0.0
 			for _, vl := range lines {
 				if lw := vl.indent + vl.width + vl.indentRight; lw > maxLW {
@@ -18137,6 +18042,7 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 					colW = math.Max((inW-spcCol*float64(numCol-1))/float64(numCol), 8.0)
 				}
 				lines, totalH := pptxLayoutParagraphs(m.Paragraphs, colW, true, spcFirstLast, fonts)
+				pre = pptxCellPreLayout{valid: true, colW: colW, wrap: true, hasWrapFlag: true, spcFirstLast: spcFirstLast, lines: lines, totalH: totalH}
 				if numCol > 1 {
 					totalH = pptxBalancedColumnsHeight(lines, numCol)
 				}
@@ -18156,7 +18062,7 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 	dW := newW - xf.W
 	dH := newH - xf.H
 	if math.Abs(dW) < 1e-4 && math.Abs(dH) < 1e-4 {
-		return xf
+		return xf, pre
 	}
 	isVertFlow := m.TextDirection == "eaVert" || m.TextDirection == "mongolianVert" || m.TextDirection == "wordArtVert" || m.TextDirection == "wordArtVertRtl" || m.TextDirection == "vert" || m.TextDirection == "vert270"
 	rtlVertFlow := m.TextDirection == "eaVert" || m.TextDirection == "wordArtVertRtl" || m.TextDirection == "vert"
@@ -18216,7 +18122,7 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 	xf.Y = newCY - newH*0.5
 	xf.W = newW
 	xf.H = newH
-	return xf
+	return xf, pre
 }
 
 // pptxCellTextBoxOptions 将表格单元格全部bodyPr与tcPr排版属性构造为统一pptxTextBoxOptions
@@ -18443,11 +18349,12 @@ func pptxSameBorderStroke(a, b *SceneStroke) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Paint.Kind != ScenePaintSolid || a.Paint.Kind != b.Paint.Kind || a.Paint.Color != b.Paint.Color || a.Width != b.Width || pptxNormCompound(a.Compound) != pptxNormCompound(b.Compound) || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashOffset != b.DashOffset || len(a.Dash) != len(b.Dash) {
+	ad, bd := a.dash(), b.dash()
+	if a.Paint.Kind != ScenePaintSolid || a.Paint.Kind != b.Paint.Kind || a.Paint.Color != b.Paint.Color || a.Width != b.Width || pptxNormCompound(a.compound()) != pptxNormCompound(b.compound()) || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.dashOffset() != b.dashOffset() || len(ad) != len(bd) {
 		return false
 	}
-	for i := range a.Dash {
-		if a.Dash[i] != b.Dash[i] {
+	for i := range ad {
+		if ad[i] != bd[i] {
 			return false
 		}
 	}
@@ -18466,13 +18373,13 @@ func pptxBorderScore(b pptxGridBorder) float64 {
 		score += 10000.0
 	}
 	score += b.stroke.Width * 100.0
-	switch b.stroke.Compound {
+	switch b.stroke.compound() {
 	case "tri":
 		score += 30.0
 	case "dbl", "thickThin", "thinThick":
 		score += 20.0
 	default:
-		if len(b.stroke.Dash) == 0 {
+		if len(b.stroke.dash()) == 0 {
 			score += 10.0
 		}
 	}
@@ -18927,7 +18834,7 @@ func pptxRenderTableToSceneWithMatrices(scene *PageScene, fonts *fontCatalog, tb
 			}
 			x0 := physColX[c]
 			x1 := physColX[cEnd]
-			if len(b.stroke.Dash) == 0 && pptxNormCompound(b.stroke.Compound) == "" {
+			if len(b.stroke.dash()) == 0 && pptxNormCompound(b.stroke.compound()) == "" {
 				if extL := cornerVertHalfW(r, c); extL > 0 {
 					x0 -= extL
 				}
@@ -19667,33 +19574,24 @@ func pptxCloneCustomShows(src []PresentationCustomShow) []PresentationCustomShow
 	return dst
 }
 
-// pptxCloneTimeNodePtr 递归深拷贝完整嵌套时间节点树指针（带深度、总节点数上限与环路保护）
+// pptxCloneTimeNodePtr 递归深拷贝完整嵌套时间节点树指针（带祖先环路保护）
 // 入参: n 源时间节点指针
 // 返回: *SlideTimeNode 拷贝后的时间节点指针
 func pptxCloneTimeNodePtr(n *SlideTimeNode) *SlideTimeNode {
-	return pptxCloneTimeNodePtrWithLimits(n, pptxMaxTimingDepth, pptxMaxTimingNodes)
-}
-
-// pptxCloneTimeNodePtrWithLimits 按指定深度与节点上限递归深拷贝时间节点树（上限<=0表示不限，始终防环路）
-// 入参: n 源时间节点指针, maxDepth 最大递归深度（<=0不限）, maxNodes 最大节点数（<=0不限）
-// 返回: *SlideTimeNode 拷贝后的时间节点指针
-func pptxCloneTimeNodePtrWithLimits(n *SlideTimeNode, maxDepth, maxNodes int) *SlideTimeNode {
 	if n == nil {
 		return nil
 	}
-	count := 0
-	return pptxCloneTimeNodePtrLimited(n, 0, make(map[*SlideTimeNode]bool), &count, maxDepth, maxNodes)
+	return pptxCloneTimeNodePtrVisited(n, make(map[*SlideTimeNode]bool))
 }
 
-// pptxCloneTimeNodePtrLimited 带深度上限、总节点预算与已访问祖先环路检测地深拷贝时间节点树
-// 入参: n 源时间节点指针, depth 当前递归深度, visited 当前路径已访问节点集合, count 累计已克隆节点数指针, maxDepth 最大递归深度（<=0不限）, maxNodes 最大节点数（<=0不限）
-// 返回: *SlideTimeNode 拷贝后的时间节点指针（超限或遇环时返回nil安全截断）
-func pptxCloneTimeNodePtrLimited(n *SlideTimeNode, depth int, visited map[*SlideTimeNode]bool, count *int, maxDepth, maxNodes int) *SlideTimeNode {
-	if n == nil || visited[n] || (maxDepth > 0 && depth >= maxDepth) || (maxNodes > 0 && *count >= maxNodes) {
+// pptxCloneTimeNodePtrVisited 带已访问祖先环路检测地深拷贝时间节点树
+// 入参: n 源时间节点指针, visited 当前路径已访问节点集合
+// 返回: *SlideTimeNode 拷贝后的时间节点指针（遇环时返回nil安全截断）
+func pptxCloneTimeNodePtrVisited(n *SlideTimeNode, visited map[*SlideTimeNode]bool) *SlideTimeNode {
+	if n == nil || visited[n] {
 		return nil
 	}
 	visited[n] = true
-	*count++
 	cp := *n
 	cp.StartConds = nil
 	cp.EndConds = nil
@@ -19707,7 +19605,7 @@ func pptxCloneTimeNodePtrLimited(n *SlideTimeNode, depth int, visited map[*Slide
 	if len(n.Children) > 0 {
 		children := make([]*SlideTimeNode, 0, len(n.Children))
 		for _, ch := range n.Children {
-			if cloned := pptxCloneTimeNodePtrLimited(ch, depth+1, visited, count, maxDepth, maxNodes); cloned != nil {
+			if cloned := pptxCloneTimeNodePtrVisited(ch, visited); cloned != nil {
 				children = append(children, cloned)
 			}
 		}
@@ -20185,20 +20083,6 @@ func pptxCloneSlidePtr(src *Slide) *Slide {
 	return &cp
 }
 
-// pptxCloneSlidePtrWithTimingLimits 按指定时间轴限额深拷贝单张幻灯片指针（用于保留放开ContainerLimits后的巨型时间轴）
-// 入参: src 源幻灯片指针, maxDepth 时间轴最大深度（<=0不限）, maxNodes 时间轴最大节点数（<=0不限）
-// 返回: *Slide 拷贝后的幻灯片指针
-func pptxCloneSlidePtrWithTimingLimits(src *Slide, maxDepth, maxNodes int) *Slide {
-	if src == nil {
-		return nil
-	}
-	cp := pptxCloneSlide(*src)
-	if maxDepth <= 0 || maxNodes <= 0 {
-		cp.TimingRoot = pptxCloneTimeNodePtrWithLimits(src.TimingRoot, maxDepth, maxNodes)
-	}
-	return &cp
-}
-
 // pptxCustomGeometryToPublic 将内部dmlCustomGeom转换为公开*CustomGeometry结构以支持导引公式完整往返
 // 入参: cg 内部自定义几何指针
 // 返回: *CustomGeometry 公开自定义几何指针，输入为nil返回nil
@@ -20424,26 +20308,28 @@ func pptxCloneCustomGeometry(src *CustomGeometry) *CustomGeometry {
 // 入参: p 原场景画刷, dst 目标包围盒(pt)
 // 返回: ScenePaint 重映射后的场景画刷
 func pptxRemapPaintBounds(p ScenePaint, dst gfxgo.Rect) ScenePaint {
-	if dst.Empty() {
+	if dst.Empty() || p.Kind == ScenePaintNone || p.Kind == ScenePaintSolid || p.Kind == ScenePaintPattern {
 		return p
 	}
-	switch p.Kind {
+	cp := *cloneScenePaintPtr(&p)
+	ex := cp.ensureExtra()
+	switch cp.Kind {
 	case ScenePaintLinear, ScenePaintRadial:
-		if p.Bounds.Width() > 1e-6 && p.Bounds.Height() > 1e-6 {
-			sx := dst.Width() / p.Bounds.Width()
-			sy := dst.Height() / p.Bounds.Height()
-			p.Start = gfxgo.Pt(dst.Min.X+(p.Start.X-p.Bounds.Min.X)*sx, dst.Min.Y+(p.Start.Y-p.Bounds.Min.Y)*sy)
-			p.End = gfxgo.Pt(dst.Min.X+(p.End.X-p.Bounds.Min.X)*sx, dst.Min.Y+(p.End.Y-p.Bounds.Min.Y)*sy)
-			if p.Kind == ScenePaintRadial {
-				p.Radius *= math.Max(sx, sy)
-				p.StartRadius *= math.Max(sx, sy)
+		if ex.Bounds.Width() > 1e-6 && ex.Bounds.Height() > 1e-6 {
+			sx := dst.Width() / ex.Bounds.Width()
+			sy := dst.Height() / ex.Bounds.Height()
+			ex.Start = gfxgo.Pt(dst.Min.X+(ex.Start.X-ex.Bounds.Min.X)*sx, dst.Min.Y+(ex.Start.Y-ex.Bounds.Min.Y)*sy)
+			ex.End = gfxgo.Pt(dst.Min.X+(ex.End.X-ex.Bounds.Min.X)*sx, dst.Min.Y+(ex.End.Y-ex.Bounds.Min.Y)*sy)
+			if cp.Kind == ScenePaintRadial {
+				ex.Radius *= math.Max(sx, sy)
+				ex.StartRadius *= math.Max(sx, sy)
 			}
 		}
-		p.Bounds = dst
+		ex.Bounds = dst
 	case ScenePaintPathGradient, ScenePaintImage:
-		p.Bounds = dst
+		ex.Bounds = dst
 	}
-	return p
+	return cp
 }
 
 // pptxRenderTableCell3DBevel 绘制表格单元格<a:cell3D>立体倒角高光与暗面斜面内边框
@@ -20511,7 +20397,7 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 	applyRotFlag := func(p ScenePaint) ScenePaint {
 		if fill.HasRotateWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
 			rw := fill.RotateWithShape
-			p.RotateWithShape = &rw
+			p.ensureExtra().RotateWithShape = &rw
 		}
 		return p
 	}
@@ -20563,20 +20449,21 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 		p0 := gfxgo.Pt(cx-dx*halfLen, cy-dy*halfLen)
 		p1 := gfxgo.Pt(cx+dx*halfLen, cy+dy*halfLen)
 		p := LinearScenePaint(p0, p1, stops)
-		p.Bounds = bounds
+		ex := p.ensureExtra()
+		ex.Bounds = bounds
 		if hasTileRect {
-			p.TileRect = gb
+			ex.TileRect = gb
 		}
 		switch flipMode {
 		case "x", "y", "xy":
-			p.GradientFlip = flipMode
-			p.Spread = gfxgo.SpreadReflect
+			ex.GradientFlip = flipMode
+			ex.Spread = gfxgo.SpreadReflect
 			if !hasTileRect {
-				p.End = gfxgo.Pt(cx, cy)
+				ex.End = gfxgo.Pt(cx, cy)
 			}
 		default:
 			if hasTileRect {
-				p.Spread = gfxgo.SpreadRepeat
+				ex.Spread = gfxgo.SpreadRepeat
 			}
 		}
 		return applyRotFlag(p)
@@ -20584,13 +20471,14 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 	ft := fill.FillToRect
 	if fill.PathType == "rect" || fill.PathType == "shape" {
 		p := PathGradientScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops)
+		ex := p.ensureExtra()
 		if hasTileRect {
-			p.TileRect = gb
-			p.Spread = gfxgo.SpreadRepeat
+			ex.TileRect = gb
+			ex.Spread = gfxgo.SpreadRepeat
 		}
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-			p.GradientFlip = flipMode
-			p.Spread = gfxgo.SpreadReflect
+			ex.GradientFlip = flipMode
+			ex.Spread = gfxgo.SpreadReflect
 		}
 		return applyRotFlag(p)
 	}
@@ -20611,19 +20499,20 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 		r = 1
 	}
 	p := RadialScenePaint(center, r, stops)
-	p.Bounds = bounds
-	p.FillToRect = [4]float64{ft.L, ft.T, ft.R, ft.B}
-	p.PathType = fill.PathType
-	if p.PathType == "" {
-		p.PathType = "circle"
+	ex := p.ensureExtra()
+	ex.Bounds = bounds
+	ex.FillToRect = [4]float64{ft.L, ft.T, ft.R, ft.B}
+	ex.PathType = fill.PathType
+	if ex.PathType == "" {
+		ex.PathType = "circle"
 	}
 	if hasTileRect {
-		p.TileRect = gb
-		p.Spread = gfxgo.SpreadRepeat
+		ex.TileRect = gb
+		ex.Spread = gfxgo.SpreadRepeat
 	}
 	if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-		p.GradientFlip = flipMode
-		p.Spread = gfxgo.SpreadReflect
+		ex.GradientFlip = flipMode
+		ex.Spread = gfxgo.SpreadReflect
 	}
 	return applyRotFlag(p)
 }
@@ -20712,8 +20601,10 @@ func pptxSamplePathSegments(p gfxgo.Path) [][4]float64 {
 // 入参: p 原始场景画刷, bounds 形状局部包围盒(pt), _ 保留形状轮廓参数
 // 返回: ScenePaint 供光栅与SVG渲染引擎直接消费的原生场景画刷
 func pptxResolveShapePaintForRender(p ScenePaint, bounds gfxgo.Rect, _ *gfxgo.Path) ScenePaint {
-	if (p.Kind == ScenePaintRadial || p.Kind == ScenePaintPathGradient) && p.Bounds.Empty() && bounds.Width() > 1e-3 && bounds.Height() > 1e-3 {
-		p.Bounds = bounds
+	if (p.Kind == ScenePaintRadial || p.Kind == ScenePaintPathGradient) && p.bounds().Empty() && bounds.Width() > 1e-3 && bounds.Height() > 1e-3 {
+		cp := *cloneScenePaintPtr(&p)
+		cp.ensureExtra().Bounds = bounds
+		return cp
 	}
 	return p
 }
@@ -20977,15 +20868,6 @@ func pptxResolveRawPHType(el *pptxRawElement, master *pptxMaster, layout *pptxLa
 // pptxCollectHFPlaceholders 递归收集元素树中出现的页眉页脚日期页码占位符类型（含靠phIdx继承类型的占位符）
 // 入参: elems 原始元素切片, master 所属母版数据, layout 所属版式数据, requireVisible 是否要求具备可见内容, out 输出类型集合
 func pptxCollectHFPlaceholders(elems []*pptxRawElement, master *pptxMaster, layout *pptxLayout, requireVisible bool, out map[string]bool) {
-	pptxCollectHFPlaceholdersDepth(elems, master, layout, requireVisible, out, 0)
-}
-
-// pptxCollectHFPlaceholdersDepth 带深度保护递归收集元素树中出现的页眉页脚日期页码占位符类型
-// 入参: elems 原始元素切片, master 所属母版数据, layout 所属版式数据, requireVisible 是否要求具备可见内容, out 输出类型集合, depth 当前递归深度
-func pptxCollectHFPlaceholdersDepth(elems []*pptxRawElement, master *pptxMaster, layout *pptxLayout, requireVisible bool, out map[string]bool, depth int) {
-	if depth >= pptxMaxGroupDepth {
-		return
-	}
 	for _, el := range elems {
 		if el == nil || el.hidden {
 			continue
@@ -20997,7 +20879,7 @@ func pptxCollectHFPlaceholdersDepth(elems []*pptxRawElement, master *pptxMaster,
 			}
 		}
 		if len(el.children) > 0 {
-			pptxCollectHFPlaceholdersDepth(el.children, master, layout, requireVisible, out, depth+1)
+			pptxCollectHFPlaceholders(el.children, master, layout, requireVisible, out)
 		}
 	}
 }
@@ -21572,39 +21454,43 @@ func pptxSlideFingerprintWithCache(s *Slide, mediaCache *pptxMediaDigestCache) [
 		wByte(1)
 		wByte(byte(p.Kind))
 		wColor(p.Color)
-		wColor(p.BackgroundColor)
-		wPoint(p.Start)
-		wPoint(p.End)
-		wFloat(p.StartRadius)
-		wFloat(p.Radius)
-		wFloat(p.StartAngle)
-		wFloat(p.EndAngle)
-		wByte(uint8(p.Spread))
-		wInt(len(p.Stops))
-		for _, st := range p.Stops {
+		var ex ScenePaintExtra
+		if p.Extra != nil {
+			ex = *p.Extra
+		}
+		wColor(ex.BackgroundColor)
+		wPoint(ex.Start)
+		wPoint(ex.End)
+		wFloat(ex.StartRadius)
+		wFloat(ex.Radius)
+		wFloat(ex.StartAngle)
+		wFloat(ex.EndAngle)
+		wByte(uint8(ex.Spread))
+		wInt(len(ex.Stops))
+		for _, st := range ex.Stops {
 			wFloat(st.Offset)
 			wColor(st.Color)
 		}
-		wRect(p.Bounds)
+		wRect(ex.Bounds)
 		for i := 0; i < 4; i++ {
-			wFloat(p.FillToRect[i])
+			wFloat(ex.FillToRect[i])
 		}
-		wRect(p.TileRect)
-		wStr(p.GradientFlip)
-		wStr(p.PathType)
-		wStr(p.Pattern)
-		wBytes(p.ImageData)
-		wStr(p.ImageFormat)
-		wBool(p.Tile)
-		wFloat(p.TileScaleX)
-		wFloat(p.TileScaleY)
-		wFloat(p.TileOffsetX)
-		wFloat(p.TileOffsetY)
-		wStr(p.TileFlip)
-		wStr(p.TileAlign)
-		wRect(p.Crop)
-		wImgEff(p.ImageEffects)
-		wBoolPtr(p.RotateWithShape)
+		wRect(ex.TileRect)
+		wStr(ex.GradientFlip)
+		wStr(ex.PathType)
+		wStr(ex.Pattern)
+		wBytes(ex.ImageData)
+		wStr(ex.ImageFormat)
+		wBool(ex.Tile)
+		wFloat(ex.TileScaleX)
+		wFloat(ex.TileScaleY)
+		wFloat(ex.TileOffsetX)
+		wFloat(ex.TileOffsetY)
+		wStr(ex.TileFlip)
+		wStr(ex.TileAlign)
+		wRect(ex.Crop)
+		wImgEff(ex.ImageEffects)
+		wBoolPtr(ex.RotateWithShape)
 	}
 	wLineEnd := func(le *SceneLineEnd) {
 		if le == nil {
@@ -21627,15 +21513,16 @@ func pptxSlideFingerprintWithCache(s *Slide, mediaCache *pptxMediaDigestCache) [
 		wInt(int(st.Cap))
 		wInt(int(st.Join))
 		wFloat(st.MiterLimit)
-		wInt(len(st.Dash))
-		for _, d := range st.Dash {
+		dash := st.dash()
+		wInt(len(dash))
+		for _, d := range dash {
 			wFloat(d)
 		}
-		wFloat(st.DashOffset)
-		wLineEnd(st.HeadEnd)
-		wLineEnd(st.TailEnd)
-		wStr(st.Compound)
-		wStr(st.Align)
+		wFloat(st.dashOffset())
+		wLineEnd(st.headEnd())
+		wLineEnd(st.tailEnd())
+		wStr(st.compound())
+		wStr(st.align())
 	}
 	wPath := func(p *gfxgo.Path) {
 		if p == nil || p.Empty() {
@@ -22955,15 +22842,8 @@ func pptxResolveDirectSlideMasterLayout(p *Presentation, sl *Slide) (*SlideMaste
 
 // pptxOverlayPublicThemeChecked 将覆盖主题叠加至基础themeData副本并对RawXML执行MCE预处理与错误传播
 // 入参: base 基础主题数据, ovr 覆盖主题公开模型
-// 返回: *themeData 叠加后的主题数据副本, error MCE校验或深度超限错误
+// 返回: *themeData 叠加后的主题数据副本, error MCE校验错误
 func pptxOverlayPublicThemeChecked(base *themeData, ovr *Theme) (*themeData, error) {
-	return pptxOverlayPublicThemeCheckedWithDepth(base, ovr, 0)
-}
-
-// pptxOverlayPublicThemeCheckedWithDepth 按指定MCE深度上限将覆盖主题叠加至基础themeData副本
-// 入参: base 基础主题数据, ovr 覆盖主题公开模型, maxDepth MCE嵌套深度上限(0取默认，负值不限)
-// 返回: *themeData 叠加后的主题数据副本, error MCE校验或深度超限错误
-func pptxOverlayPublicThemeCheckedWithDepth(base *themeData, ovr *Theme, maxDepth int) (*themeData, error) {
 	if ovr == nil {
 		return base, nil
 	}
@@ -22980,13 +22860,7 @@ func pptxOverlayPublicThemeCheckedWithDepth(base *themeData, ovr *Theme, maxDept
 	cp.FmtScheme.LineStyles = append([]dmlStroke(nil), base.FmtScheme.LineStyles...)
 	cp.FmtScheme.BgFillStyles = append([]dmlFill(nil), base.FmtScheme.BgFillStyles...)
 	if len(ovr.RawXML) > 0 {
-		var processed []byte
-		var err error
-		if maxDepth != 0 {
-			processed, err = preprocessMCEXML(ovr.RawXML, mceWithMaxDepth(maxDepth))
-		} else {
-			processed, err = preprocessMCEXML(ovr.RawXML)
-		}
+		processed, err := preprocessMCEXMLOwned(ovr.RawXML)
 		if err != nil {
 			return nil, err
 		}
@@ -23061,7 +22935,7 @@ func pptxOverlayPublicTheme(base *themeData, ovr *Theme) *themeData {
 
 // pptxResolveDirectThemeAndClrMapChecked 按Master->Layout->Slide继承链求值有效主题并向上传播Theme/ThemeOverride的MCE错误
 // 入参: p 演示文稿模型, master 关联母版, layout 关联版式, sl 目标幻灯片
-// 返回: *themeData 有效主题数据, map[string]string 有效颜色映射表, error MCE校验或深度超限错误
+// 返回: *themeData 有效主题数据, map[string]string 有效颜色映射表, error MCE校验错误
 func pptxResolveDirectThemeAndClrMapChecked(p *Presentation, master *SlideMaster, layout *SlideLayout, sl *Slide) (*themeData, map[string]string, error) {
 	var baseTheme *Theme
 	if master != nil && master.Theme != nil {
@@ -23073,18 +22947,14 @@ func pptxResolveDirectThemeAndClrMapChecked(p *Presentation, master *SlideMaster
 	if err != nil {
 		return nil, nil, err
 	}
-	maxDepth := 0
-	if p != nil && p.srcPkg != nil {
-		maxDepth = p.srcPkg.maxDepth
-	}
 	if layout != nil && layout.ThemeOverride != nil {
-		th, err = pptxOverlayPublicThemeCheckedWithDepth(th, layout.ThemeOverride, maxDepth)
+		th, err = pptxOverlayPublicThemeChecked(th, layout.ThemeOverride)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 	if sl != nil && sl.ThemeOverride != nil {
-		th, err = pptxOverlayPublicThemeCheckedWithDepth(th, sl.ThemeOverride, maxDepth)
+		th, err = pptxOverlayPublicThemeChecked(th, sl.ThemeOverride)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -23200,10 +23070,10 @@ func pptxResolveDirectBgRef(ref *SlideBackgroundRef, bounds gfxgo.Rect, th *them
 // pptxRenderDirectBackground 将内存模型幻灯片/版式/母版三级继承背景直接渲染至PageScene
 // 入参: scene 目标页面场景, pageRect 页面矩形, master 关联母版, layout 关联版式, sl 目标幻灯片, th 生效主题数据, clrMap 颜色映射表
 func pptxRenderDirectBackground(scene *PageScene, pageRect gfxgo.Rect, master *SlideMaster, layout *SlideLayout, sl *Slide, th *themeData, clrMap map[string]string) {
-	if sl != nil && len(sl.BackgroundImage) > 0 && !sl.BackgroundTile && (sl.Background == nil || sl.Background.Kind != ScenePaintImage || !sl.Background.Tile) {
+	if sl != nil && len(sl.BackgroundImage) > 0 && !sl.BackgroundTile && (sl.Background == nil || sl.Background.Kind != ScenePaintImage || !sl.Background.tile()) {
 		var imgEff *SceneImageEffects
 		if sl.Background != nil {
-			imgEff = sl.Background.ImageEffects
+			imgEff = sl.Background.imageEffects()
 		}
 		scene.AddImage(&SceneImage{
 			Data:         sl.BackgroundImage,
@@ -23526,10 +23396,6 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 	if el.Hidden {
 		return
 	}
-	if depth >= pptxMaxGroupDepth {
-		pptxEmitWarning(nil, fonts, "render", "pptxGroupDepthLimit", "", fmt.Sprintf("pptx direct render group nesting depth %d reached limit %d", depth, pptxMaxGroupDepth))
-		return
-	}
 	startElemIdx := len(scene.Elements)
 	if slideIdx >= 0 && el.ShapeID > 0 {
 		defer pptxTagSceneElementsSourceRef(scene, startElemIdx, slideIdx, el.ShapeID, el.Name)
@@ -23707,15 +23573,16 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 		}
 		if el.ImageTile {
 			tp := ImageScenePaint(imgData, imgFmt, localBounds)
-			tp.Crop = el.Crop
-			tp.Tile = true
-			tp.TileScaleX = el.ImageTileScaleX
-			tp.TileScaleY = el.ImageTileScaleY
-			tp.TileOffsetX = el.ImageTileOffsetX
-			tp.TileOffsetY = el.ImageTileOffsetY
-			tp.TileFlip = el.ImageTileFlip
-			tp.TileAlign = el.ImageTileAlign
-			tp.ImageEffects = el.ImageEffects
+			ex := tp.ensureExtra()
+			ex.Crop = el.Crop
+			ex.Tile = true
+			ex.TileScaleX = el.ImageTileScaleX
+			ex.TileScaleY = el.ImageTileScaleY
+			ex.TileOffsetX = el.ImageTileOffsetX
+			ex.TileOffsetY = el.ImageTileOffsetY
+			ex.TileFlip = el.ImageTileFlip
+			ex.TileAlign = el.ImageTileAlign
+			ex.ImageEffects = el.ImageEffects
 			var pb gfxgo.PathBuilder
 			pb.AddRect(localBounds)
 			scene.AddPath(&ScenePath{Path: pb.Build(), Fill: tp, FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1, Effects: imgEffects})
@@ -23806,7 +23673,7 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 			return
 		}
 		mat := pptxUnflippedTransformMatrix(xf, grpScale, parentFlipH, parentFlipV)
-		elems := renderSmartArtPartsToSceneElementsWithLimits(el.SmartArt, th, clrMap, fonts, gfxgo.RectXYWH(0, 0, xf.W, xf.H), resolveSmartArtLimits(grpScale.srcPkg, fonts, el.srcPartPath))
+		elems := renderSmartArtPartsToSceneElements(el.SmartArt, th, clrMap, fonts, gfxgo.RectXYWH(0, 0, xf.W, xf.H))
 		if len(elems) > 0 {
 			scene.PushGroup(&SceneGroup{Opacity: 1, Matrix: mat, Effects: cloneSceneEffectsPtr(el.Effects)})
 			scene.Elements = append(scene.Elements, elems...)
@@ -23865,8 +23732,26 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 			Scene3D:        dmlScene3DFromPublic(el.Scene3D),
 			Shape3D:        dmlShape3DFromPublic(el.Shape3D),
 		}
-		if el.TextAutoFit == "shape" && len(el.Paragraphs) > 0 {
-			xf = pptxApplyShapeAutoFit(xf, sp, el, fonts)
+		var autoFitPre pptxCellPreLayout
+		var resolvedParas []SlideParagraph
+		if len(el.Paragraphs) > 0 {
+			resolvedParas = pptxResolveDirectAutoBullets(el.Paragraphs)
+		}
+		if el.TextAutoFit == "shape" && len(resolvedParas) > 0 {
+			if !grpScale.active && el.ShapeID > 0 && grpScale.shapeAutoFit != nil {
+				if anc, ok := grpScale.shapeAutoFit[el.ShapeID]; ok && anc.autoFitDone {
+					xf = anc.xf
+					autoFitPre = anc.preLayout
+				} else {
+					elWork := el
+					elWork.Paragraphs = resolvedParas
+					xf, autoFitPre = pptxApplyShapeAutoFitWithLayout(xf, sp, elWork, fonts)
+				}
+			} else {
+				elWork := el
+				elWork.Paragraphs = resolvedParas
+				xf, autoFitPre = pptxApplyShapeAutoFitWithLayout(xf, sp, elWork, fonts)
+			}
 			sp.Transform = xf
 			if !hasShear {
 				mat = dmlTransformMatrix(xf)
@@ -23878,29 +23763,30 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 		}
 		effFillPtr := el.Fill
 		if el.UseGroupFill && grpScale.hasGrpFill && grpScale.grpPaint != nil {
-			gp := *grpScale.grpPaint
+			gp := *cloneScenePaintPtr(grpScale.grpPaint)
 			if !grpScale.grpBounds.Empty() && (gp.Kind == ScenePaintLinear || gp.Kind == ScenePaintRadial || gp.Kind == ScenePaintPathGradient || gp.Kind == ScenePaintImage) {
 				childToGroup := mat
 				if !grpScale.toGroupMat.IsZero() && !grpScale.toGroupMat.IsIdentity() {
 					childToGroup = grpScale.toGroupMat.Mul(mat)
 				}
 				if inv, ok := childToGroup.Invert(); ok {
+					ex := gp.ensureExtra()
 					switch gp.Kind {
 					case ScenePaintLinear:
-						gp.Start = inv.TransformPoint(gp.Start)
-						gp.End = inv.TransformPoint(gp.End)
+						ex.Start = inv.TransformPoint(ex.Start)
+						ex.End = inv.TransformPoint(ex.End)
 					case ScenePaintRadial:
-						gp.Start = inv.TransformPoint(gp.Start)
-						gp.End = inv.TransformPoint(gp.End)
+						ex.Start = inv.TransformPoint(ex.Start)
+						ex.End = inv.TransformPoint(ex.End)
 						a := inv.AffineParams()
 						sc := 0.5 * (math.Hypot(a[0], a[1]) + math.Hypot(a[2], a[3]))
 						if sc > 1e-6 {
-							gp.Radius *= sc
-							gp.StartRadius *= sc
+							ex.Radius *= sc
+							ex.StartRadius *= sc
 						}
-						gp.Bounds = grpScale.grpBounds.Transform(inv)
+						ex.Bounds = grpScale.grpBounds.Transform(inv)
 					case ScenePaintPathGradient, ScenePaintImage:
-						gp.Bounds = grpScale.grpBounds.Transform(inv)
+						ex.Bounds = grpScale.grpBounds.Transform(inv)
 					}
 				}
 			}
@@ -23944,11 +23830,11 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 				var headEnd, tailEnd dmlLineEnd
 				if hasStroke {
 					stPtr = el.Stroke
-					if el.Stroke.HeadEnd != nil {
-						headEnd = dmlLineEnd{Type: el.Stroke.HeadEnd.Type, Width: el.Stroke.HeadEnd.Width, Length: el.Stroke.HeadEnd.Length, Cap: el.Stroke.Cap}
+					if he := el.Stroke.headEnd(); he != nil {
+						headEnd = dmlLineEnd{Type: he.Type, Width: he.Width, Length: he.Length, Cap: el.Stroke.Cap}
 					}
-					if el.Stroke.TailEnd != nil {
-						tailEnd = dmlLineEnd{Type: el.Stroke.TailEnd.Type, Width: el.Stroke.TailEnd.Width, Length: el.Stroke.TailEnd.Length, Cap: el.Stroke.Cap}
+					if te := el.Stroke.tailEnd(); te != nil {
+						tailEnd = dmlLineEnd{Type: te.Type, Width: te.Width, Length: te.Length, Cap: el.Stroke.Cap}
 					}
 				}
 				hasHead := stPtr != nil && isArrowLineEnd(headEnd)
@@ -24128,8 +24014,7 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 				tbOpts.grpFillBounds = grpScale.grpBounds
 				tbOpts.textToGroupMat = textToGrp
 			}
-			paras := pptxResolveDirectAutoBullets(el.Paragraphs)
-			pptxRenderTextBox(scene, fonts, textRect.Width(), textRect.Height(), tbOpts, paras, textMat, textFullMat, effLinkURI, "", 0, 0)
+			pptxRenderTextBoxWithPreLayout(scene, fonts, textRect.Width(), textRect.Height(), tbOpts, resolvedParas, textMat, textFullMat, effLinkURI, "", 0, 0, autoFitPre)
 		} else if effLinkURI != "" {
 			scene.Links = append(scene.Links, SceneLink{Bounds: gfxgo.RectXYWH(0, 0, xf.W, xf.H).Transform(fullMat), URI: effLinkURI, TargetPage: -1})
 		}
@@ -24718,13 +24603,10 @@ func pptxInheritDirectElementStyle(el SlideElement, master *SlideMaster, layout 
 	return pptxInheritDirectElementStyleDepth(el, master, layout, defaultTxStyle, th, clrMap, 0)
 }
 
-// pptxInheritDirectElementStyleDepth 带递归深度保护执行内存元素占位符与文本样式链继承
+// pptxInheritDirectElementStyleDepth 递归执行内存元素占位符与文本样式链继承
 // 入参: el 待继承元素, master 所属母版指针, layout 所属版式指针, defaultTxStyle 演示文稿默认文本样式链, th 生效主题数据, clrMap 颜色映射表, depth 当前组合递归深度
 // 返回: SlideElement 合并占位符与全部文本样式后的元素副本
 func pptxInheritDirectElementStyleDepth(el SlideElement, master *SlideMaster, layout *SlideLayout, defaultTxStyle *SlideTextStyle, th *themeData, clrMap map[string]string, depth int) SlideElement {
-	if depth >= pptxMaxGroupDepth {
-		return el
-	}
 	var mph, lph *SlideElement
 	if el.Placeholder != "" || el.PlaceholderIndex != "" {
 		reqPHType := el.Placeholder
@@ -25147,9 +25029,6 @@ func pptxCollectDirectHFTexts(master *SlideMaster, layout *SlideLayout) map[stri
 // pptxCollectDirectShapeBounds 递归收集内存SlideElement列表中各形状ID对应的页内包围盒（正确应用组合chOff/chExt偏移与缩放）
 // 入参: elems 元素指针列表, parentMat 父级累计变换矩阵, grpScale 父组合非等比缩放传播映射, out 输出形状ID到包围盒映射表, depth 当前递归深度
 func pptxCollectDirectShapeBounds(elems []*SlideElement, parentMat gfxgo.Matrix, grpScale pptxGroupScaleMap, out map[uint32]gfxgo.Rect, depth int) {
-	if depth >= pptxMaxGroupDepth {
-		return
-	}
 	for _, el := range elems {
 		if el == nil || el.Hidden {
 			continue
@@ -25242,9 +25121,6 @@ func pptxCollectDirectShapeBounds(elems []*SlideElement, parentMat gfxgo.Matrix,
 // pptxCollectResolvedShapeBounds 递归收集已解析幻灯片元素中各形状ID对应的页内包围盒（正确应用组合chOff/chExt偏移与缩放）
 // 入参: elems 已解析元素列表, parentMat 父级累计变换矩阵, grpScale 父组合非等比缩放传播映射, out 输出形状ID到包围盒映射表, depth 当前递归深度
 func pptxCollectResolvedShapeBounds(elems []*pptxResolvedElement, parentMat gfxgo.Matrix, grpScale pptxGroupScaleMap, out map[uint32]gfxgo.Rect, depth int) {
-	if depth >= pptxMaxGroupDepth {
-		return
-	}
 	for _, el := range elems {
 		if el == nil || el.model.Hidden {
 			continue
@@ -25527,15 +25403,20 @@ func pptxRenderDirectSlideWithZoomDepth(ctx context.Context, p *Presentation, in
 			}
 			expXF := origXF
 			expanded := false
+			autoFitDone := false
+			var preLayout pptxCellPreLayout
 			if ev.TextAutoFit == "shape" && len(ev.Paragraphs) > 0 {
-				expXF = pptxApplyShapeAutoFit(origXF, sp, ev, fonts)
+				evWork := ev
+				evWork.Paragraphs = pptxResolveDirectAutoBullets(ev.Paragraphs)
+				expXF, preLayout = pptxApplyShapeAutoFitWithLayout(origXF, sp, evWork, fonts)
 				expanded = math.Abs(expXF.X-origXF.X) > 0.1 || math.Abs(expXF.Y-origXF.Y) > 0.1 || math.Abs(expXF.W-origXF.W) > 0.1 || math.Abs(expXF.H-origXF.H) > 0.1
+				autoFitDone = true
 			}
-			connAnchors[ev.ShapeID] = pptxShapeConnAnchor{xf: expXF, sp: sp, expanded: expanded}
+			connAnchors[ev.ShapeID] = pptxShapeConnAnchor{xf: expXF, sp: sp, expanded: expanded, autoFitDone: autoFitDone, preLayout: preLayout}
 		}
 		directElems = append(directElems, ev)
 	}
-	directZoomScale := pptxGroupScaleMap{zoomDepth: zoomDepth, srcPkg: p.srcPkg}
+	directZoomScale := pptxGroupScaleMap{zoomDepth: zoomDepth, srcPkg: p.srcPkg, shapeAutoFit: connAnchors}
 	if zoomDepth < 1 {
 		presPart := cleanOPCPartPath(p.srcPresPath)
 		if presPart == "" {
@@ -26883,18 +26764,29 @@ func pptxMapPrintPaint(p *ScenePaint, mode string, isTextOrStroke bool) {
 		return
 	}
 	p.Color = pptxMapPrintColor(p.Color, mode, isTextOrStroke)
-	p.BackgroundColor = pptxMapPrintColor(p.BackgroundColor, mode, isTextOrStroke)
-	for i := range p.Stops {
-		p.Stops[i].Color = pptxMapPrintColor(p.Stops[i].Color, mode, isTextOrStroke)
-	}
-	if p.Kind == ScenePaintImage {
-		if p.ImageEffects == nil {
-			p.ImageEffects = &SceneImageEffects{Grayscale: true}
-		} else {
-			cp := *p.ImageEffects
-			cp.Grayscale = true
-			p.ImageEffects = &cp
+	if p.Extra != nil {
+		ex := *p.Extra
+		ex.BackgroundColor = pptxMapPrintColor(ex.BackgroundColor, mode, isTextOrStroke)
+		if len(ex.Stops) > 0 {
+			stops := make([]SceneGradientStop, len(ex.Stops))
+			for i, st := range ex.Stops {
+				st.Color = pptxMapPrintColor(st.Color, mode, isTextOrStroke)
+				stops[i] = st
+			}
+			ex.Stops = stops
 		}
+		if p.Kind == ScenePaintImage {
+			if ex.ImageEffects == nil {
+				ex.ImageEffects = &SceneImageEffects{Grayscale: true}
+			} else {
+				cp := *ex.ImageEffects
+				cp.Grayscale = true
+				ex.ImageEffects = &cp
+			}
+		}
+		p.Extra = &ex
+	} else if p.Kind == ScenePaintImage {
+		p.Extra = &ScenePaintExtra{ImageEffects: &SceneImageEffects{Grayscale: true}}
 	}
 }
 
@@ -27857,15 +27749,15 @@ func (s *Slide) PlainText() string {
 		return ""
 	}
 	var parts []string
-	var walk func(el SlideElement, depth int)
-	walk = func(el SlideElement, depth int) {
-		if el.Hidden || depth >= pptxMaxGroupDepth {
+	var walk func(el SlideElement)
+	walk = func(el SlideElement) {
+		if el.Hidden {
 			return
 		}
 		switch el.Kind {
 		case "group":
 			for _, ch := range el.Children {
-				walk(ch, depth+1)
+				walk(ch)
 			}
 		case "table":
 			if el.Table == nil {
@@ -27907,7 +27799,7 @@ func (s *Slide) PlainText() string {
 	}
 	for _, el := range s.Elements {
 		if el != nil {
-			walk(*el, 0)
+			walk(*el)
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -28332,7 +28224,7 @@ func (p *Presentation) PageScene(ctx context.Context, index int, opts ...ReaderO
 	return sc, nil
 }
 
-// Layout 直接从内存Presentation执行零ZIP往返矢量排版并返回全部幻灯片的PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithWarning/WithSkipHiddenSlides/WithLayoutWorkers/WithMaxPages）
+// Layout 直接从内存Presentation执行零ZIP往返矢量排版并返回全部幻灯片的PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithWarning/WithSkipHiddenSlides/WithLayoutWorkers）
 // 入参: ctx 取消上下文，nil采用Background, opts 可选阅读器与字体配置项
 // 返回: []*PageScene 全部幻灯片的页面场景切片, error 参数、取消或排版错误
 func (p *Presentation) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
@@ -28360,9 +28252,6 @@ func (p *Presentation) Layout(ctx context.Context, opts ...ReaderOption) ([]*Pag
 			continue
 		}
 		targets = append(targets, i)
-		if cfg.maxPages > 0 && len(targets) >= cfg.maxPages {
-			break
-		}
 	}
 	if len(targets) == 0 {
 		return make([]*PageScene, 0), nil
@@ -28896,41 +28785,11 @@ func (p *pptxProvider) pptxSlideNumber(slideIdx int) int {
 	return pptxEffectiveFirstSlideNum(p.firstSlideNum, p.hasFirstSlideNum) + origIdx
 }
 
-// pptxPreprocessMCE 结合当前OPC包深度限额对PPTX XML原始字节执行MCE预处理
+// pptxPreprocessMCE 对PPTX XML原始字节执行ECMA-376 Part 3 MCE预处理
 // 入参: data 原始XML字节切片, opts 可选MCE配置项
-// 返回: []byte 预处理后的XML字节切片, error MCE校验或深度超限错误
+// 返回: []byte 预处理后的XML字节切片, error MCE校验错误
 func (p *pptxProvider) pptxPreprocessMCE(data []byte, opts ...mceOption) ([]byte, error) {
-	if p != nil && p.pkg != nil && p.pkg.maxDepth != 0 {
-		allOpts := make([]mceOption, 0, len(opts)+1)
-		allOpts = append(allOpts, mceWithMaxDepth(p.pkg.maxDepth))
-		allOpts = append(allOpts, opts...)
-		return preprocessMCEXML(data, allOpts...)
-	}
-	return preprocessMCEXML(data, opts...)
-}
-
-// pptxLimitsFor 按当前OPC包ContainerLimits构造指定部件的PPTX解析与渲染限额控制对象
-// 入参: part 部件路径, fonts 可选字体目录
-// 返回: *pptxParseLimits PPTX限额控制对象
-func (p *pptxProvider) pptxLimitsFor(part string, fonts *fontCatalog) *pptxParseLimits {
-	if p == nil {
-		return resolvePPTXLimits(nil, fonts, part)
-	}
-	return resolvePPTXLimits(p.pkg, fonts, part)
-}
-
-// pptxTimingCloneLimits 返回当前OPC包下导出深拷贝时间轴树时应采用的最大深度与节点数上限（<=0不限）
-// 返回: int 最大时间轴深度, int 最大时间轴节点数
-func (p *pptxProvider) pptxTimingCloneLimits() (int, int) {
-	if p == nil || p.pkg == nil {
-		return pptxMaxTimingDepth, pptxMaxTimingNodes
-	}
-	maxD := resolveOPCDepthLimit(p.pkg, pptxMaxTimingDepth)
-	maxN := pptxMaxTimingNodes
-	if p.pkg.maxDepth < 0 || p.pkg.rawMaxPartBytes < 0 {
-		maxN = 0
-	}
-	return maxD, maxN
+	return preprocessMCEXMLOwned(data, opts...)
 }
 
 // pptxLoadNotesMasterInternal 线程安全懒加载并缓存备注母版内部主题、颜色映射、notesStyle与占位符模板
@@ -28961,7 +28820,6 @@ func (p *pptxProvider) pptxLoadNotesMasterInternal(notesPath string) (*pptxNotes
 			}
 		} else if len(data) > 0 {
 			exactPath := pptxExactPartPath(p.pkg, nmPath)
-			nmLim := p.pptxLimitsFor(exactPath, nil)
 			clrMap := pptxCloneStringMap(pptxDefaultClrMap)
 			var notesStyle pptxListStyle
 			var elems []*pptxRawElement
@@ -28975,7 +28833,7 @@ func (p *pptxProvider) pptxLoadNotesMasterInternal(notesPath string) (*pptxNotes
 					clrMap = pptxScanClrMap(sc)
 				case "spTree":
 					if sc.kind == xmlStart {
-						elems = pptxScanShapeTreeWithLimits(sc, exactPath, nmLim)
+						elems = pptxScanShapeTree(sc, exactPath)
 					}
 				case "notesStyle":
 					if sc.kind == xmlStart {
@@ -28990,19 +28848,19 @@ func (p *pptxProvider) pptxLoadNotesMasterInternal(notesPath string) (*pptxNotes
 			}
 			pptxTagElementsPartPath(elems, exactPath)
 			var phs []*pptxRawElement
-			pptxCollectPlaceholdersWithLimits(elems, &phs, nmLim)
+			pptxCollectPlaceholders(elems, &phs)
 			themePath := pptxFindRelBySuffix(p.pkg, exactPath, relTypeTheme, "/theme")
 			var ts *pptxThemeStyle
 			if themePath != "" {
 				var terr error
-				ts, terr = p.pptxLoadThemeChecked(themePath)
+				ts, terr = p.pptxLoadThemeChecked(context.Background(), themePath)
 				if terr != nil {
 					return nil, terr
 				}
 			}
 			if ts == nil && p.defaultMaster != "" {
-				if defM, merr := p.pptxLoadMaster(p.defaultMaster); merr == nil && defM != nil && defM.themePath != "" {
-					ts, _ = p.pptxLoadThemeChecked(defM.themePath)
+				if defM, merr := p.pptxLoadMaster(context.Background(), p.defaultMaster); merr == nil && defM != nil && defM.themePath != "" {
+					ts, _ = p.pptxLoadThemeChecked(context.Background(), defM.themePath)
 				}
 			}
 			parsed = &pptxNotesMaster{
@@ -29056,7 +28914,6 @@ func (p *pptxProvider) pptxSlideHasNotesChecked(slideIdx int) (bool, error) {
 	}
 	var hasBg bool
 	var rawElems []*pptxRawElement
-	notesLim := p.pptxLimitsFor(notesPath, nil)
 	sc := acquireXMLScanner(data)
 	defer releaseXMLScanner(sc)
 	for sc.next() {
@@ -29068,7 +28925,7 @@ func (p *pptxProvider) pptxSlideHasNotesChecked(slideIdx int) (bool, error) {
 				hasBg = true
 			}
 		} else if sc.isLocal("spTree") {
-			rawElems = pptxScanShapeTreeWithLimits(sc, notesPath, notesLim)
+			rawElems = pptxScanShapeTree(sc, notesPath)
 		}
 	}
 	if hasBg {
@@ -29085,14 +28942,10 @@ func (p *pptxProvider) pptxSlideHasNotesChecked(slideIdx int) (bool, error) {
 	return false, nil
 }
 
-// pptxEffectiveSlideCount 返回受maxPages约束后的有效幻灯片页数上限
+// pptxEffectiveSlideCount 返回有效幻灯片数量
 // 返回: int 有效幻灯片数量
 func (p *pptxProvider) pptxEffectiveSlideCount() int {
-	n := len(p.slidePaths)
-	if p.maxPages > 0 && n > p.maxPages {
-		return p.maxPages
-	}
-	return n
+	return len(p.slidePaths)
 }
 
 // pptxEnsurePageMapChecked 懒构建并缓存统一分页模式下逻辑页码到幻灯片/备注页的映射表并上报备注页致命错误
@@ -29105,13 +28958,7 @@ func (p *pptxProvider) pptxEnsurePageMapChecked() ([]pptxPageSlot, error) {
 	}
 	slots := make([]pptxPageSlot, 0, len(p.slidePaths)*2)
 	for i := range p.slidePaths {
-		if p.maxPages > 0 && len(slots) >= p.maxPages {
-			break
-		}
 		slots = append(slots, pptxPageSlot{slideIdx: i, isNotes: false})
-		if p.maxPages > 0 && len(slots) >= p.maxPages {
-			break
-		}
 		hasNotes, err := p.pptxSlideHasNotesChecked(i)
 		if err != nil {
 			return nil, err
@@ -29229,7 +29076,7 @@ func (p *pptxProvider) pptxSlidePageSceneWithZoomDepth(ctx context.Context, slid
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIdx, len(p.slidePaths))
 	}
 	p.pptxEnsureEmbeddedFonts(fonts)
-	parsed, err := p.pptxLoadSlide(slideIdx)
+	parsed, err := p.pptxLoadSlide(ctx, slideIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -29240,10 +29087,10 @@ func (p *pptxProvider) pptxSlidePageSceneWithZoomDepth(ctx context.Context, slid
 		Background: gfxgo.White,
 	}
 	pageRect := gfxgo.RectXYWH(0, 0, p.width, p.height)
-	if len(parsed.bgImage) > 0 && !parsed.bgImgTile && (parsed.bgPaint == nil || parsed.bgPaint.Kind != ScenePaintImage || !parsed.bgPaint.Tile) {
+	if len(parsed.bgImage) > 0 && !parsed.bgImgTile && (parsed.bgPaint == nil || parsed.bgPaint.Kind != ScenePaintImage || !parsed.bgPaint.tile()) {
 		var imgEff *SceneImageEffects
 		if parsed.bgPaint != nil {
-			imgEff = parsed.bgPaint.ImageEffects
+			imgEff = parsed.bgPaint.imageEffects()
 		}
 		scene.AddImage(&SceneImage{
 			Data:         parsed.bgImage,
@@ -29302,13 +29149,16 @@ func (p *pptxProvider) pptxSlidePageSceneWithZoomDepth(ctx context.Context, slid
 		origXF := el.shapeProps.Transform
 		expXF := origXF
 		expanded := false
+		autoFitDone := false
+		var preLayout pptxCellPreLayout
 		if el.model.TextAutoFit == "shape" && len(el.model.Paragraphs) > 0 {
-			expXF = pptxApplyShapeAutoFit(origXF, el.shapeProps, el.model, fonts)
+			expXF, preLayout = pptxApplyShapeAutoFitWithLayout(origXF, el.shapeProps, el.model, fonts)
 			expanded = math.Abs(expXF.X-origXF.X) > 0.1 || math.Abs(expXF.Y-origXF.Y) > 0.1 || math.Abs(expXF.W-origXF.W) > 0.1 || math.Abs(expXF.H-origXF.H) > 0.1
+			autoFitDone = true
 		}
-		resolvedAnchors[el.model.ShapeID] = pptxShapeConnAnchor{xf: expXF, sp: el.shapeProps, expanded: expanded}
+		resolvedAnchors[el.model.ShapeID] = pptxShapeConnAnchor{xf: expXF, sp: el.shapeProps, expanded: expanded, autoFitDone: autoFitDone, preLayout: preLayout}
 	}
-	zoomScale := pptxGroupScaleMap{zoomDepth: zoomDepth}
+	zoomScale := pptxGroupScaleMap{zoomDepth: zoomDepth, shapeAutoFit: resolvedAnchors}
 	if zoomDepth < 1 {
 		zoomScale.renderZoomTarget = func(targetSlidePath string, targetSlideID int64) *PageScene {
 			targetIdx := -1
@@ -29378,7 +29228,7 @@ func (p *pptxProvider) pptxNotesPageScene(ctx context.Context, slideIdx int, fon
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := p.pptxLoadSlide(slideIdx)
+	parsed, err := p.pptxLoadSlide(ctx, slideIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -29401,7 +29251,7 @@ func (p *pptxProvider) pptxNotesPageScene(ctx context.Context, slideIdx int, fon
 	}), nil
 }
 
-// pageCount 返回演示文稿总逻辑页数（开启includeNotesPages时包含有备注幻灯片的备注页，受maxPages上限约束）
+// pageCount 返回演示文稿总逻辑页数（开启includeNotesPages时包含有备注幻灯片的备注页）
 // 入参: ctx 取消上下文, fonts 字体目录
 // 返回: int 总逻辑页数, error 取消错误
 func (p *pptxProvider) pageCount(ctx context.Context, fonts *fontCatalog) (int, error) {
@@ -29637,12 +29487,11 @@ func (p *pptxProvider) extractText(ctx context.Context) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		parsed, err := p.pptxLoadSlide(i)
+		parsed, err := p.pptxLoadSlide(ctx, i)
 		if err != nil {
 			return "", err
 		}
 		var pageParts []string
-		txtLim := p.pptxLimitsFor(parsed.slidePath, nil)
 		for _, el := range parsed.slideElems {
 			if el == nil || el.model.Hidden {
 				continue
@@ -29653,7 +29502,7 @@ func (p *pptxProvider) extractText(ctx context.Context) (string, error) {
 				}
 				continue
 			}
-			pptxCollectElementTextDepthWithLimits(el.model, &pageParts, 0, txtLim)
+			pptxCollectElementTextDepth(el.model, &pageParts, 0)
 		}
 		notesTxt, _, _, _, _, _, _, _, _, _, nerr := p.pptxLoadNotes(i, parsed.slidePath, parsed.theme, parsed.clrMap)
 		if nerr != nil {
@@ -29681,12 +29530,8 @@ func (p *pptxProvider) extractText(ctx context.Context) (string, error) {
 // 返回: []ExtractedTable 提取到的结构化表格列表, error 取消或解析错误
 func (p *pptxProvider) extractTables(ctx context.Context) ([]ExtractedTable, error) {
 	var out []ExtractedTable
-	tblLim := p.pptxLimitsFor(p.presPath, nil)
-	var walk func(slideIdx int, pageLabel string, elems []*pptxResolvedElement, seq *int, depth int) error
-	walk = func(slideIdx int, pageLabel string, elems []*pptxResolvedElement, seq *int, depth int) error {
-		if pptxLimitsGroupDepthExceeded(tblLim, depth, "extract") {
-			return nil
-		}
+	var walk func(slideIdx int, pageLabel string, elems []*pptxResolvedElement, seq *int) error
+	walk = func(slideIdx int, pageLabel string, elems []*pptxResolvedElement, seq *int) error {
 		for _, el := range elems {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -29695,7 +29540,7 @@ func (p *pptxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 				continue
 			}
 			if el.model.Kind == "group" {
-				if err := walk(slideIdx, pageLabel, el.children, seq, depth+1); err != nil {
+				if err := walk(slideIdx, pageLabel, el.children, seq); err != nil {
 					return err
 				}
 				continue
@@ -29739,7 +29584,7 @@ func (p *pptxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		parsed, err := p.pptxLoadSlide(i)
+		parsed, err := p.pptxLoadSlide(ctx, i)
 		if err != nil {
 			return nil, err
 		}
@@ -29748,7 +29593,7 @@ func (p *pptxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 			label = fmt.Sprintf("Slide %d", i+1)
 		}
 		seq := 0
-		if err := walk(i, label, parsed.slideElems, &seq, 0); err != nil {
+		if err := walk(i, label, parsed.slideElems, &seq); err != nil {
 			return nil, err
 		}
 	}
@@ -29764,7 +29609,7 @@ func (p *pptxProvider) outlines(ctx context.Context) ([]OutlineItem, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		parsed, err := p.pptxLoadSlide(i)
+		parsed, err := p.pptxLoadSlide(ctx, i)
 		if err != nil {
 			return nil, err
 		}
@@ -29826,6 +29671,11 @@ func (p *pptxProvider) close() error {
 	p.layouts = nil
 	p.slideCache = nil
 	p.slideLRU = nil
+	p.themeFlights = nil
+	p.themeOvrFlights = nil
+	p.masterFlights = nil
+	p.layoutFlights = nil
+	p.slideFlights = nil
 	p.bgCache = nil
 	p.decorCache = nil
 	p.notesMasterCached = nil
@@ -30253,23 +30103,19 @@ func (p *pptxProvider) pptxLoadTableStyles() error {
 	if err := pptxValidateXMLWellFormed(data, tsPath); err != nil {
 		return err
 	}
-	var mceOpts []mceOption
-	if p.pkg != nil && p.pkg.maxDepth != 0 {
-		mceOpts = append(mceOpts, mceWithMaxDepth(p.pkg.maxDepth))
-	}
-	tsMap, tsErr := parsePPTTableStylesChecked(data, mceOpts...)
+	tsMap, tsErr := parsePPTTableStylesChecked(data)
 	if tsErr != nil {
 		return tsErr
 	}
 	p.tableStyles = tsMap
 	var th *themeData
 	if p.defaultMaster != "" {
-		m, merr := p.pptxLoadMaster(p.defaultMaster)
+		m, merr := p.pptxLoadMaster(context.Background(), p.defaultMaster)
 		if merr != nil {
 			return merr
 		}
 		if m != nil && m.themePath != "" {
-			ts, terr := p.pptxLoadThemeChecked(m.themePath)
+			ts, terr := p.pptxLoadThemeChecked(context.Background(), m.themePath)
 			if terr != nil {
 				return terr
 			}
@@ -30278,8 +30124,8 @@ func (p *pptxProvider) pptxLoadTableStyles() error {
 			}
 		}
 	}
-	defs, perr := parseTableStylesDefWithThemeOpts(data, th, mceOpts...)
-	if perr != nil && (errors.Is(perr, ErrUnsupportedFormat) || errors.Is(perr, ErrLimitExceeded)) {
+	defs, perr := parseTableStylesDefWithThemeOpts(data, th)
+	if perr != nil && errors.Is(perr, ErrUnsupportedFormat) {
 		if p.strict {
 			return perr
 		}
@@ -30465,70 +30311,140 @@ func (p *pptxProvider) pptxEnsureEmbeddedFonts(fonts *fontCatalog) {
 	}
 }
 
-// pptxLoadThemeChecked 按路径懒加载并缓存主题样式方案并上报读取与XML语法校验错误
-// 入参: themePath 主题部件路径
-// 返回: *pptxThemeStyle 主题样式集合指针, error 读取或XML语法校验错误
-func (p *pptxProvider) pptxLoadThemeChecked(themePath string) (*pptxThemeStyle, error) {
-	key := normalizeOPCPartName(themePath)
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return pptxParseThemeStyle(nil, ""), nil
-	}
-	if ts, ok := p.themes[key]; ok {
-		p.mu.RUnlock()
-		return ts, nil
-	}
-	p.mu.RUnlock()
-	var rawData []byte
-	var data []byte
-	if key != "" {
-		var rerr error
-		rawData, rerr = p.pkg.readPart(key)
-		if rerr != nil {
-			if pptxIsFatalPartErr(rerr, p.strict) {
-				return nil, rerr
-			}
-		} else if len(rawData) > 0 {
-			processed, merr := p.pptxPreprocessMCE(rawData)
-			if merr != nil {
-				return nil, merr
-			}
-			if verr := pptxValidateXMLWellFormed(processed, key); verr != nil {
-				return nil, verr
-			}
-			data = processed
+// pptxLoadThemeChecked 按路径经SingleFlight与RLock快读懒加载并缓存主题样式方案并上报读取与XML语法校验错误
+// 入参: ctx 取消上下文, themePath 主题部件路径
+// 返回: *pptxThemeStyle 主题样式集合指针, error 取消、读取或XML语法校验错误
+func (p *pptxProvider) pptxLoadThemeChecked(ctx context.Context, themePath string) (*pptxThemeStyle, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
-	ts := pptxParseThemeStyle(data, key)
-	if len(rawData) > 0 && ts != nil && ts.theme != nil {
-		ts.theme.RawXML = bytes.Clone(rawData)
-	}
-	p.mu.Lock()
-	if p.closed || p.themes == nil {
+	key := normalizeOPCPartName(themePath)
+	for {
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return pptxParseThemeStyle(nil, ""), nil
+		}
+		if ts, ok := p.themes[key]; ok {
+			p.mu.RUnlock()
+			return ts, nil
+		}
+		p.mu.RUnlock()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return pptxParseThemeStyle(nil, ""), nil
+		}
+		if ts, ok := p.themes[key]; ok {
+			p.mu.Unlock()
+			return ts, nil
+		}
+		if call, waiting := p.themeFlights[key]; waiting {
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err == nil {
+				return call.val, nil
+			}
+			if !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
+		}
+		if p.themeFlights == nil {
+			p.themeFlights = make(map[string]*pptxFlight[*pptxThemeStyle], 4)
+		}
+		call := &pptxFlight[*pptxThemeStyle]{done: make(chan struct{})}
+		p.themeFlights[key] = call
 		p.mu.Unlock()
+		var ts *pptxThemeStyle
+		var ferr error
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed && ferr == nil {
+					if !p.closed && p.themes != nil {
+						if existing, ok := p.themes[key]; ok {
+							ts = existing
+						} else {
+							p.themes[key] = ts
+						}
+					}
+					call.val = ts
+				} else if completed {
+					call.err = ferr
+				} else {
+					call.err = errRenderCacheFlightPanicked
+				}
+				delete(p.themeFlights, key)
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			var rawData []byte
+			var data []byte
+			if key != "" {
+				var rerr error
+				rawData, rerr = p.pkg.readPart(key)
+				if rerr != nil {
+					if pptxIsFatalPartErr(rerr, p.strict) {
+						ferr = rerr
+						completed = true
+						return
+					}
+				} else if len(rawData) > 0 {
+					processed, merr := p.pptxPreprocessMCE(rawData)
+					if merr != nil {
+						ferr = merr
+						completed = true
+						return
+					}
+					if verr := pptxValidateXMLWellFormed(processed, key); verr != nil {
+						ferr = verr
+						completed = true
+						return
+					}
+					data = processed
+				}
+			}
+			ts = pptxParseThemeStyle(data, key)
+			if len(rawData) > 0 && ts != nil && ts.theme != nil {
+				ts.theme.RawXML = bytes.Clone(rawData)
+			}
+			completed = true
+		}()
+		if ferr != nil {
+			return nil, ferr
+		}
 		return ts, nil
 	}
-	if existing, ok := p.themes[key]; ok {
-		p.mu.Unlock()
-		return existing, nil
-	}
-	p.themes[key] = ts
-	p.mu.Unlock()
-	return ts, nil
 }
 
 // pptxApplyThemeOverrideChecked 按基础主题与覆盖主题路径懒加载并缓存叠加后的themeOverride主题并上报错误
-// 入参: base 基础主题样式集合指针, ovrPath 覆盖主题部件路径
-// 返回: *pptxThemeStyle 应用覆盖后的主题样式集合指针, error 读取或XML语法校验错误
-func (p *pptxProvider) pptxApplyThemeOverrideChecked(base *pptxThemeStyle, ovrPath string) (*pptxThemeStyle, error) {
-	return p.pptxApplyThemeOverrideCheckedData(base, ovrPath, nil, false)
+// 入参: ctx 取消上下文, base 基础主题样式集合指针, ovrPath 覆盖主题部件路径
+// 返回: *pptxThemeStyle 应用覆盖后的主题样式集合指针, error 取消、读取或XML语法校验错误
+func (p *pptxProvider) pptxApplyThemeOverrideChecked(ctx context.Context, base *pptxThemeStyle, ovrPath string) (*pptxThemeStyle, error) {
+	return p.pptxApplyThemeOverrideCheckedData(ctx, base, ovrPath, nil, false)
 }
 
-// pptxApplyThemeOverrideCheckedData 复用可选已读取且已校验的themeOverride字节懒计算并缓存叠加主题，避免重复读取与扫描
-// 入参: base 基础主题样式集合指针, ovrPath 覆盖主题部件路径, preData 可选已校验XML字节, hasPreData 是否已提供preData
-// 返回: *pptxThemeStyle 应用覆盖后的主题样式集合指针, error 读取或XML语法校验错误
-func (p *pptxProvider) pptxApplyThemeOverrideCheckedData(base *pptxThemeStyle, ovrPath string, preData []byte, hasPreData bool) (*pptxThemeStyle, error) {
+// pptxApplyThemeOverrideCheckedData 经SingleFlight与RLock快读复用可选已读取且已校验的themeOverride字节懒计算并缓存叠加主题
+// 入参: ctx 取消上下文, base 基础主题样式集合指针, ovrPath 覆盖主题部件路径, preData 可选已校验XML字节, hasPreData 是否已提供preData
+// 返回: *pptxThemeStyle 应用覆盖后的主题样式集合指针, error 取消、读取或XML语法校验错误
+func (p *pptxProvider) pptxApplyThemeOverrideCheckedData(ctx context.Context, base *pptxThemeStyle, ovrPath string, preData []byte, hasPreData bool) (*pptxThemeStyle, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	ovrKey := normalizeOPCPartName(ovrPath)
 	if ovrKey == "" {
 		return base, nil
@@ -30541,181 +30457,381 @@ func (p *pptxProvider) pptxApplyThemeOverrideCheckedData(base *pptxThemeStyle, o
 		}
 	}
 	cacheKey := baseKey + "\x00" + ovrKey
-	p.mu.RLock()
-	if p.closed {
+	for {
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return base, nil
+		}
+		if cached, ok := p.themeOverrides[cacheKey]; ok {
+			p.mu.RUnlock()
+			return cached, nil
+		}
 		p.mu.RUnlock()
-		return base, nil
-	}
-	if cached, ok := p.themeOverrides[cacheKey]; ok {
-		p.mu.RUnlock()
-		return cached, nil
-	}
-	p.mu.RUnlock()
-	data := preData
-	if !hasPreData {
-		var err error
-		data, err = p.pkg.readXMLPartMCE(ovrPath)
-		if err != nil {
-			if pptxIsFatalPartErr(err, p.strict) {
-				return nil, err
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return base, nil
+		}
+		if cached, ok := p.themeOverrides[cacheKey]; ok {
+			p.mu.Unlock()
+			return cached, nil
+		}
+		if call, waiting := p.themeOvrFlights[cacheKey]; waiting {
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-call.done
 			}
-			return base, nil
+			if call.err == nil {
+				return call.val, nil
+			}
+			if !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
 		}
-		if len(data) == 0 {
-			return base, nil
+		if p.themeOvrFlights == nil {
+			p.themeOvrFlights = make(map[string]*pptxFlight[*pptxThemeStyle], 4)
 		}
-		if verr := pptxValidateXMLWellFormed(data, ovrPath); verr != nil {
-			return nil, verr
-		}
-	} else if len(data) == 0 {
-		return base, nil
-	}
-	applied := pptxApplyThemeOverride(base, data, ovrPath)
-	p.mu.Lock()
-	if p.closed {
+		call := &pptxFlight[*pptxThemeStyle]{done: make(chan struct{})}
+		p.themeOvrFlights[cacheKey] = call
 		p.mu.Unlock()
+		var applied *pptxThemeStyle
+		var ferr error
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed && ferr == nil {
+					if !p.closed && applied != nil {
+						if p.themeOverrides == nil {
+							p.themeOverrides = make(map[string]*pptxThemeStyle)
+						}
+						if existing, ok := p.themeOverrides[cacheKey]; ok {
+							applied = existing
+						} else {
+							p.themeOverrides[cacheKey] = applied
+						}
+					}
+					call.val = applied
+				} else if completed {
+					call.err = ferr
+				} else {
+					call.err = errRenderCacheFlightPanicked
+				}
+				delete(p.themeOvrFlights, cacheKey)
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			data := preData
+			if !hasPreData {
+				var err error
+				data, err = p.pkg.readXMLPartMCE(ovrPath)
+				if err != nil {
+					if pptxIsFatalPartErr(err, p.strict) {
+						ferr = err
+						completed = true
+						return
+					}
+					applied = base
+					completed = true
+					return
+				}
+				if len(data) == 0 {
+					applied = base
+					completed = true
+					return
+				}
+				if verr := pptxValidateXMLWellFormed(data, ovrPath); verr != nil {
+					ferr = verr
+					completed = true
+					return
+				}
+			} else if len(data) == 0 {
+				applied = base
+				completed = true
+				return
+			}
+			applied = pptxApplyThemeOverride(base, data, ovrPath)
+			completed = true
+		}()
+		if ferr != nil {
+			return nil, ferr
+		}
 		return applied, nil
 	}
-	if p.themeOverrides == nil {
-		p.themeOverrides = make(map[string]*pptxThemeStyle)
-	}
-	if existing, ok := p.themeOverrides[cacheKey]; ok {
-		p.mu.Unlock()
-		return existing, nil
-	}
-	p.themeOverrides[cacheKey] = applied
-	p.mu.Unlock()
-	return applied, nil
 }
 
-// pptxLoadMaster 按路径懒加载、单遍校验解析并缓存SlideMaster及其关联Theme路径
-// 入参: masterPath 母版部件路径
-// 返回: *pptxMaster 母版解析结果指针, error 读取或XML语法校验错误
-func (p *pptxProvider) pptxLoadMaster(masterPath string) (*pptxMaster, error) {
+// pptxLoadMaster 按路径经SingleFlight与RLock快读懒加载、单遍校验解析并缓存SlideMaster及其关联Theme路径
+// 入参: ctx 取消上下文, masterPath 母版部件路径
+// 返回: *pptxMaster 母版解析结果指针, error 取消、读取或XML语法校验错误
+func (p *pptxProvider) pptxLoadMaster(ctx context.Context, masterPath string) (*pptxMaster, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	key := normalizeOPCPartName(masterPath)
 	if key == "" {
 		return nil, nil
 	}
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return nil, nil
-	}
-	if m, ok := p.masters[key]; ok {
-		p.mu.RUnlock()
-		return m, nil
-	}
-	p.mu.RUnlock()
-	rawData, rerr := p.pkg.readPart(key)
-	var data []byte
-	if rerr != nil {
-		if pptxIsFatalPartErr(rerr, p.strict) {
-			return nil, rerr
+	for {
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return nil, nil
 		}
-	} else if len(rawData) > 0 {
-		processed, merr := p.pptxPreprocessMCE(rawData, mceWithPreserveAC(pptxShouldPreserveAC))
-		if merr != nil {
-			return nil, merr
+		if m, ok := p.masters[key]; ok {
+			p.mu.RUnlock()
+			return m, nil
 		}
-		data = processed
-	}
-	exactMaster := pptxExactPartPath(p.pkg, masterPath)
-	m, perr := pptxParseMasterXMLWithLimits(data, exactMaster, key, rawData, p.pptxLimitsFor(exactMaster, nil))
-	if perr != nil {
-		return nil, perr
-	}
-	rels, relErr := p.pkg.partRelsList(key)
-	if relErr != nil {
-		return nil, relErr
-	}
-	m.themePath = pptxFindRelBySuffix(p.pkg, key, relTypeTheme, "/theme")
-	if m.themePath == "" && p.presPath != "" {
-		m.themePath = pptxFindRelBySuffix(p.pkg, p.presPath, relTypeTheme, "/theme")
-	}
-	if m.themePath == "" && p.pkg.hasPart("ppt/theme/theme1.xml") {
-		m.themePath = "ppt/theme/theme1.xml"
-	}
-	if len(rels) > 0 {
-		seenLayouts := make(map[string]bool)
-		for _, rel := range rels {
-			if pptxRelMatches(rel.Type, pptxRelTypeSlideLayout, "/slideLayout") {
-				if lp := p.pkg.resolveTarget(key, rel.Target); lp != "" && !seenLayouts[lp] {
-					seenLayouts[lp] = true
-					m.layoutPaths = append(m.layoutPaths, lp)
+		p.mu.RUnlock()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, nil
+		}
+		if m, ok := p.masters[key]; ok {
+			p.mu.Unlock()
+			return m, nil
+		}
+		if call, waiting := p.masterFlights[key]; waiting {
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err == nil {
+				return call.val, nil
+			}
+			if !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
+		}
+		if p.masterFlights == nil {
+			p.masterFlights = make(map[string]*pptxFlight[*pptxMaster], 4)
+		}
+		call := &pptxFlight[*pptxMaster]{done: make(chan struct{})}
+		p.masterFlights[key] = call
+		p.mu.Unlock()
+		var m *pptxMaster
+		var ferr error
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed && ferr == nil {
+					if !p.closed && p.masters != nil {
+						if existing, ok := p.masters[key]; ok {
+							m = existing
+						} else {
+							p.masters[key] = m
+						}
+					}
+					call.val = m
+				} else if completed {
+					call.err = ferr
+				} else {
+					call.err = errRenderCacheFlightPanicked
+				}
+				delete(p.masterFlights, key)
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			rawData, rerr := p.pkg.readPart(key)
+			var data []byte
+			if rerr != nil {
+				if pptxIsFatalPartErr(rerr, p.strict) {
+					ferr = rerr
+					completed = true
+					return
+				}
+			} else if len(rawData) > 0 {
+				processed, merr := p.pptxPreprocessMCE(rawData, mceWithPreserveAC(pptxShouldPreserveAC))
+				if merr != nil {
+					ferr = merr
+					completed = true
+					return
+				}
+				data = processed
+			}
+			exactMaster := pptxExactPartPath(p.pkg, masterPath)
+			parsedM, perr := pptxParseMasterXML(data, exactMaster, key, rawData)
+			if perr != nil {
+				ferr = perr
+				completed = true
+				return
+			}
+			rels, relErr := p.pkg.partRelsList(key)
+			if relErr != nil {
+				ferr = relErr
+				completed = true
+				return
+			}
+			parsedM.themePath = pptxFindRelBySuffix(p.pkg, key, relTypeTheme, "/theme")
+			if parsedM.themePath == "" && p.presPath != "" {
+				parsedM.themePath = pptxFindRelBySuffix(p.pkg, p.presPath, relTypeTheme, "/theme")
+			}
+			if parsedM.themePath == "" && p.pkg.hasPart("ppt/theme/theme1.xml") {
+				parsedM.themePath = "ppt/theme/theme1.xml"
+			}
+			if len(rels) > 0 {
+				seenLayouts := make(map[string]bool)
+				for _, rel := range rels {
+					if pptxRelMatches(rel.Type, pptxRelTypeSlideLayout, "/slideLayout") {
+						if lp := p.pkg.resolveTarget(key, rel.Target); lp != "" && !seenLayouts[lp] {
+							seenLayouts[lp] = true
+							parsedM.layoutPaths = append(parsedM.layoutPaths, lp)
+						}
+					}
 				}
 			}
+			m = parsedM
+			completed = true
+		}()
+		if ferr != nil {
+			return nil, ferr
 		}
-	}
-	p.mu.Lock()
-	if p.closed || p.masters == nil {
-		p.mu.Unlock()
 		return m, nil
 	}
-	if existing, ok := p.masters[key]; ok {
-		p.mu.Unlock()
-		return existing, nil
-	}
-	p.masters[key] = m
-	p.mu.Unlock()
-	return m, nil
 }
 
-// pptxLoadLayout 按路径懒加载、单遍校验解析并缓存SlideLayout及其关联Master与ThemeOverride路径
-// 入参: layoutPath 版式部件路径
-// 返回: *pptxLayout 版式解析结果指针, error 读取或XML语法校验错误
-func (p *pptxProvider) pptxLoadLayout(layoutPath string) (*pptxLayout, error) {
+// pptxLoadLayout 按路径经SingleFlight与RLock快读懒加载、单遍校验解析并缓存SlideLayout及其关联Master与ThemeOverride路径
+// 入参: ctx 取消上下文, layoutPath 版式部件路径
+// 返回: *pptxLayout 版式解析结果指针, error 取消、读取或XML语法校验错误
+func (p *pptxProvider) pptxLoadLayout(ctx context.Context, layoutPath string) (*pptxLayout, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	key := normalizeOPCPartName(layoutPath)
 	if key == "" {
 		return nil, nil
 	}
-	p.mu.RLock()
-	if p.closed {
+	for {
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return nil, nil
+		}
+		if l, ok := p.layouts[key]; ok {
+			p.mu.RUnlock()
+			return l, nil
+		}
 		p.mu.RUnlock()
-		return nil, nil
-	}
-	if l, ok := p.layouts[key]; ok {
-		p.mu.RUnlock()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, nil
+		}
+		if l, ok := p.layouts[key]; ok {
+			p.mu.Unlock()
+			return l, nil
+		}
+		if call, waiting := p.layoutFlights[key]; waiting {
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err == nil {
+				return call.val, nil
+			}
+			if !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
+		}
+		if p.layoutFlights == nil {
+			p.layoutFlights = make(map[string]*pptxFlight[*pptxLayout], 8)
+		}
+		call := &pptxFlight[*pptxLayout]{done: make(chan struct{})}
+		p.layoutFlights[key] = call
+		p.mu.Unlock()
+		var l *pptxLayout
+		var ferr error
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed && ferr == nil {
+					if !p.closed && p.layouts != nil {
+						if existing, ok := p.layouts[key]; ok {
+							l = existing
+						} else {
+							p.layouts[key] = l
+						}
+					}
+					call.val = l
+				} else if completed {
+					call.err = ferr
+				} else {
+					call.err = errRenderCacheFlightPanicked
+				}
+				delete(p.layoutFlights, key)
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			rawData, rerr := p.pkg.readPart(key)
+			var data []byte
+			if rerr != nil {
+				if pptxIsFatalPartErr(rerr, p.strict) {
+					ferr = rerr
+					completed = true
+					return
+				}
+			} else if len(rawData) > 0 {
+				processed, merr := p.pptxPreprocessMCE(rawData, mceWithPreserveAC(pptxShouldPreserveAC))
+				if merr != nil {
+					ferr = merr
+					completed = true
+					return
+				}
+				data = processed
+			}
+			if _, relErr := p.pkg.partRelsList(key); relErr != nil {
+				ferr = relErr
+				completed = true
+				return
+			}
+			exactLayout := pptxExactPartPath(p.pkg, layoutPath)
+			parsedL, perr := pptxParseLayoutXML(data, exactLayout, key, rawData)
+			if perr != nil {
+				ferr = perr
+				completed = true
+				return
+			}
+			parsedL.masterPath = pptxFindRelBySuffix(p.pkg, key, pptxRelTypeSlideMaster, "/slideMaster")
+			if parsedL.masterPath == "" {
+				parsedL.masterPath = p.defaultMaster
+			}
+			parsedL.themeOvrPath = pptxFindRelBySuffix(p.pkg, key, relTypeThemeOverride, "/themeOverride")
+			l = parsedL
+			completed = true
+		}()
+		if ferr != nil {
+			return nil, ferr
+		}
 		return l, nil
 	}
-	p.mu.RUnlock()
-	rawData, rerr := p.pkg.readPart(key)
-	var data []byte
-	if rerr != nil {
-		if pptxIsFatalPartErr(rerr, p.strict) {
-			return nil, rerr
-		}
-	} else if len(rawData) > 0 {
-		processed, merr := p.pptxPreprocessMCE(rawData, mceWithPreserveAC(pptxShouldPreserveAC))
-		if merr != nil {
-			return nil, merr
-		}
-		data = processed
-	}
-	if _, relErr := p.pkg.partRelsList(key); relErr != nil {
-		return nil, relErr
-	}
-	exactLayout := pptxExactPartPath(p.pkg, layoutPath)
-	l, perr := pptxParseLayoutXMLWithLimits(data, exactLayout, key, rawData, p.pptxLimitsFor(exactLayout, nil))
-	if perr != nil {
-		return nil, perr
-	}
-	l.masterPath = pptxFindRelBySuffix(p.pkg, key, pptxRelTypeSlideMaster, "/slideMaster")
-	if l.masterPath == "" {
-		l.masterPath = p.defaultMaster
-	}
-	l.themeOvrPath = pptxFindRelBySuffix(p.pkg, key, relTypeThemeOverride, "/themeOverride")
-	p.mu.Lock()
-	if p.closed || p.layouts == nil {
-		p.mu.Unlock()
-		return l, nil
-	}
-	if existing, ok := p.layouts[key]; ok {
-		p.mu.Unlock()
-		return existing, nil
-	}
-	p.layouts[key] = l
-	p.mu.Unlock()
-	return l, nil
 }
 
 // pptxNotesBounds 返回当前演示文稿备注页与讲义页的逻辑画幅矩形
@@ -30792,7 +30908,7 @@ func (p *pptxProvider) pptxLoadNotes(slideIdx int, slidePath string, fallbackTS 
 			}
 		case "spTree":
 			if sc.kind == xmlStart {
-				rawElems = pptxScanShapeTreeWithLimits(sc, notesPath, p.pptxLimitsFor(notesPath, nil))
+				rawElems = pptxScanShapeTree(sc, notesPath)
 			}
 		}
 	}
@@ -31171,7 +31287,7 @@ func (p *pptxProvider) pptxCollectRawParts(partPath string, rels []opcRel) (map[
 	return out, nil
 }
 
-// pptxResolveImagePartChecked 按部件关系ID读取图像原字节并上报致命I/O、CRC、限额及严格模式缺失错误
+// pptxResolveImagePartChecked 按部件关系ID读取图像原字节并上报致命I/O、CRC及严格模式缺失错误
 // 入参: partPath 源部件路径, rid 图像关系ID
 // 返回: []byte 图像原始字节, string 识别后的图像格式名, bool 是否读取成功, error 致命或严格模式读取错误
 func (p *pptxProvider) pptxResolveImagePartChecked(partPath, rid string) ([]byte, string, bool, error) {
@@ -31238,18 +31354,19 @@ func (p *pptxProvider) pptxResolveBlipPaint(fill dmlFill, partPath string, bound
 	}
 	crop := dmlSrcRectToCrop(fill.SrcRect)
 	paint := ImageScenePaint(data, format, bounds)
-	paint.Crop = crop
-	paint.Tile = fill.Tile
-	paint.TileScaleX = fill.TileSpec.SX
-	paint.TileScaleY = fill.TileSpec.SY
-	paint.TileOffsetX = fill.TileSpec.TX
-	paint.TileOffsetY = fill.TileSpec.TY
-	paint.TileFlip = fill.TileSpec.Flip
-	paint.TileAlign = fill.TileSpec.Align
-	paint.ImageEffects = dmlBlipEffectsToSceneImageEffects(fill, th, clrMap, phClr)
+	ex := paint.ensureExtra()
+	ex.Crop = crop
+	ex.Tile = fill.Tile
+	ex.TileScaleX = fill.TileSpec.SX
+	ex.TileScaleY = fill.TileSpec.SY
+	ex.TileOffsetX = fill.TileSpec.TX
+	ex.TileOffsetY = fill.TileSpec.TY
+	ex.TileFlip = fill.TileSpec.Flip
+	ex.TileAlign = fill.TileSpec.Align
+	ex.ImageEffects = dmlBlipEffectsToSceneImageEffects(fill, th, clrMap, phClr)
 	if fill.HasRotateWithShape {
 		rw := fill.RotateWithShape
-		paint.RotateWithShape = &rw
+		ex.RotateWithShape = &rw
 	}
 	return paint, data, format, crop, true
 }
@@ -31521,7 +31638,7 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 				}
 			case "spTree":
 				if sc.kind == xmlStart {
-					rawElems = pptxScanShapeTreeWithLimits(sc, slidePath, p.pptxLimitsFor(slidePath, nil))
+					rawElems = pptxScanShapeTree(sc, slidePath)
 					if inCSld {
 						cSldDepth--
 					}
@@ -31559,7 +31676,7 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 				}
 			case "timing":
 				if sc.kind == xmlStart {
-					timingMedia, animations, timingRoot, buildList, timingRawXML = pptxScanTimingWithLimits(sc, p.pptxLimitsFor(slidePath, nil))
+					timingMedia, animations, timingRoot, buildList, timingRawXML = pptxScanTiming(sc)
 				}
 			}
 		case xmlEnd:
@@ -31576,16 +31693,16 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 		return nil, fmt.Errorf("malformed slide xml %q: %w", slidePath, sc.strictErr)
 	}
 	layoutPath := pptxFindRelBySuffix(p.pkg, slidePath, pptxRelTypeSlideLayout, "/slideLayout")
-	layout, lerr := p.pptxLoadLayout(layoutPath)
+	layout, lerr := p.pptxLoadLayout(ctx, layoutPath)
 	if lerr != nil {
 		return nil, lerr
 	}
 	var master *pptxMaster
 	var merr error
 	if layout != nil && layout.masterPath != "" {
-		master, merr = p.pptxLoadMaster(layout.masterPath)
+		master, merr = p.pptxLoadMaster(ctx, layout.masterPath)
 	} else if p.defaultMaster != "" {
-		master, merr = p.pptxLoadMaster(p.defaultMaster)
+		master, merr = p.pptxLoadMaster(ctx, p.defaultMaster)
 	}
 	if merr != nil {
 		return nil, merr
@@ -31599,18 +31716,8 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 		slideTransition = pptxCloneTransition(master.transition)
 		transSoundPart = master.partPath
 	}
-	if slideTransition != nil && slideTransition.soundRID != "" {
-		if target, ok := p.pkg.resolveRel(transSoundPart, slideTransition.soundRID); ok && target != "" {
-			sd, rerr := p.pkg.readPart(target)
-			if pptxIsFatalPartErr(rerr, p.strict) {
-				return nil, rerr
-			}
-			if rerr == nil && len(sd) > 0 {
-				slideTransition.SoundData = bytes.Clone(sd)
-				slideTransition.SoundFormat = strings.ToLower(strings.TrimPrefix(path.Ext(target), "."))
-				slideTransition.rawSnap = pptxTransitionSignature(slideTransition)
-			}
-		} else if p.strict {
+	if slideTransition != nil && slideTransition.soundRID != "" && p.strict {
+		if target, ok := p.pkg.resolveRel(transSoundPart, slideTransition.soundRID); !ok || target == "" {
 			return nil, fmt.Errorf("missing transition sound relationship %q in %q", slideTransition.soundRID, transSoundPart)
 		}
 	}
@@ -31622,13 +31729,13 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 	} else {
 		themePath = pptxFindRelBySuffix(p.pkg, slidePath, relTypeTheme, "/theme")
 	}
-	ts, terr := p.pptxLoadThemeChecked(themePath)
+	ts, terr := p.pptxLoadThemeChecked(ctx, themePath)
 	if terr != nil {
 		return nil, terr
 	}
 	if layout != nil && layout.themeOvrPath != "" {
 		var oerr error
-		ts, oerr = p.pptxApplyThemeOverrideChecked(ts, layout.themeOvrPath)
+		ts, oerr = p.pptxApplyThemeOverrideChecked(ctx, ts, layout.themeOvrPath)
 		if oerr != nil {
 			return nil, oerr
 		}
@@ -31645,7 +31752,7 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 			}
 			slideThemeOvr = pptxParseThemeOverridePublic(ovrBytes)
 			var oerr error
-			ts, oerr = p.pptxApplyThemeOverrideCheckedData(ts, sOvrPath, ovrBytes, true)
+			ts, oerr = p.pptxApplyThemeOverrideCheckedData(ctx, ts, sOvrPath, ovrBytes, true)
 			if oerr != nil {
 				return nil, oerr
 			}
@@ -31685,19 +31792,8 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 			animTh = ts.theme
 		}
 		for i := range animations {
-			if animations[i].soundRID != "" {
-				if target, ok := p.pkg.resolveRel(slidePath, animations[i].soundRID); ok && target != "" {
-					sd, rerr := p.pkg.readPart(target)
-					if pptxIsFatalPartErr(rerr, p.strict) {
-						return nil, rerr
-					}
-					if rerr == nil && len(sd) > 0 {
-						animations[i].SoundData = bytes.Clone(sd)
-						if animations[i].SoundName == "" {
-							animations[i].SoundName = path.Base(target)
-						}
-					}
-				} else if p.strict {
+			if animations[i].soundRID != "" && p.strict {
+				if target, ok := p.pkg.resolveRel(slidePath, animations[i].soundRID); !ok || target == "" {
 					return nil, fmt.Errorf("missing animation sound relationship %q in %q", animations[i].soundRID, slidePath)
 				}
 			}
@@ -31749,15 +31845,6 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 					}
 				}
 			}
-			animations[i].origDirKey = pptxAnimDirectionKey(animations[i])
-			animations[i].origTopTrackSig = pptxAnimTrackSignature(SlideAnimationTrack{
-				AttrName:  animations[i].AttrName,
-				CalcMode:  animations[i].CalcMode,
-				ValueType: animations[i].ValueType,
-				Keyframes: animations[i].Keyframes,
-			})
-			animations[i].origTracksSig = pptxAnimTracksSignature(animations[i].Tracks)
-			animations[i].origSnap = pptxSingleAnimationSignature(animations[i])
 		}
 	}
 	var effHF pptxHFVisibility
@@ -31893,23 +31980,6 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 	if hasSlideClrOvr {
 		slideClrOvrCopy = pptxCloneStringMap(slideClrOvr)
 	}
-	timingRels := p.pptxCollectRawRels(slidePath, timingRawXML)
-	timingParts, tpErr := p.pptxCollectRawParts(slidePath, timingRels)
-	if tpErr != nil {
-		return nil, tpErr
-	}
-	controlsRels, controlsParts, controlsSubRels, ctrlErr := p.pptxCollectControlsPartTree(slidePath, controlsXML)
-	if ctrlErr != nil {
-		return nil, ctrlErr
-	}
-	var allExtXML []byte
-	allExtXML = append(allExtXML, slideExtLstXML...)
-	allExtXML = append(allExtXML, slideCSldExtLstXML...)
-	extRels := p.pptxCollectRawRels(slidePath, allExtXML)
-	extParts, epErr := p.pptxCollectRawParts(slidePath, extRels)
-	if epErr != nil {
-		return nil, epErr
-	}
 	return &pptxParsedSlide{
 		slideIdx:         index,
 		bgPaint:          bgPaint,
@@ -31937,22 +32007,103 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 		timingRoot:       timingRoot,
 		buildList:        buildList,
 		timingRawXML:     timingRawXML,
-		timingRels:       timingRels,
-		timingParts:      timingParts,
 		controlsXML:      controlsXML,
-		controlsRels:     controlsRels,
-		controlsParts:    controlsParts,
-		controlsSubRels:  controlsSubRels,
 		guides:           slideGuides,
 		extLstXML:        slideExtLstXML,
 		cSldExtLstXML:    slideCSldExtLstXML,
-		extRels:          extRels,
-		extParts:         extParts,
 		creationID:       slideCreationID,
 		rootNS:           slideRootNS,
 		theme:            ts,
 		clrMap:           clrMap,
+		transSoundPart:   transSoundPart,
 	}, nil
+}
+
+// pptxEnsureSlideExportMeta 按需惰性加载切换与动画音效字节、计算4组动画SHA-256签名及收集timing/controls/extLst透传部件（避免纯渲染路径重复计算与读取）
+// 入参: parsed 已解析幻灯片指针
+// 返回: error 音效或关联部件读取错误
+func (p *pptxProvider) pptxEnsureSlideExportMeta(parsed *pptxParsedSlide) error {
+	if parsed == nil {
+		return nil
+	}
+	parsed.exportMetaMu.Lock()
+	defer parsed.exportMetaMu.Unlock()
+	if parsed.exportMetaLoaded {
+		return nil
+	}
+	slidePath := parsed.slidePath
+	if parsed.slideTransition != nil && parsed.slideTransition.soundRID != "" && len(parsed.slideTransition.SoundData) == 0 {
+		transPart := parsed.transSoundPart
+		if transPart == "" {
+			transPart = slidePath
+		}
+		if target, ok := p.pkg.resolveRel(transPart, parsed.slideTransition.soundRID); ok && target != "" {
+			sd, rerr := p.pkg.readPart(target)
+			if pptxIsFatalPartErr(rerr, p.strict) {
+				return rerr
+			}
+			if rerr == nil && len(sd) > 0 {
+				parsed.slideTransition.SoundData = bytes.Clone(sd)
+				parsed.slideTransition.SoundFormat = strings.ToLower(strings.TrimPrefix(path.Ext(target), "."))
+				parsed.slideTransition.rawSnap = pptxTransitionSignature(parsed.slideTransition)
+			}
+		} else if p.strict {
+			return fmt.Errorf("missing transition sound relationship %q in %q", parsed.slideTransition.soundRID, transPart)
+		}
+	}
+	for i := range parsed.animations {
+		if parsed.animations[i].soundRID != "" && len(parsed.animations[i].SoundData) == 0 {
+			if target, ok := p.pkg.resolveRel(slidePath, parsed.animations[i].soundRID); ok && target != "" {
+				sd, rerr := p.pkg.readPart(target)
+				if pptxIsFatalPartErr(rerr, p.strict) {
+					return rerr
+				}
+				if rerr == nil && len(sd) > 0 {
+					parsed.animations[i].SoundData = bytes.Clone(sd)
+					if parsed.animations[i].SoundName == "" {
+						parsed.animations[i].SoundName = path.Base(target)
+					}
+				}
+			} else if p.strict {
+				return fmt.Errorf("missing animation sound relationship %q in %q", parsed.animations[i].soundRID, slidePath)
+			}
+		}
+		parsed.animations[i].origDirKey = pptxAnimDirectionKey(parsed.animations[i])
+		parsed.animations[i].origTopTrackSig = pptxAnimTrackSignature(SlideAnimationTrack{
+			AttrName:  parsed.animations[i].AttrName,
+			CalcMode:  parsed.animations[i].CalcMode,
+			ValueType: parsed.animations[i].ValueType,
+			Keyframes: parsed.animations[i].Keyframes,
+		})
+		parsed.animations[i].origTracksSig = pptxAnimTracksSignature(parsed.animations[i].Tracks)
+		parsed.animations[i].origSnap = pptxSingleAnimationSignature(parsed.animations[i])
+	}
+	timingRels := p.pptxCollectRawRels(slidePath, parsed.timingRawXML)
+	timingParts, tpErr := p.pptxCollectRawParts(slidePath, timingRels)
+	if tpErr != nil {
+		return tpErr
+	}
+	controlsRels, controlsParts, controlsSubRels, ctrlErr := p.pptxCollectControlsPartTree(slidePath, parsed.controlsXML)
+	if ctrlErr != nil {
+		return ctrlErr
+	}
+	var allExtXML []byte
+	allExtXML = append(allExtXML, parsed.extLstXML...)
+	allExtXML = append(allExtXML, parsed.cSldExtLstXML...)
+	extRels := p.pptxCollectRawRels(slidePath, allExtXML)
+	extParts, epErr := p.pptxCollectRawParts(slidePath, extRels)
+	if epErr != nil {
+		return epErr
+	}
+	parsed.timingRels = timingRels
+	parsed.timingParts = timingParts
+	parsed.controlsRels = controlsRels
+	parsed.controlsParts = controlsParts
+	parsed.controlsSubRels = controlsSubRels
+	parsed.extRels = extRels
+	parsed.extParts = extParts
+	parsed.exportMetaLoaded = true
+	return nil
 }
 
 // pptxBuildSlideModel 按需构造可编辑Slide导出模型并计算PreserveOriginal无损判定指纹
@@ -31966,6 +32117,9 @@ func (p *pptxProvider) pptxBuildSlideModel(parsed *pptxParsedSlide) (*Slide, err
 // 入参: parsed 已解析幻灯片结果指针, fpCache 可选源媒体SHA-256摘要缓存, ownParsed parsed是否为本次独占临时实例可直接移交所有权, zeroCopy 是否启用只读零拷贝模式
 // 返回: *Slide 构建完成的幻灯片模型指针, error 备注或批注解析错误
 func (p *pptxProvider) pptxBuildSlideModelCore(parsed *pptxParsedSlide, fpCache *pptxMediaDigestCache, ownParsed, zeroCopy bool) (*Slide, error) {
+	if err := p.pptxEnsureSlideExportMeta(parsed); err != nil {
+		return nil, err
+	}
 	modelElems := make([]*SlideElement, len(parsed.slideElems))
 	if ownParsed || zeroCopy {
 		for i, res := range parsed.slideElems {
@@ -32066,7 +32220,6 @@ func (p *pptxProvider) pptxBuildSlideModelCore(parsed *pptxParsedSlide, fpCache 
 		}
 	} else {
 		anims := pptxCloneAnimations(parsed.animations)
-		timMaxDepth, timMaxNodes := p.pptxTimingCloneLimits()
 		slModel = &Slide{
 			Name:                            parsed.slideName,
 			LayoutName:                      parsed.layoutName,
@@ -32087,7 +32240,7 @@ func (p *pptxProvider) pptxBuildSlideModelCore(parsed *pptxParsedSlide, fpCache 
 			Comments:                        comments,
 			Transition:                      pptxCloneTransition(parsed.slideTransition),
 			Animations:                      anims,
-			TimingRoot:                      pptxCloneTimeNodePtrWithLimits(parsed.timingRoot, timMaxDepth, timMaxNodes),
+			TimingRoot:                      pptxCloneTimeNodePtr(parsed.timingRoot),
 			BuildList:                       pptxCloneBuildList(parsed.buildList),
 			TimingRawXML:                    bytes.Clone(parsed.timingRawXML),
 			ControlsXML:                     bytes.Clone(parsed.controlsXML),
@@ -32211,38 +32364,96 @@ func (p *pptxProvider) pptxPutSlideCachedLocked(index int, parsed *pptxParsedSli
 	return parsed
 }
 
-// pptxLoadSlide 懒加载解析并按有界LRU缓存单张幻灯片及其完整的三层继承、主题覆盖、页眉页脚与备注结果
-// 入参: index 0基幻灯片索引
-// 返回: *pptxParsedSlide 缓存的幻灯片解析结果指针, error 越界或读取错误
-func (p *pptxProvider) pptxLoadSlide(index int) (*pptxParsedSlide, error) {
+// pptxLoadSlide 经SingleFlight与RLock快读懒加载解析并按有界LRU缓存单张幻灯片
+// 入参: ctx 取消上下文, index 0基幻灯片索引
+// 返回: *pptxParsedSlide 缓存的幻灯片解析结果指针, error 取消、越界或读取错误
+func (p *pptxProvider) pptxLoadSlide(ctx context.Context, index int) (*pptxParsedSlide, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if index < 0 || index >= len(p.slidePaths) {
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, index, len(p.slidePaths))
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, os.ErrClosed
-	}
-	if p.slideCache != nil {
-		if cached, ok := p.slideCache[index]; ok && cached != nil {
-			p.pptxTouchSlideLRULocked(index)
-			p.mu.Unlock()
-			return cached, nil
+	for {
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return nil, os.ErrClosed
 		}
-	}
-	p.mu.Unlock()
-	parsed, err := p.pptxParseSlideUncached(context.Background(), index)
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	if p.closed {
+		if p.slideCache != nil {
+			if cached, ok := p.slideCache[index]; ok && cached != nil {
+				p.mu.RUnlock()
+				return cached, nil
+			}
+		}
+		p.mu.RUnlock()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, os.ErrClosed
+		}
+		if p.slideCache != nil {
+			if cached, ok := p.slideCache[index]; ok && cached != nil {
+				p.pptxTouchSlideLRULocked(index)
+				p.mu.Unlock()
+				return cached, nil
+			}
+		}
+		if call, waiting := p.slideFlights[index]; waiting {
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err == nil && call.val != nil {
+				return call.val, nil
+			}
+			if call.err != nil && !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
+		}
+		if p.slideFlights == nil {
+			p.slideFlights = make(map[int]*pptxFlight[*pptxParsedSlide], 8)
+		}
+		call := &pptxFlight[*pptxParsedSlide]{done: make(chan struct{})}
+		p.slideFlights[index] = call
 		p.mu.Unlock()
-		return nil, os.ErrClosed
+		var parsed *pptxParsedSlide
+		var ferr error
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed && ferr == nil {
+					if !p.closed {
+						parsed = p.pptxPutSlideCachedLocked(index, parsed)
+					}
+					call.val = parsed
+				} else if completed {
+					call.err = ferr
+				} else {
+					call.err = errRenderCacheFlightPanicked
+				}
+				delete(p.slideFlights, index)
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			parsed, ferr = p.pptxParseSlideUncached(ctx, index)
+			completed = true
+		}()
+		if ferr != nil {
+			return nil, ferr
+		}
+		return parsed, nil
 	}
-	res := p.pptxPutSlideCachedLocked(index, parsed)
-	p.mu.Unlock()
-	return res, nil
 }
 
 // pptxReadSlideUncached 携带上下文按需独立读取单张幻灯片而不向pptxProvider有界LRU追加缓存
@@ -32272,8 +32483,7 @@ func (p *pptxProvider) pptxReadSlideUncached(ctx context.Context, index int) (*S
 		if err != nil {
 			return nil, err
 		}
-		timMaxD, timMaxN := p.pptxTimingCloneLimits()
-		return pptxCloneSlidePtrWithTimingLimits(sl, timMaxD, timMaxN), nil
+		return pptxCloneSlidePtr(sl), nil
 	}
 	parsed, err := p.pptxParseSlideUncached(ctx, index)
 	if err != nil {
@@ -32564,25 +32774,18 @@ func (p *pptxProvider) pptxResolveOLEElement(slideIdx int, el *pptxRawElement, s
 	return res
 }
 
-// pptxResolveElementWithErr 完成单个原始元素解析并将致命I/O、CRC、限额及严格模式错误回传至errOut
+// pptxResolveElementWithErr 完成单个原始元素解析并将致命I/O、CRC及严格模式错误回传至errOut
 // 入参: slideIdx 0基幻灯片索引, el 原始元素指针, master 所属母版数据, layout 所属版式数据, ts 生效主题样式集合, clrMap 颜色映射表, timingMedia 幻灯片时间轴媒体播放配置映射, errOut 首个致命错误回传指针
-// 返回: *pptxResolvedElement 可渲染的已解析元素，超深或无效时返回nil
+// 返回: *pptxResolvedElement 可渲染的已解析元素，无效时返回nil
 func (p *pptxProvider) pptxResolveElementWithErr(slideIdx int, el *pptxRawElement, master *pptxMaster, layout *pptxLayout, ts *pptxThemeStyle, clrMap map[string]string, timingMedia map[string]pptxMediaTiming, errOut *error) *pptxResolvedElement {
 	return p.pptxResolveElementDepth(slideIdx, el, master, layout, ts, clrMap, timingMedia, 0, errOut)
 }
 
-// pptxResolveElementDepth 带递归深度保护解析单个原始元素及组合子树
+// pptxResolveElementDepth 递归解析单个原始元素及组合子树
 // 入参: slideIdx 0基幻灯片索引, el 原始元素指针, master 所属母版数据, layout 所属版式数据, ts 生效主题样式集合, clrMap 颜色映射表, timingMedia 幻灯片时间轴媒体播放配置映射, depth 当前组合递归深度, errOut 首条致命读取错误回传指针
-// 返回: *pptxResolvedElement 可渲染的已解析元素，超深或无效时返回nil
+// 返回: *pptxResolvedElement 可渲染的已解析元素，无效时返回nil
 func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement, master *pptxMaster, layout *pptxLayout, ts *pptxThemeStyle, clrMap map[string]string, timingMedia map[string]pptxMediaTiming, depth int, errOut *error) *pptxResolvedElement {
 	if el == nil {
-		return nil
-	}
-	maxGroupDepth := resolveOPCDepthLimit(p.pkg, pptxMaxGroupDepth)
-	if maxGroupDepth > 0 && depth >= maxGroupDepth {
-		if p.pkg != nil {
-			p.pkg.warn("parse", "pptxGroupDepthLimit", el.partPath, fmt.Sprintf("pptx group nesting depth %d reached limit %d", depth, maxGroupDepth))
-		}
 		return nil
 	}
 	recordErr := func(err error) {
@@ -33004,7 +33207,7 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 								}
 							}
 							pubChart = pc
-						} else if p.strict || errors.Is(perr, ErrUnsupportedFormat) || errors.Is(perr, ErrLimitExceeded) {
+						} else if p.strict || errors.Is(perr, ErrUnsupportedFormat) {
 							recordErr(perr)
 						}
 					}
@@ -33526,15 +33729,16 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 				if paint.Kind == ScenePaintNone {
 					return
 				}
-				cp := paint
-				if (cp.Kind == ScenePaintLinear || cp.Kind == ScenePaintRadial || cp.Kind == ScenePaintPathGradient) && cp.Bounds.Width() > 1e-6 && cp.Bounds.Height() > 1e-6 {
-					sx := cellBounds.Width() / cp.Bounds.Width()
-					sy := cellBounds.Height() / cp.Bounds.Height()
+				cp := *cloneScenePaintPtr(&paint)
+				if (cp.Kind == ScenePaintLinear || cp.Kind == ScenePaintRadial || cp.Kind == ScenePaintPathGradient) && cp.Extra != nil && cp.Extra.Bounds.Width() > 1e-6 && cp.Extra.Bounds.Height() > 1e-6 {
+					ex := cp.Extra
+					sx := cellBounds.Width() / ex.Bounds.Width()
+					sy := cellBounds.Height() / ex.Bounds.Height()
 					if math.Abs(sx-1.0) > 1e-6 || math.Abs(sy-1.0) > 1e-6 {
-						cp.Start = gfxgo.Pt((cp.Start.X-cp.Bounds.Min.X)*sx, (cp.Start.Y-cp.Bounds.Min.Y)*sy)
-						cp.End = gfxgo.Pt((cp.End.X-cp.Bounds.Min.X)*sx, (cp.End.Y-cp.Bounds.Min.Y)*sy)
-						cp.Radius *= math.Max(sx, sy)
-						cp.Bounds = cellBounds
+						ex.Start = gfxgo.Pt((ex.Start.X-ex.Bounds.Min.X)*sx, (ex.Start.Y-ex.Bounds.Min.Y)*sy)
+						ex.End = gfxgo.Pt((ex.End.X-ex.Bounds.Min.X)*sx, (ex.End.Y-ex.Bounds.Min.Y)*sy)
+						ex.Radius *= math.Max(sx, sy)
+						ex.Bounds = cellBounds
 					}
 				}
 				cell.FillPaint = &cp
@@ -33543,8 +33747,8 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 					col := cp.Color
 					cell.Fill = &col
 				case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient:
-					if len(cp.Stops) > 0 {
-						col := cp.Stops[0].Color
+					if stops := cp.stops(); len(stops) > 0 {
+						col := stops[0].Color
 						cell.Fill = &col
 					}
 				case ScenePaintPattern:
@@ -33752,15 +33956,10 @@ func (p *pptxProvider) pptxRenderResolvedElement(scene *PageScene, fonts *fontCa
 	p.pptxRenderResolvedElementDepth(scene, fonts, slideIdx, el, parentMat, cumRot, parentFlipH, parentFlipV, grpScale, tableSeq, 0)
 }
 
-// pptxRenderResolvedElementDepth 带递归深度保护将已解析幻灯片元素渲染至统一PageScene
+// pptxRenderResolvedElementDepth 递归将已解析幻灯片元素渲染至统一PageScene
 // 入参: scene 目标页面场景, fonts 字体目录, slideIdx 0基幻灯片索引(-1表示装饰元素), el 已解析幻灯片元素指针, parentMat 父级累计变换矩阵, cumRot 父级累计旋转角度(度), parentFlipH 父级是否累计水平翻转, parentFlipV 父级是否累计垂直翻转, grpScale 父组合非等比缩放传播映射, tableSeq 递增表格序号指针, depth 当前组合递归深度
 func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *fontCatalog, slideIdx int, el *pptxResolvedElement, parentMat gfxgo.Matrix, cumRot float64, parentFlipH, parentFlipV bool, grpScale pptxGroupScaleMap, tableSeq *int, depth int) {
 	if el == nil || el.model.Hidden {
-		return
-	}
-	maxGroupDepth := resolveOPCDepthLimit(p.pkg, pptxMaxGroupDepth)
-	if maxGroupDepth > 0 && depth >= maxGroupDepth {
-		pptxEmitWarning(p.pkg, fonts, "render", "pptxGroupDepthLimit", el.partPath, fmt.Sprintf("pptx render group nesting depth %d reached limit %d", depth, maxGroupDepth))
 		return
 	}
 	m := el.model
@@ -33931,15 +34130,16 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 		}
 		if m.ImageTile {
 			tp := ImageScenePaint(resImgData, resImgFmt, localBounds)
-			tp.Crop = m.Crop
-			tp.Tile = true
-			tp.TileScaleX = m.ImageTileScaleX
-			tp.TileScaleY = m.ImageTileScaleY
-			tp.TileOffsetX = m.ImageTileOffsetX
-			tp.TileOffsetY = m.ImageTileOffsetY
-			tp.TileFlip = m.ImageTileFlip
-			tp.TileAlign = m.ImageTileAlign
-			tp.ImageEffects = m.ImageEffects
+			ex := tp.ensureExtra()
+			ex.Crop = m.Crop
+			ex.Tile = true
+			ex.TileScaleX = m.ImageTileScaleX
+			ex.TileScaleY = m.ImageTileScaleY
+			ex.TileOffsetX = m.ImageTileOffsetX
+			ex.TileOffsetY = m.ImageTileOffsetY
+			ex.TileFlip = m.ImageTileFlip
+			ex.TileAlign = m.ImageTileAlign
+			ex.ImageEffects = m.ImageEffects
 			var pb gfxgo.PathBuilder
 			pb.AddRect(localBounds)
 			scene.AddPath(&ScenePath{Path: pb.Build(), Fill: tp, FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1, Effects: imgEffects})
@@ -34025,7 +34225,7 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 		mat := pptxUnflippedTransformMatrix(xf, grpScale, parentFlipH, parentFlipV)
 		var elems []SceneElement
 		if m.SmartArt != nil {
-			elems = renderSmartArtPartsToSceneElementsWithLimits(m.SmartArt, th, el.clrMap, fonts, gfxgo.RectXYWH(0, 0, xf.W, xf.H), resolveSmartArtLimits(p.pkg, fonts, el.partPath))
+			elems = renderSmartArtPartsToSceneElements(m.SmartArt, th, el.clrMap, fonts, gfxgo.RectXYWH(0, 0, xf.W, xf.H))
 		} else {
 			elems = renderSmartArtToSceneElements(p.pkg, el.partPath, el.diagramRelIDs, th, el.clrMap, fonts, gfxgo.RectXYWH(0, 0, xf.W, xf.H))
 		}
@@ -34106,8 +34306,18 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 		if xf.W <= 0 && xf.H <= 0 {
 			return
 		}
+		var autoFitPre pptxCellPreLayout
 		if m.TextAutoFit == "shape" && len(m.Paragraphs) > 0 {
-			xf = pptxApplyShapeAutoFit(xf, sp, m, fonts)
+			if !grpScale.active && m.ShapeID > 0 && grpScale.shapeAutoFit != nil {
+				if anc, ok := grpScale.shapeAutoFit[m.ShapeID]; ok && anc.autoFitDone {
+					xf = anc.xf
+					autoFitPre = anc.preLayout
+				} else {
+					xf, autoFitPre = pptxApplyShapeAutoFitWithLayout(xf, sp, m, fonts)
+				}
+			} else {
+				xf, autoFitPre = pptxApplyShapeAutoFitWithLayout(xf, sp, m, fonts)
+			}
 			sp.Transform = xf
 			if !hasShear {
 				mat = dmlTransformMatrix(xf)
@@ -34290,7 +34500,7 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 					tbOpts.textToGroupMat = textToGrp
 				}
 			}
-			pptxRenderTextBox(scene, fonts, textRect.Width(), textRect.Height(), tbOpts, m.Paragraphs, textMat, textFullMat, effLinkURI, "", 0, 0)
+			pptxRenderTextBoxWithPreLayout(scene, fonts, textRect.Width(), textRect.Height(), tbOpts, m.Paragraphs, textMat, textFullMat, effLinkURI, "", 0, 0, autoFitPre)
 		} else if effLinkURI != "" {
 			scene.Links = append(scene.Links, SceneLink{Bounds: gfxgo.RectXYWH(0, 0, xf.W, xf.H).Transform(fullMat), URI: effLinkURI, TargetPage: -1})
 		}
@@ -34303,7 +34513,7 @@ func (p *pptxProvider) pptxBuildPublicTheme() (*Theme, error) {
 	var master *pptxMaster
 	var err error
 	if p.defaultMaster != "" {
-		master, err = p.pptxLoadMaster(p.defaultMaster)
+		master, err = p.pptxLoadMaster(context.Background(), p.defaultMaster)
 		if err != nil {
 			return nil, err
 		}
@@ -34316,12 +34526,12 @@ func (p *pptxProvider) pptxBuildPublicTheme() (*Theme, error) {
 	} else if len(p.slidePaths) > 0 {
 		sp := p.slidePaths[0]
 		if lp := pptxFindRelBySuffix(p.pkg, sp, pptxRelTypeSlideLayout, "/slideLayout"); lp != "" {
-			ly, lerr := p.pptxLoadLayout(lp)
+			ly, lerr := p.pptxLoadLayout(context.Background(), lp)
 			if lerr != nil {
 				return nil, lerr
 			}
 			if ly != nil && ly.masterPath != "" {
-				sm, merr := p.pptxLoadMaster(ly.masterPath)
+				sm, merr := p.pptxLoadMaster(context.Background(), ly.masterPath)
 				if merr != nil {
 					return nil, merr
 				}
@@ -34337,7 +34547,7 @@ func (p *pptxProvider) pptxBuildPublicTheme() (*Theme, error) {
 	if themePath == "" {
 		return nil, nil
 	}
-	ts, terr := p.pptxLoadThemeChecked(themePath)
+	ts, terr := p.pptxLoadThemeChecked(context.Background(), themePath)
 	if terr != nil {
 		return nil, terr
 	}
@@ -34359,14 +34569,14 @@ func (p *pptxProvider) pptxBuildPublicMasters() ([]*SlideMaster, error) {
 	}
 	masters := make([]*SlideMaster, 0, len(paths))
 	for _, mp := range paths {
-		m, merr := p.pptxLoadMaster(mp)
+		m, merr := p.pptxLoadMaster(context.Background(), mp)
 		if merr != nil {
 			return nil, merr
 		}
 		if m == nil {
 			continue
 		}
-		ts, terr := p.pptxLoadThemeChecked(m.themePath)
+		ts, terr := p.pptxLoadThemeChecked(context.Background(), m.themePath)
 		if terr != nil {
 			return nil, terr
 		}
@@ -34423,10 +34633,9 @@ func (p *pptxProvider) pptxBuildPublicMasters() ([]*SlideMaster, error) {
 				return nil, elemErr
 			}
 		}
-		timMaxD, timMaxN := p.pptxTimingCloneLimits()
 		layouts := make([]*SlideLayout, 0, len(m.layoutPaths))
 		for _, lp := range m.layoutPaths {
-			ly, lerr := p.pptxLoadLayout(lp)
+			ly, lerr := p.pptxLoadLayout(context.Background(), lp)
 			if lerr != nil {
 				return nil, lerr
 			}
@@ -34446,7 +34655,7 @@ func (p *pptxProvider) pptxBuildPublicMasters() ([]*SlideMaster, error) {
 					}
 					lyThemeOvr = pptxParseThemeOverridePublic(ovrBytes)
 					var oerr error
-					lyTS, oerr = p.pptxApplyThemeOverrideCheckedData(lyTS, ly.themeOvrPath, ovrBytes, true)
+					lyTS, oerr = p.pptxApplyThemeOverrideCheckedData(context.Background(), lyTS, ly.themeOvrPath, ovrBytes, true)
 					if oerr != nil {
 						return nil, oerr
 					}
@@ -34544,7 +34753,7 @@ func (p *pptxProvider) pptxBuildPublicMasters() ([]*SlideMaster, error) {
 				Elements:                        lyDecor,
 				Transition:                      pptxCloneTransition(ly.transition),
 				Animations:                      pptxCloneAnimations(ly.animations),
-				TimingRoot:                      pptxCloneTimeNodePtrWithLimits(ly.timingRoot, timMaxD, timMaxN),
+				TimingRoot:                      pptxCloneTimeNodePtr(ly.timingRoot),
 				BuildList:                       pptxCloneBuildList(ly.buildList),
 				partPath:                        ly.partPath,
 				themeOvrPath:                    ly.themeOvrPath,
@@ -34579,7 +34788,7 @@ func (p *pptxProvider) pptxBuildPublicMasters() ([]*SlideMaster, error) {
 			Elements:      mDecor,
 			Transition:    pptxCloneTransition(m.transition),
 			Animations:    pptxCloneAnimations(m.animations),
-			TimingRoot:    pptxCloneTimeNodePtrWithLimits(m.timingRoot, timMaxD, timMaxN),
+			TimingRoot:    pptxCloneTimeNodePtr(m.timingRoot),
 			BuildList:     pptxCloneBuildList(m.buildList),
 			partPath:      m.partPath,
 			themePath:     m.themePath,
@@ -34614,7 +34823,6 @@ func (p *pptxProvider) pptxBuildPublicNotesMaster() (*SlideNotesMaster, error) {
 		return nil, merr
 	}
 	nmPath := pptxExactPartPath(p.pkg, p.notesMasterPath)
-	nmLim := p.pptxLimitsFor(nmPath, nil)
 	clrMap := pptxCloneStringMap(pptxDefaultClrMap)
 	var hf pptxHFVisibility
 	var bg pptxBackground
@@ -34650,7 +34858,7 @@ func (p *pptxProvider) pptxBuildPublicNotesMaster() (*SlideNotesMaster, error) {
 				}
 			case "spTree":
 				if sc.kind == xmlStart {
-					elems = pptxScanShapeTreeWithLimits(sc, nmPath, nmLim)
+					elems = pptxScanShapeTree(sc, nmPath)
 					if inCSld {
 						cSldDepth--
 					}
@@ -34691,7 +34899,7 @@ func (p *pptxProvider) pptxBuildPublicNotesMaster() (*SlideNotesMaster, error) {
 	var pubTheme *Theme
 	if themePath != "" {
 		var terr error
-		ts, terr = p.pptxLoadThemeChecked(themePath)
+		ts, terr = p.pptxLoadThemeChecked(context.Background(), themePath)
 		if terr != nil {
 			return nil, terr
 		}
@@ -34779,7 +34987,6 @@ func (p *pptxProvider) pptxBuildPublicHandoutMaster() (*SlideHandoutMaster, erro
 		return nil, merr
 	}
 	hmPath := pptxExactPartPath(p.pkg, p.handoutMasterPath)
-	hmLim := p.pptxLimitsFor(hmPath, nil)
 	clrMap := pptxCloneStringMap(pptxDefaultClrMap)
 	var hf pptxHFVisibility
 	var bg pptxBackground
@@ -34814,7 +35021,7 @@ func (p *pptxProvider) pptxBuildPublicHandoutMaster() (*SlideHandoutMaster, erro
 				}
 			case "spTree":
 				if sc.kind == xmlStart {
-					elems = pptxScanShapeTreeWithLimits(sc, hmPath, hmLim)
+					elems = pptxScanShapeTree(sc, hmPath)
 					if inCSld {
 						cSldDepth--
 					}
@@ -34851,7 +35058,7 @@ func (p *pptxProvider) pptxBuildPublicHandoutMaster() (*SlideHandoutMaster, erro
 	var pubTheme *Theme
 	if themePath != "" {
 		var terr error
-		ts, terr = p.pptxLoadThemeChecked(themePath)
+		ts, terr = p.pptxLoadThemeChecked(context.Background(), themePath)
 		if terr != nil {
 			return nil, terr
 		}
@@ -34969,18 +35176,14 @@ func (p *pptxProvider) pptxBuildPublicThemeVariants() ([]ThemeVariant, error) {
 			if rid != "" {
 				if target, ok := p.pkg.resolveRel(mgrPath, rid); ok && target != "" {
 					if themePart := pptxFindRelBySuffix(p.pkg, target, relTypeTheme, "/theme"); themePart != "" {
-						if ts, terr := p.pptxLoadThemeChecked(themePart); terr == nil && ts != nil && ts.theme != nil {
+						if ts, terr := p.pptxLoadThemeChecked(context.Background(), themePart); terr == nil && ts != nil && ts.theme != nil {
 							th = publicThemeFromData(ts.theme)
 						} else if terr != nil && pptxIsFatalPartErr(terr, p.strict) {
 							return nil, terr
 						}
 					} else if strings.Contains(strings.ToLower(target), "/theme") && strings.HasSuffix(strings.ToLower(target), ".xml") {
 						if rawTh, rerr := p.pkg.readPart(target); rerr == nil && len(rawTh) > 0 {
-							var mceOpts []mceOption
-							if p.pkg != nil && p.pkg.maxDepth != 0 {
-								mceOpts = append(mceOpts, mceWithMaxDepth(p.pkg.maxDepth))
-							}
-							pt, perr := parseThemeXMLWithOpts(rawTh, mceOpts...)
+							pt, perr := parseThemeXMLWithOpts(rawTh)
 							if perr == nil {
 								th = pt
 							} else if pptxIsFatalPartErr(perr, p.strict) {
@@ -35138,7 +35341,6 @@ func (p *pptxProvider) pptxBuildPresentationContextWithOpts(ctx context.Context,
 		return pres, nil
 	}
 	fpCache := newPPTXMediaDigestCache()
-	timMaxD, timMaxN := p.pptxTimingCloneLimits()
 	buildSlideAt := func(sCtx context.Context, idx int) (*Slide, error) {
 		if err := sCtx.Err(); err != nil {
 			return nil, err
@@ -35153,7 +35355,7 @@ func (p *pptxProvider) pptxBuildPresentationContextWithOpts(ctx context.Context,
 				shallow.owner = pres
 				return &shallow, nil
 			}
-			clonedSlide := pptxCloneSlidePtrWithTimingLimits(sl, timMaxD, timMaxN)
+			clonedSlide := pptxCloneSlidePtr(sl)
 			if clonedSlide != nil {
 				clonedSlide.owner = pres
 			}
@@ -35186,9 +35388,6 @@ func (p *pptxProvider) pptxBuildPresentationContextWithOpts(ctx context.Context,
 	workers := p.layoutWorkers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
-		if workers > 8 {
-			workers = 8
-		}
 	}
 	rem := slideCount - 1
 	if workers > rem {

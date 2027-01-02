@@ -29,17 +29,11 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// 彩色字形解析安全上限与COLR画刷类型常量
+// 彩色字形SVG命名空间常量
 const (
-	colorMaxSVGGzipBytes = 8 << 20
-	svgMaxXMLDepth       = 256
-	sbixMaxDupeDepth     = 4
-	colrV1MaxDepth       = 64
-	colrV1MaxLayers      = 2048
-	colrV1MaxVisited     = 8192
-	svgNamespaceURI      = "http://www.w3.org/2000/svg"
-	svgXLinkNSURI        = "http://www.w3.org/1999/xlink"
-	svgXMLNSURI          = "http://www.w3.org/XML/1998/namespace"
+	svgNamespaceURI = "http://www.w3.org/2000/svg"
+	svgXLinkNSURI   = "http://www.w3.org/1999/xlink"
+	svgXMLNSURI     = "http://www.w3.org/XML/1998/namespace"
 )
 
 // ColorPaintSolid 等常量表示COLR v1彩色图层画刷种类枚举
@@ -171,7 +165,7 @@ type colrData struct {
 	v1VarStore  *itemVariationStore
 }
 
-// colrV1EvalState 保存COLR v1 Paint树递归求值时的预算、环路检测、调色板、轴坐标与裁剪框上下文
+// colrV1EvalState 保存COLR v1 Paint树递归求值时的环路检测、调色板、轴坐标与裁剪框上下文
 type colrV1EvalState struct {
 	colr         *colrData
 	palette      [][4]uint8
@@ -179,9 +173,6 @@ type colrV1EvalState struct {
 	out          []ColorGlyphLayer
 	visited      map[uint16]bool
 	activePaints map[uint64]bool
-	steps        int
-	maxLayers    int
-	maxVisited   int
 	hasClipBox   bool
 	clipBox      [4]float64
 }
@@ -488,15 +479,13 @@ func colrScaleAlpha(c [4]uint8, a float64) [4]uint8 {
 }
 
 // colrUnwrapPaintTransform 逐层解包包裹纯色或渐变画刷的COLR v1变换节点并合并矩阵（含可变增量与活动路径防环）
-// 入参: raw COLR原始字节切片, absOff 当前Paint在COLR表中的绝对偏移, curMat 累积仿射矩阵, colr COLR表结构, coords 归一化可变轴坐标, active 活动路径偏移集合, steps 节点访问步数指针, depth 当前递归深度
+// 入参: raw COLR原始字节切片, absOff 当前Paint在COLR表中的绝对偏移, curMat 累积仿射矩阵, colr COLR表结构, coords 归一化可变轴坐标, active 活动路径偏移集合
 // 返回: []byte 解包后的叶节点Paint切片, [6]float64 合并后的仿射矩阵, bool 解包是否有效
-func colrUnwrapPaintTransform(raw []byte, absOff uint64, curMat [6]float64, colr *colrData, coords []float64, active map[uint64]bool, steps *int, depth int) ([]byte, [6]float64, bool) {
-	for depth < colrV1MaxDepth && absOff < uint64(len(raw)) {
-		if active[absOff] || (steps != nil && *steps >= colrV1MaxVisited) {
+func colrUnwrapPaintTransform(raw []byte, absOff uint64, curMat [6]float64, colr *colrData, coords []float64, active map[uint64]bool) ([]byte, [6]float64, bool) {
+	var localSeen map[uint64]bool
+	for absOff < uint64(len(raw)) {
+		if active[absOff] || (localSeen != nil && localSeen[absOff]) {
 			return nil, curMat, false
-		}
-		if steps != nil {
-			*steps++
 		}
 		paint := raw[absOff:]
 		fmtID := paint[0]
@@ -507,14 +496,14 @@ func colrUnwrapPaintTransform(raw []byte, absOff uint64, curMat [6]float64, colr
 		if subOff == 0 || uint64(subOff) >= uint64(len(paint)) {
 			return nil, curMat, false
 		}
+		if localSeen == nil {
+			localSeen = make(map[uint64]bool, 4)
+		}
+		localSeen[absOff] = true
 		curMat = mulAffine(curMat, localMat)
 		absOff += uint64(subOff)
-		depth++
 	}
-	if absOff >= uint64(len(raw)) || active[absOff] {
-		return nil, curMat, false
-	}
-	return raw[absOff:], curMat, true
+	return nil, curMat, false
 }
 
 // decodeCOLRV1Transform 解析COLR v1 Format 12..31变换节点的子Paint偏移与局部仿射矩阵（自动应用PaintVar*变体增量）
@@ -851,36 +840,17 @@ func parseSVGTable(svgTbl []byte) []svgDocRecord {
 	return docs
 }
 
-// decodeMaybeGzipSVG 解压可选gzip压缩的OpenType SVG文档切片并在超限时明确返回错误
+// decodeMaybeGzipSVG 解压可选gzip压缩的OpenType SVG文档切片
 // 入参: raw 原始或gzip压缩的SVG字节切片
-// 返回: []byte 解压后的SVG字节切片, error 解压失败、空文档或超出安全上限错误
+// 返回: []byte 解压后的SVG字节切片, error 解压失败或空文档错误
 func decodeMaybeGzipSVG(raw []byte) ([]byte, error) {
-	return decodeMaybeGzipSVGWithLimit(raw, 0)
-}
-
-// decodeMaybeGzipSVGWithLimit 按指定字节上限解压可选gzip压缩的OpenType SVG文档切片（maxBytes为0默认8MiB，负值不限）
-// 入参: raw 原始或gzip压缩的SVG字节切片, maxBytes 解压字节上限
-// 返回: []byte 解压后的SVG字节切片, error 解压失败、空文档或超出安全上限错误
-func decodeMaybeGzipSVGWithLimit(raw []byte, maxBytes int64) ([]byte, error) {
 	if len(raw) >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
 		defer gr.Close()
-		var out []byte
-		if maxBytes < 0 {
-			out, err = io.ReadAll(gr)
-		} else {
-			limit := maxBytes
-			if limit == 0 {
-				limit = colorMaxSVGGzipBytes
-			}
-			out, err = io.ReadAll(io.LimitReader(gr, limit+1))
-			if err == nil && int64(len(out)) > limit {
-				return nil, fmt.Errorf("gzip SVG exceeds size limit")
-			}
-		}
+		out, err := io.ReadAll(gr)
 		if err != nil {
 			return nil, err
 		}
@@ -1081,10 +1051,10 @@ func isSVGResourceTag(local string) bool {
 	return false
 }
 
-// parseSVGXMLTree 将SVG字节流解析为轻量XML节点树并检测嵌套深度上限与XML语法错误
+// parseSVGXMLTree 将SVG字节流解析为轻量XML节点树
 // 入参: raw SVG文档原始字节切片
-// 返回: *svgXMLNode 解析后的XML根节点, bool 是否超出安全嵌套深度上限, error XML语法错误
-func parseSVGXMLTree(raw []byte) (*svgXMLNode, bool, error) {
+// 返回: *svgXMLNode 解析后的XML根节点, error XML语法错误
+func parseSVGXMLTree(raw []byte) (*svgXMLNode, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var stack []*svgXMLNode
 	var root *svgXMLNode
@@ -1094,13 +1064,10 @@ func parseSVGXMLTree(raw []byte) (*svgXMLNode, bool, error) {
 			if err == io.EOF {
 				break
 			}
-			return nil, false, err
+			return nil, err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if len(stack) >= svgMaxXMLDepth {
-				return nil, true, nil
-			}
 			var parentScope *svgNSScope
 			if len(stack) > 0 {
 				parentScope = stack[len(stack)-1].scope
@@ -1130,9 +1097,9 @@ func parseSVGXMLTree(raw []byte) (*svgXMLNode, bool, error) {
 		}
 	}
 	if len(stack) != 0 {
-		return nil, false, io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
 	}
-	return root, false, nil
+	return root, nil
 }
 
 // svgNodeAttr 查找XML节点指定无命名空间本地属性名的值
@@ -1174,14 +1141,7 @@ func parseSVGViewBox(val string) (vx, vy, vw, vh float64, ok bool) {
 // 入参: n XML节点指针
 // 返回: bool 是否检测到负Y坐标
 func svgSubtreeHasNegativeY(n *svgXMLNode) bool {
-	return svgSubtreeHasNegativeYDepth(n, 0)
-}
-
-// svgSubtreeHasNegativeYDepth 按嵌套深度上限检测SVG节点子树中是否存在OpenType基线负Y坐标
-// 入参: n XML节点指针, depth 当前递归深度
-// 返回: bool 是否检测到负Y坐标
-func svgSubtreeHasNegativeYDepth(n *svgXMLNode, depth int) bool {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return false
 	}
 	if isSVGResourceTag(n.name.Local) {
@@ -1204,7 +1164,7 @@ func svgSubtreeHasNegativeYDepth(n *svgXMLNode, depth int) bool {
 		}
 	}
 	for _, ch := range n.children {
-		if svgSubtreeHasNegativeYDepth(ch, depth+1) {
+		if svgSubtreeHasNegativeY(ch) {
 			return true
 		}
 	}
@@ -1215,21 +1175,14 @@ func svgSubtreeHasNegativeYDepth(n *svgXMLNode, depth int) bool {
 // 入参: n XML节点指针, targetID 目标元素ID
 // 返回: bool 是否包含目标ID节点
 func svgSubtreeContainsID(n *svgXMLNode, targetID string) bool {
-	return svgSubtreeContainsIDDepth(n, targetID, 0)
-}
-
-// svgSubtreeContainsIDDepth 按嵌套深度上限判断XML子树中是否包含指定id属性节点
-// 入参: n XML节点指针, targetID 目标元素ID, depth 当前递归深度
-// 返回: bool 是否包含目标ID节点
-func svgSubtreeContainsIDDepth(n *svgXMLNode, targetID string, depth int) bool {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return false
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && id == targetID {
 		return true
 	}
 	for _, ch := range n.children {
-		if svgSubtreeContainsIDDepth(ch, targetID, depth+1) {
+		if svgSubtreeContainsID(ch, targetID) {
 			return true
 		}
 	}
@@ -1240,14 +1193,7 @@ func svgSubtreeContainsIDDepth(n *svgXMLNode, targetID string, depth int) bool {
 // 入参: n XML节点指针, targetID 目标元素ID
 // 返回: *svgXMLNode 剪枝后的节点子树，未命中返回nil
 func svgFilterTargetSubtree(n *svgXMLNode, targetID string) *svgXMLNode {
-	return svgFilterTargetSubtreeDepth(n, targetID, 0)
-}
-
-// svgFilterTargetSubtreeDepth 按嵌套深度上限剪枝XML子树仅保留目标ID相关路径
-// 入参: n XML节点指针, targetID 目标元素ID, depth 当前递归深度
-// 返回: *svgXMLNode 剪枝后的节点子树，未命中或超深返回nil
-func svgFilterTargetSubtreeDepth(n *svgXMLNode, targetID string, depth int) *svgXMLNode {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return nil
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && id == targetID {
@@ -1266,7 +1212,7 @@ func svgFilterTargetSubtreeDepth(n *svgXMLNode, targetID string, depth int) *svg
 			kept = append(kept, ch)
 			continue
 		}
-		if sub := svgFilterTargetSubtreeDepth(ch, targetID, depth+1); sub != nil {
+		if sub := svgFilterTargetSubtree(ch, targetID); sub != nil {
 			kept = append(kept, sub)
 			hasTargetHit = true
 		}
@@ -1281,28 +1227,18 @@ func svgFilterTargetSubtreeDepth(n *svgXMLNode, targetID string, depth int) *svg
 // 入参: orig 原XML节点指针, filtered 剪枝后的XML节点指针
 // 返回: bool 是否完全等价（无多余兄弟分支）
 func svgNodeEqualsFiltered(orig, filtered *svgXMLNode) bool {
-	return svgNodeEqualsFilteredDepth(orig, filtered, 0)
-}
-
-// svgNodeEqualsFilteredDepth 按嵌套深度上限判断XML节点剪枝结果是否与原节点等价
-// 入参: orig 原XML节点指针, filtered 剪枝后的XML节点指针, depth 当前递归深度
-// 返回: bool 是否完全等价
-func svgNodeEqualsFilteredDepth(orig, filtered *svgXMLNode, depth int) bool {
 	if orig == nil || filtered == nil {
 		return orig == filtered
 	}
 	if orig == filtered {
 		return true
 	}
-	if depth >= svgMaxXMLDepth {
-		return false
-	}
 	oi := 0
 	for _, ch := range orig.children {
 		if ch.isText {
 			continue
 		}
-		if oi >= len(filtered.children) || !svgNodeEqualsFilteredDepth(ch, filtered.children[oi], depth+1) {
+		if oi >= len(filtered.children) || !svgNodeEqualsFiltered(ch, filtered.children[oi]) {
 			return false
 		}
 		oi++
@@ -1334,31 +1270,19 @@ func svgNeedsTargetIsolation(root *svgXMLNode, targetID string) bool {
 // svgMarkSubtreeNodes 递归记录XML子树中已保留的节点指针集合
 // 入参: n XML节点指针, seen 已保留节点指针集合
 func svgMarkSubtreeNodes(n *svgXMLNode, seen map[*svgXMLNode]bool) {
-	svgMarkSubtreeNodesDepth(n, seen, 0)
-}
-
-// svgMarkSubtreeNodesDepth 按嵌套深度上限递归记录XML子树中已保留的节点指针集合
-// 入参: n XML节点指针, seen 已保留节点指针集合, depth 当前递归深度
-func svgMarkSubtreeNodesDepth(n *svgXMLNode, seen map[*svgXMLNode]bool, depth int) {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return
 	}
 	seen[n] = true
 	for _, ch := range n.children {
-		svgMarkSubtreeNodesDepth(ch, seen, depth+1)
+		svgMarkSubtreeNodes(ch, seen)
 	}
 }
 
 // svgCollectDetachedStyles 递归提取原XML子树中未被保留集合包含的嵌套style元素节点
 // 入参: n XML节点指针, kept 已保留节点指针集合, out 提取出的style节点切片指针
 func svgCollectDetachedStyles(n *svgXMLNode, kept map[*svgXMLNode]bool, out *[]*svgXMLNode) {
-	svgCollectDetachedStylesDepth(n, kept, out, 0)
-}
-
-// svgCollectDetachedStylesDepth 按嵌套深度上限提取未被保留集合包含的嵌套style元素节点
-// 入参: n XML节点指针, kept 已保留节点指针集合, out 提取出的style节点切片指针, depth 当前递归深度
-func svgCollectDetachedStylesDepth(n *svgXMLNode, kept map[*svgXMLNode]bool, out *[]*svgXMLNode, depth int) {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return
 	}
 	if n.name.Local == "style" {
@@ -1369,14 +1293,14 @@ func svgCollectDetachedStylesDepth(n *svgXMLNode, kept map[*svgXMLNode]bool, out
 		return
 	}
 	for _, ch := range n.children {
-		svgCollectDetachedStylesDepth(ch, kept, out, depth+1)
+		svgCollectDetachedStyles(ch, kept, out)
 	}
 }
 
-// writeSVGXMLNodeWithScope 按当前命名空间作用域链与深度上限将轻量XML节点树序列化为语法合法的SVG XML字节
-// 入参: buf 目标字节缓冲, n XML节点指针, parentScope 父级命名空间作用域, depth 当前递归深度
-func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svgNSScope, depth int) {
-	if n == nil || depth >= svgMaxXMLDepth {
+// writeSVGXMLNodeWithScope 按当前命名空间作用域链将轻量XML节点树序列化为语法合法的SVG XML字节
+// 入参: buf 目标字节缓冲, n XML节点指针, parentScope 父级命名空间作用域
+func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svgNSScope) {
+	if n == nil {
 		return
 	}
 	if n.isText {
@@ -1434,7 +1358,7 @@ func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svg
 	}
 	buf.WriteByte('>')
 	for _, ch := range n.children {
-		writeSVGXMLNodeWithScope(buf, ch, curScope, depth+1)
+		writeSVGXMLNodeWithScope(buf, ch, curScope)
 	}
 	buf.WriteString("</")
 	buf.WriteString(tagName)
@@ -1444,15 +1368,15 @@ func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svg
 // writeSVGXMLNode 将轻量XML节点树序列化为保留原命名空间前缀绑定语义的语法合法SVG XML字节
 // 入参: buf 目标字节缓冲, n XML节点指针
 func writeSVGXMLNode(buf *bytes.Buffer, n *svgXMLNode) {
-	writeSVGXMLNodeWithScope(buf, n, nil, 0)
+	writeSVGXMLNodeWithScope(buf, n, nil)
 }
 
 // isolateAndNormalizeGlyphSVG 对OpenType SVG表字形执行多字形ID隔离与基线负Y坐标系映射
 // 入参: raw 原始SVG字节切片, gid 目标字形编号, multiGlyph 文档是否覆盖多个字形, upm 每EM设计单位数, asc1000 1000-EM上升高度, desc1000 1000-EM下降深度
 // 返回: []byte 隔离并归一化后的独立SVG字节切片
 func isolateAndNormalizeGlyphSVG(raw []byte, gid uint16, multiGlyph bool, upm, asc1000, desc1000 float64) []byte {
-	root, tooDeep, err := parseSVGXMLTree(raw)
-	if tooDeep || err != nil {
+	root, err := parseSVGXMLTree(raw)
+	if err != nil {
 		return nil
 	}
 	if root == nil || root.name.Local != "svg" {
@@ -2099,22 +2023,21 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 }
 
 // evalPaint 递归展开COLR v1 Paint节点树为带嵌套离屏复合组指令的有序ColorGlyphLayer列表
-// 入参: absOff 当前Paint节点在COLR表中的绝对偏移, curMat 当前累积仿射矩阵, depth 当前递归深度
-func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int) {
-	if absOff >= uint64(len(st.colr.raw)) || depth > colrV1MaxDepth || (st.maxLayers > 0 && len(st.out) >= st.maxLayers) || (st.maxVisited > 0 && st.steps >= st.maxVisited) {
+// 入参: absOff 当前Paint节点在COLR表中的绝对偏移, curMat 当前累积仿射矩阵
+func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64) {
+	if absOff >= uint64(len(st.colr.raw)) {
 		return
 	}
 	if st.activePaints[absOff] {
 		return
 	}
-	st.steps++
 	st.activePaints[absOff] = true
 	defer delete(st.activePaints, absOff)
 	paint := st.colr.raw[absOff:]
 	fmtID := paint[0]
 	if subOff, localMat, isXform := decodeCOLRV1Transform(paint, fmtID, st.colr, st.varCoords); isXform {
 		if subOff > 0 && uint64(subOff) < uint64(len(paint)) {
-			st.evalPaint(absOff+uint64(subOff), mulAffine(curMat, localMat), depth+1)
+			st.evalPaint(absOff+uint64(subOff), mulAffine(curMat, localMat))
 		}
 		return
 	}
@@ -2125,7 +2048,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 		}
 		num := int(paint[1])
 		first := binary.BigEndian.Uint32(paint[2:6])
-		for i := 0; i < num && (st.maxLayers <= 0 || len(st.out) < st.maxLayers) && (st.maxVisited <= 0 || st.steps < st.maxVisited); i++ {
+		for i := 0; i < num; i++ {
 			idx := uint64(first) + uint64(i)
 			if idx >= uint64(len(st.colr.v1Layers)) {
 				break
@@ -2134,7 +2057,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 			if lOff >= uint64(len(st.colr.v1LayerList)) {
 				continue
 			}
-			st.evalPaint(st.colr.v1LayerOff+lOff, curMat, depth+1)
+			st.evalPaint(st.colr.v1LayerOff+lOff, curMat)
 		}
 	case 10:
 		if len(paint) < 6 {
@@ -2146,7 +2069,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 			return
 		}
 		subAbs := absOff + uint64(subOff)
-		leaf, paintMat, ok := colrUnwrapPaintTransform(st.colr.raw, subAbs, curMat, st.colr, st.varCoords, st.activePaints, &st.steps, depth+1)
+		leaf, paintMat, ok := colrUnwrapPaintTransform(st.colr.raw, subAbs, curMat, st.colr, st.varCoords, st.activePaints)
 		if ok && len(leaf) > 0 && leaf[0] >= 2 && leaf[0] <= 9 {
 			if layer, bok := st.buildBrushLayer(gid, curMat, leaf, paintMat); bok {
 				st.out = append(st.out, layer)
@@ -2164,7 +2087,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 			HasClipGID:    true,
 		})
 		contentStart := len(st.out)
-		st.evalPaint(subAbs, curMat, depth+1)
+		st.evalPaint(subAbs, curMat)
 		if len(st.out) == contentStart {
 			st.out = st.out[:pushIdx]
 			return
@@ -2183,7 +2106,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 		}
 		if refOff, ok := st.colr.lookupV1BasePaint(refGID); ok {
 			st.visited[refGID] = true
-			st.evalPaint(refOff, curMat, depth+1)
+			st.evalPaint(refOff, curMat)
 			delete(st.visited, refGID)
 		}
 	case 32:
@@ -2198,22 +2121,22 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 		}
 		if mode == 1 {
 			if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
-				st.evalPaint(absOff+uint64(srcOff), curMat, depth+1)
+				st.evalPaint(absOff+uint64(srcOff), curMat)
 			}
 			return
 		}
 		if mode == 2 {
 			if dstOff > 0 && uint64(dstOff) < uint64(len(paint)) {
-				st.evalPaint(absOff+uint64(dstOff), curMat, depth+1)
+				st.evalPaint(absOff+uint64(dstOff), curMat)
 			}
 			return
 		}
 		if mode == 3 {
 			if dstOff > 0 && uint64(dstOff) < uint64(len(paint)) {
-				st.evalPaint(absOff+uint64(dstOff), curMat, depth+1)
+				st.evalPaint(absOff+uint64(dstOff), curMat)
 			}
 			if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
-				st.evalPaint(absOff+uint64(srcOff), curMat, depth+1)
+				st.evalPaint(absOff+uint64(srcOff), curMat)
 			}
 			return
 		}
@@ -2227,7 +2150,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 		})
 		dstStart := len(st.out)
 		if dstOff > 0 && uint64(dstOff) < uint64(len(paint)) {
-			st.evalPaint(absOff+uint64(dstOff), curMat, depth+1)
+			st.evalPaint(absOff+uint64(dstOff), curMat)
 		}
 		dstEnd := len(st.out)
 		st.out = append(st.out, ColorGlyphLayer{
@@ -2240,7 +2163,7 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 		})
 		srcStart := len(st.out)
 		if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
-			st.evalPaint(absOff+uint64(srcOff), curMat, depth+1)
+			st.evalPaint(absOff+uint64(srcOff), curMat)
 		}
 		srcEnd := len(st.out)
 		if dstEnd == dstStart && srcEnd == srcStart {
@@ -2283,45 +2206,25 @@ func (c *sfntColor) paletteCount() int {
 // 入参: gid 字形编号, paletteIndex CPAL调色板索引（越界自动回退0）, coords 归一化可变轴坐标切片
 // 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否命中
 func (c *sfntColor) layersWithOptions(gid uint16, paletteIndex int, coords []float64) ([]ColorGlyphLayer, bool) {
-	return c.layersWithOptionsAndLimit(gid, paletteIndex, coords, 0)
-}
-
-// layersWithOptionsAndLimit 按调色板索引、可变轴坐标与可选图层上限查询COLR矢量彩色图层列表（maxLayers为0默认2048，负值不限）
-// 入参: gid 字形编号, paletteIndex CPAL调色板索引, coords 归一化可变轴坐标切片, maxLayers 最大展开图层数
-// 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否命中
-func (c *sfntColor) layersWithOptionsAndLimit(gid uint16, paletteIndex int, coords []float64, maxLayers int) ([]ColorGlyphLayer, bool) {
 	if c == nil || c.colr == nil {
 		return nil, false
 	}
 	pal := c.colr.paletteAt(paletteIndex)
 	if c.colr.hasV1 {
 		if paintOff, ok := c.colr.lookupV1BasePaint(gid); ok {
-			limLayers := colrV1MaxLayers
-			limVisited := colrV1MaxVisited
-			if maxLayers < 0 {
-				limLayers = 0
-				limVisited = 0
-			} else if maxLayers > 0 {
-				limLayers = maxLayers
-				if v := maxLayers * 4; v > limVisited {
-					limVisited = v
-				}
-			}
 			st := &colrV1EvalState{
 				colr:         c.colr,
 				palette:      pal,
 				varCoords:    coords,
 				visited:      map[uint16]bool{gid: true},
 				activePaints: make(map[uint64]bool, 16),
-				maxLayers:    limLayers,
-				maxVisited:   limVisited,
 			}
 			if cb, cok := c.colr.lookupV1ClipBox(gid, coords); cok {
 				invUPM := 1.0 / c.colr.unitsPerEm
 				st.hasClipBox = true
 				st.clipBox = [4]float64{cb.xMin * invUPM, cb.yMin * invUPM, cb.xMax * invUPM, cb.yMax * invUPM}
 			}
-			st.evalPaint(paintOff, [6]float64{1, 0, 0, 1, 0, 0}, 0)
+			st.evalPaint(paintOff, [6]float64{1, 0, 0, 1, 0, 0})
 			if len(st.out) > 0 {
 				return st.out, true
 			}
@@ -2371,13 +2274,13 @@ func (c *sfntColor) bitmap(gid uint16, ppem int) ([]byte, string, bool) {
 // 入参: gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 格式名称, ColorGlyphMetrics 真实绘制度量, bool 是否命中
 func (c *sfntColor) bitmapWithMetrics(gid uint16, ppem int) ([]byte, string, ColorGlyphMetrics, bool) {
-	return c.bitmapWithMetricsContext(context.Background(), gid, ppem, 0, 0)
+	return c.bitmapWithMetricsContext(context.Background(), gid, ppem)
 }
 
-// bitmapWithMetricsContext 携带取消上下文与图像探测限额按目标ppem查询SVG、CBDT/CBLC或sbix彩色字形载荷及真实绘制度量
-// 入参: ctx 取消上下文, gid 字形编号, ppem 目标像素字号, maxPixels 图像探测像素上限, maxMemoryBytes 图像探测内存上限
+// bitmapWithMetricsContext 携带取消上下文按目标ppem查询SVG、CBDT/CBLC或sbix彩色字形载荷及真实绘制度量
+// 入参: ctx 取消上下文, gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 格式名称, ColorGlyphMetrics 真实绘制度量, bool 是否命中
-func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, ppem int, maxPixels, maxMemoryBytes int64) ([]byte, string, ColorGlyphMetrics, bool) {
+func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, ppem int) ([]byte, string, ColorGlyphMetrics, bool) {
 	if c == nil {
 		return nil, "", ColorGlyphMetrics{}, false
 	}
@@ -2385,7 +2288,7 @@ func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, pp
 		return nil, "", ColorGlyphMetrics{}, false
 	}
 	if len(c.svgDocs) > 0 {
-		if data, ok := c.lookupSVGWithLimit(gid, maxMemoryBytes); ok {
+		if data, ok := c.lookupSVG(gid); ok {
 			return data, "svg", ColorGlyphMetrics{}, true
 		}
 	}
@@ -2408,7 +2311,7 @@ func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, pp
 	if len(c.sbixStrikes) > 0 {
 		best := pickBestStrikeIndex(len(c.sbixStrikes), func(i int) int { return c.sbixStrikes[i].ppem }, ppem)
 		if best >= 0 {
-			if data, format, m, ok := c.sbixStrikes[best].lookupWithLimits(ctx, gid, 0, maxPixels, maxMemoryBytes); ok {
+			if data, format, m, ok := c.sbixStrikes[best].lookup(ctx, gid, nil); ok {
 				return data, format, m, true
 			}
 			if ctx != nil && ctx.Err() != nil {
@@ -2422,7 +2325,7 @@ func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, pp
 			if ctx != nil && ctx.Err() != nil {
 				return nil, "", ColorGlyphMetrics{}, false
 			}
-			if data, format, m, ok := c.sbixStrikes[i].lookupWithLimits(ctx, gid, 0, maxPixels, maxMemoryBytes); ok {
+			if data, format, m, ok := c.sbixStrikes[i].lookup(ctx, gid, nil); ok {
 				return data, format, m, true
 			}
 		}
@@ -2430,10 +2333,10 @@ func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, pp
 	return nil, "", ColorGlyphMetrics{}, false
 }
 
-// lookupSVGWithLimit 按可选gzip解压内存上限查找指定字形SVG文档并执行ID隔离与归一化（maxBytes为0默认8MiB，负值不限）
-// 入参: gid 字形编号, maxBytes gzip解压字节上限
+// lookupSVG 查找指定字形SVG文档并执行ID隔离与归一化
+// 入参: gid 字形编号
 // 返回: []byte 归一化后的SVG字节切片, bool 是否命中
-func (c *sfntColor) lookupSVGWithLimit(gid uint16, maxBytes int64) ([]byte, bool) {
+func (c *sfntColor) lookupSVG(gid uint16) ([]byte, bool) {
 	lo, hi := 0, len(c.svgDocs)-1
 	for lo <= hi {
 		mid := (lo + hi) >> 1
@@ -2443,7 +2346,7 @@ func (c *sfntColor) lookupSVGWithLimit(gid uint16, maxBytes int64) ([]byte, bool
 		} else if gid > rec.endGID {
 			lo = mid + 1
 		} else {
-			raw, err := decodeMaybeGzipSVGWithLimit(rec.data, maxBytes)
+			raw, err := decodeMaybeGzipSVG(rec.data)
 			if err != nil {
 				return nil, false
 			}
@@ -2600,18 +2503,14 @@ func (s *cbdtStrike) lookup(gid uint16) ([]byte, ColorGlyphMetrics, bool) {
 	return nil, ColorGlyphMetrics{}, false
 }
 
-// lookup 在单个sbix档位中查找并提取内嵌位图数据、格式名及originOffset度量
-// 入参: gid 字形编号, depth dupe引用递归深度
+// lookup 携带取消上下文在单个sbix档位中查找并提取内嵌位图数据、格式名及originOffset度量
+// 入参: ctx 取消上下文, gid 字形编号, visited dupe引用环检测集合
 // 返回: []byte 位图载荷字节切片, string 图像格式名, ColorGlyphMetrics 原点与尺寸度量, bool 是否命中
-func (s *sbixStrike) lookup(gid uint16, depth int) ([]byte, string, ColorGlyphMetrics, bool) {
-	return s.lookupWithLimits(context.Background(), gid, depth, 0, 0)
-}
-
-// lookupWithLimits 携带取消上下文与限额在单个sbix档位中查找并提取内嵌位图数据、格式名及originOffset度量
-// 入参: ctx 取消上下文, gid 字形编号, depth dupe引用递归深度, maxPixels 图像探测像素上限, maxMemoryBytes 图像探测内存上限
-// 返回: []byte 位图载荷字节切片, string 图像格式名, ColorGlyphMetrics 原点与尺寸度量, bool 是否命中
-func (s *sbixStrike) lookupWithLimits(ctx context.Context, gid uint16, depth int, maxPixels, maxMemoryBytes int64) ([]byte, string, ColorGlyphMetrics, bool) {
-	if (ctx != nil && ctx.Err() != nil) || depth > sbixMaxDupeDepth || int(gid) >= s.numGlyphs {
+func (s *sbixStrike) lookup(ctx context.Context, gid uint16, visited map[uint16]bool) ([]byte, string, ColorGlyphMetrics, bool) {
+	if (ctx != nil && ctx.Err() != nil) || int(gid) >= s.numGlyphs {
+		return nil, "", ColorGlyphMetrics{}, false
+	}
+	if visited != nil && visited[gid] {
 		return nil, "", ColorGlyphMetrics{}, false
 	}
 	off := uint64(binary.BigEndian.Uint32(s.raw[4+int(gid)*4:]))
@@ -2632,7 +2531,11 @@ func (s *sbixStrike) lookupWithLimits(ctx context.Context, gid uint16, depth int
 		if refGID == gid {
 			return nil, "", ColorGlyphMetrics{}, false
 		}
-		return s.lookupWithLimits(ctx, refGID, depth+1, maxPixels, maxMemoryBytes)
+		if visited == nil {
+			visited = make(map[uint16]bool, 4)
+		}
+		visited[gid] = true
+		return s.lookup(ctx, refGID, visited)
 	}
 	if len(payload) == 0 {
 		return nil, "", ColorGlyphMetrics{}, false
@@ -2651,7 +2554,7 @@ func (s *sbixStrike) lookupWithLimits(ctx context.Context, gid uint16, depth int
 				m.Width = float64(w)
 				m.Height = float64(h)
 				m.HasMetrics = true
-			} else if info, err := baseimg.ProbeWithLimits(ctx, payload, maxPixels, maxMemoryBytes); err == nil && info.Width > 0 && info.Height > 0 {
+			} else if info, err := baseimg.ProbeContext(ctx, payload); err == nil && info.Width > 0 && info.Height > 0 {
 				m.Width = float64(info.Width)
 				m.Height = float64(info.Height)
 				m.HasMetrics = true

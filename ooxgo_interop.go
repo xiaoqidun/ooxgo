@@ -38,16 +38,14 @@ const (
 	interopClampTriggerRows   = 1024
 	interopClampTriggerCols   = 256
 	interopClampTriggerCells  = 65536
-	interopMaxTableCells      = 262144
 )
 
-// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并、公式与防OOM单表单元格数上限（MaxCells为0采用防OOM默认值262144，负值表示不限）
+// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并与公式复制行为
 type InteropOptions struct {
 	ExcludeStyles  bool
 	ExcludeBorders bool
 	ExcludeMerges  bool
 	CopyFormulas   bool
-	MaxCells       int64
 }
 
 // interopMergeAnchor 描述裁剪至目标选区后的单个合并单元格跨度与归属信息
@@ -237,7 +235,11 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 						col = *cb.Color
 					}
 					bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
-					wCell.Borders[b] = &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+					bsStroke := &SceneStroke{Paint: SolidScenePaint(col), Width: bw}
+					if len(dash) > 0 {
+						bsStroke.Extra = &SceneStrokeExtra{Dash: dash}
+					}
+					wCell.Borders[b] = bsStroke
 					wCell.ExplicitBorders[b] = true
 					wCell.BorderStyles[b] = interopExcelBorderStyleToWord(sty)
 					return true
@@ -278,7 +280,10 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 								col = *cb.Color
 							}
 							bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
-							stroke := &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+							stroke := &SceneStroke{Paint: SolidScenePaint(col), Width: bw}
+							if len(dash) > 0 {
+								stroke.Extra = &SceneStrokeExtra{Dash: dash}
+							}
 							bs := interopExcelBorderStyleToWord(sty)
 							if st.DiagonalDown {
 								wCell.DiagTLBR = cloneSceneStrokePtr(stroke)
@@ -431,7 +436,11 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 						col = *cb.Color
 					}
 					bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
-					return &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+					st := &SceneStroke{Paint: SolidScenePaint(col), Width: bw}
+					if len(dash) > 0 {
+						st.Extra = &SceneStrokeExtra{Dash: dash}
+					}
+					return st
 				}
 				lastSpanR := min(r+sCell.RowSpan-1, nRows-1)
 				lastSpanC := min(c+sCell.ColSpan-1, nCols-1)
@@ -571,9 +580,10 @@ func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, op
 			continue
 		}
 		cell := interopWordCellToSheetCell(*pl.cell, opt)
-		if opt.CopyFormulas && cell.Formula != "" {
-			cell.Formula = interopTranslateWordTableFormula(cell.Formula, startRow, startCol, pl.row, pl.col, nRows, nCols)
-			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(cell.Formula)
+		if opt.CopyFormulas && cell.formula() != "" {
+			ext := cell.ensureExtra()
+			ext.Formula = interopTranslateWordTableFormula(ext.Formula, startRow, startCol, pl.row, pl.col, nRows, nCols)
+			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(ext.Formula)
 		}
 		dst.SetCell(startRow+pl.row, startCol+pl.col, cell)
 	}
@@ -667,10 +677,8 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 	if nCols == 0 {
 		return &SlideTable{}, nil
 	}
-	hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols))
-	maxCells, hasCellLimit := interopResolveMaxCells(opt)
-	if hi != 0 || (hasCellLimit && totalCells > maxCells) {
-		return nil, fmt.Errorf("%w: word table dimensions (%d,%d) exceed dense table limit", ErrLimitExceeded, nRows, nCols)
+	if hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols)); hi != 0 || totalCells > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: word table dimensions (%d,%d) overflow table size", ErrOutOfRange, nRows, nCols)
 	}
 	colWidths := make([]float64, nCols)
 	for c := 0; c < nCols; c++ {
@@ -796,9 +804,8 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 	if nCols == 0 {
 		return &WordTable{}, nil
 	}
-	maxCells, hasCellLimit := interopResolveMaxCells(opt)
-	if hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols)); hi != 0 || (hasCellLimit && totalCells > maxCells) {
-		return nil, fmt.Errorf("%w: slide table dimensions (%d,%d) exceed dense table limit", ErrLimitExceeded, nRows, nCols)
+	if hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols)); hi != 0 || totalCells > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: slide table dimensions (%d,%d) overflow table size", ErrOutOfRange, nRows, nCols)
 	}
 	colWidths := make([]float64, nCols)
 	totalW := 0.0
@@ -906,8 +913,8 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 						} else if srcCell.FillPaint.Kind == ScenePaintSolid {
 							fc := srcCell.FillPaint.Color
 							wCell.Shading = &fc
-						} else if len(srcCell.FillPaint.Stops) > 0 {
-							fc := srcCell.FillPaint.Stops[0].Color
+						} else if stops := srcCell.FillPaint.stops(); len(stops) > 0 {
+							fc := stops[0].Color
 							wCell.Shading = &fc
 						}
 						return true
@@ -1088,9 +1095,6 @@ func interopResolveOptions(opts []InteropOptions) InteropOptions {
 		out.ExcludeBorders = out.ExcludeBorders || o.ExcludeBorders
 		out.ExcludeMerges = out.ExcludeMerges || o.ExcludeMerges
 		out.CopyFormulas = out.CopyFormulas || o.CopyFormulas
-		if o.MaxCells != 0 {
-			out.MaxCells = o.MaxCells
-		}
 	}
 	return out
 }
@@ -1214,7 +1218,7 @@ func interopSheetContentBounds(sheet *Sheet) (int, int, bool) {
 			if c < 0 {
 				continue
 			}
-			if cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && cell.Formula == "" && len(cell.RichText) == 0 && cell.Style == nil && cell.LinkURI == "" {
+			if cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && cell.formula() == "" && len(cell.richText()) == 0 && cell.Style == nil && cell.linkURI() == "" {
 				continue
 			}
 			if r > maxR {
@@ -1259,7 +1263,7 @@ func interopSheetContentBoundsInRange(sheet *Sheet, r0, c0, r1, c1 int) (int, in
 			if c < c0 || c > c1 {
 				continue
 			}
-			if cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && cell.Formula == "" && len(cell.RichText) == 0 && cell.Style == nil && cell.LinkURI == "" {
+			if cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && cell.formula() == "" && len(cell.richText()) == 0 && cell.Style == nil && cell.linkURI() == "" {
 				continue
 			}
 			if r > maxR {
@@ -1290,32 +1294,18 @@ func interopSheetContentBoundsInRange(sheet *Sheet, r0, c0, r1, c1 int) (int, in
 	return maxR, maxC, true
 }
 
-// interopResolveMaxCells 按零值取防OOM默认值、负值不限的规则解析跨格式表格互转的单元格数上限
-// 入参: opt 互转配置项
-// 返回: uint64 生效单元格数上限, bool 是否启用上限检查
-func interopResolveMaxCells(opt InteropOptions) (uint64, bool) {
-	if opt.MaxCells < 0 {
-		return 0, false
-	}
-	if opt.MaxCells > 0 {
-		return uint64(opt.MaxCells), true
-	}
-	return interopMaxTableCells, true
-}
-
-// interopClampRangeToSheet 规范化选区并对超出工作表真实数据或合并边界的超大选区执行溢出安全裁剪与防OOM保护
+// interopClampRangeToSheet 规范化选区并对超出工作表真实数据或合并边界的超大选区执行溢出安全裁剪
 // 入参: sheet 源工作表指针, rng 目标选区范围, opt 互转配置项
-// 返回: int 裁剪后起始行, int 裁剪后起始列, int 裁剪后结束行, int 裁剪后结束列, error 选区非法或超出上限错误
-func interopClampRangeToSheet(sheet *Sheet, rng CellRange, opt InteropOptions) (int, int, int, int, error) {
+// 返回: int 裁剪后起始行, int 裁剪后起始列, int 裁剪后结束行, int 裁剪后结束列, error 选区非法或溢出错误
+func interopClampRangeToSheet(sheet *Sheet, rng CellRange, _ InteropOptions) (int, int, int, int, error) {
 	r0, c0, r1, c1, ok := interopNormalizeRange(rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
 	if !ok {
 		return 0, 0, 0, 0, fmt.Errorf("%w: negative cell range (%d,%d)-(%d,%d)", ErrOutOfRange, rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
 	}
-	maxCells, hasCellLimit := interopResolveMaxCells(opt)
 	rowSpan := uint64(r1-r0) + 1
 	colSpan := uint64(c1-c0) + 1
 	hi, total := bits.Mul64(rowSpan, colSpan)
-	if hasCellLimit && (rowSpan > interopClampTriggerRows || colSpan > interopClampTriggerCols || hi != 0 || total > interopClampTriggerCells) {
+	if rowSpan > interopClampTriggerRows || colSpan > interopClampTriggerCols || hi != 0 || total > interopClampTriggerCells {
 		maxR, maxC, hasContent := interopSheetContentBounds(sheet)
 		if !hasContent {
 			return 0, 0, 0, 0, fmt.Errorf("%w: empty sheet for huge range", ErrOutOfRange)
@@ -1332,7 +1322,7 @@ func interopClampRangeToSheet(sheet *Sheet, rng CellRange, opt InteropOptions) (
 		rowSpan = uint64(r1-r0) + 1
 		colSpan = uint64(c1-c0) + 1
 		hi, total = bits.Mul64(rowSpan, colSpan)
-		if hi != 0 || total > maxCells {
+		if hi != 0 || total > interopClampTriggerCells {
 			inR, inC, hasIn := interopSheetContentBoundsInRange(sheet, r0, c0, r1, c1)
 			if !hasIn {
 				return 0, 0, 0, 0, fmt.Errorf("%w: range outside sheet content bounds", ErrOutOfRange)
@@ -1344,11 +1334,8 @@ func interopClampRangeToSheet(sheet *Sheet, rng CellRange, opt InteropOptions) (
 			hi, total = bits.Mul64(rowSpan, colSpan)
 		}
 	}
-	if rowSpan > uint64(math.MaxInt) || colSpan > uint64(math.MaxInt) || hi != 0 {
+	if rowSpan > uint64(math.MaxInt) || colSpan > uint64(math.MaxInt) || hi != 0 || total > uint64(math.MaxInt) {
 		return 0, 0, 0, 0, fmt.Errorf("%w: range (%d,%d)-(%d,%d) overflows table dimensions", ErrOutOfRange, r0, c0, r1, c1)
-	}
-	if hasCellLimit && total > maxCells {
-		return 0, 0, 0, 0, fmt.Errorf("%w: range (%d,%d)-(%d,%d) exceeds dense table limit", ErrLimitExceeded, r0, c0, r1, c1)
 	}
 	return r0, c0, r1, c1, nil
 }
@@ -1871,14 +1858,15 @@ func interopStrokeToWordBorderStyle(st *SceneStroke) string {
 	if st == nil {
 		return ""
 	}
-	if len(st.Dash) >= 6 {
+	dash := st.dash()
+	if len(dash) >= 6 {
 		return "dotDotDash"
 	}
-	if len(st.Dash) == 4 {
+	if len(dash) == 4 {
 		return "dotDash"
 	}
-	if len(st.Dash) == 2 {
-		if st.Dash[0] <= st.Width*1.5 {
+	if len(dash) == 2 {
+		if dash[0] <= st.Width*1.5 {
 			return "dotted"
 		}
 		return "dashed"
@@ -1896,20 +1884,21 @@ func interopStrokeToCellBorder(st *SceneStroke, wStyle string) *CellBorder {
 	col := st.Paint.Color
 	style := "thin"
 	lowW := strings.ToLower(strings.TrimSpace(wStyle))
+	dash := st.dash()
 	switch {
 	case lowW == "double":
 		style = "double"
 	case lowW == "dotted":
 		style = "dotted"
-	case lowW == "dashed" || len(st.Dash) == 2:
+	case lowW == "dashed" || len(dash) == 2:
 		if st.Width >= 1.4 {
 			style = "mediumDashed"
 		} else {
 			style = "dashed"
 		}
-	case lowW == "dotdash" || len(st.Dash) == 4:
+	case lowW == "dotdash" || len(dash) == 4:
 		style = "dashDot"
-	case lowW == "dotdotdash" || len(st.Dash) >= 6:
+	case lowW == "dotdotdash" || len(dash) >= 6:
 		style = "dashDotDot"
 	case st.Width >= 2.0:
 		style = "thick"
@@ -1931,7 +1920,7 @@ func interopSheetFormulaText(cell Cell, opt InteropOptions) (string, bool) {
 	if !opt.CopyFormulas {
 		return "", false
 	}
-	f := strings.TrimSpace(cell.Formula)
+	f := strings.TrimSpace(cell.formula())
 	if f == "" {
 		return "", false
 	}
@@ -1943,12 +1932,13 @@ func interopSheetFormulaText(cell Cell, opt InteropOptions) (string, bool) {
 // 返回: []WordBlock 转换后的Word单元格块内容切片
 func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt InteropOptions) []WordBlock {
 	formulaTxt, useFormula := interopSheetFormulaText(cell, opt)
+	linkURI := cell.linkURI()
 	if opt.ExcludeStyles {
 		txt := formulaTxt
 		if !useFormula {
-			if len(cell.RichText) > 0 {
+			if rich := cell.richText(); len(rich) > 0 {
 				var sb strings.Builder
-				for _, rr := range cell.RichText {
+				for _, rr := range rich {
 					sb.WriteString(rr.Text)
 				}
 				txt = sb.String()
@@ -1966,7 +1956,7 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 			blocks = append(blocks, WordBlock{
 				Kind: "paragraph",
 				Paragraph: &WordParagraph{
-					Runs: []WordRun{{Text: ln, LinkURI: cell.LinkURI}},
+					Runs: []WordRun{{Text: ln, LinkURI: linkURI}},
 				},
 			})
 		}
@@ -1995,9 +1985,10 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 			hasDefColor = true
 		}
 	}
-	if !useFormula && len(cell.RichText) > 0 {
-		runs := make([]WordRun, 0, len(cell.RichText))
-		for _, rr := range cell.RichText {
+	if !useFormula && len(cell.richText()) > 0 {
+		rich := cell.richText()
+		runs := make([]WordRun, 0, len(rich))
+		for _, rr := range rich {
 			fam := rr.FontFamily
 			if fam == "" {
 				fam = defFam
@@ -2026,7 +2017,7 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 				Superscript:    strings.EqualFold(rr.FontBaseline, "superscript"),
 				Subscript:      strings.EqualFold(rr.FontBaseline, "subscript"),
 				Color:          col,
-				LinkURI:        cell.LinkURI,
+				LinkURI:        linkURI,
 			}
 			if hasCol {
 				rn.hasExplicitColor = true
@@ -2051,8 +2042,8 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 		}
 		txt = FormatCellValue(fmtCell, sheet != nil && sheet.date1904)
 	}
-	if cell.NumColor != nil {
-		defColor = *cell.NumColor
+	if nc := cell.numColor(); nc != nil {
+		defColor = *nc
 		hasDefColor = true
 	}
 	lines := strings.Split(txt, "\n")
@@ -2069,7 +2060,7 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 			Underline:      defUnder,
 			Strikeout:      defStrike,
 			Color:          defColor,
-			LinkURI:        cell.LinkURI,
+			LinkURI:        linkURI,
 		}
 		if hasDefColor {
 			rn.hasExplicitColor = true
@@ -2092,12 +2083,13 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 // 返回: []SlideParagraph 富文本段落切片, string 合并纯文本
 func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt InteropOptions) ([]SlideParagraph, string) {
 	formulaTxt, useFormula := interopSheetFormulaText(cell, opt)
+	linkURI := cell.linkURI()
 	if opt.ExcludeStyles {
 		txt := formulaTxt
 		if !useFormula {
-			if len(cell.RichText) > 0 {
+			if rich := cell.richText(); len(rich) > 0 {
 				var sb strings.Builder
-				for _, rr := range cell.RichText {
+				for _, rr := range rich {
 					sb.WriteString(rr.Text)
 				}
 				txt = sb.String()
@@ -2113,7 +2105,7 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 		paras := make([]SlideParagraph, len(lines))
 		for i, ln := range lines {
 			paras[i] = SlideParagraph{
-				Runs: []SlideRun{{Text: ln, LinkURI: cell.LinkURI}},
+				Runs: []SlideRun{{Text: ln, LinkURI: linkURI}},
 			}
 		}
 		return paras, txt
@@ -2139,10 +2131,11 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 			defColor = *st.FontColor
 		}
 	}
-	if !useFormula && len(cell.RichText) > 0 {
+	if !useFormula && len(cell.richText()) > 0 {
 		var plain strings.Builder
-		runs := make([]SlideRun, 0, len(cell.RichText))
-		for _, rr := range cell.RichText {
+		rich := cell.richText()
+		runs := make([]SlideRun, 0, len(rich))
+		for _, rr := range rich {
 			plain.WriteString(rr.Text)
 			fam := rr.FontFamily
 			if fam == "" {
@@ -2175,7 +2168,7 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 				Strikeout:      rr.Strikeout,
 				Baseline:       base,
 				Color:          col,
-				LinkURI:        cell.LinkURI,
+				LinkURI:        linkURI,
 			})
 		}
 		return []SlideParagraph{{Align: align, Runs: runs}}, plain.String()
@@ -2188,8 +2181,8 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 		}
 		txt = FormatCellValue(fmtCell, sheet != nil && sheet.date1904)
 	}
-	if cell.NumColor != nil {
-		defColor = *cell.NumColor
+	if nc := cell.numColor(); nc != nil {
+		defColor = *nc
 	}
 	lines := strings.Split(txt, "\n")
 	paras := make([]SlideParagraph, len(lines))
@@ -2207,7 +2200,7 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 				Underline:      defUnder,
 				Strikeout:      defStrike,
 				Color:          defColor,
-				LinkURI:        cell.LinkURI,
+				LinkURI:        linkURI,
 			}},
 		}
 	}
@@ -2591,17 +2584,20 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 		}
 	}
 	cell := Cell{
-		Type:    CellString,
-		Raw:     fullText,
-		Text:    fullText,
-		LinkURI: linkURI,
+		Type: CellString,
+		Raw:  fullText,
+		Text: fullText,
+	}
+	if linkURI != "" {
+		cell.ensureExtra().LinkURI = linkURI
 	}
 	if hasStyle {
 		cell.Style = st
 	}
 	if opt.CopyFormulas && formulaCount == 1 && !hasNonFormulaText && formulaExpr != "" {
-		cell.Formula = formulaExpr
-		cell.FormulaSharedIndex = -1
+		ext := cell.ensureExtra()
+		ext.Formula = formulaExpr
+		ext.FormulaSharedIndex = -1
 		cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(formulaExpr)
 		trimmed := strings.TrimSpace(fullText)
 		if trimmed == "" || strings.HasPrefix(trimmed, "=") || strings.Contains(fullText, "\n") {
@@ -2620,14 +2616,15 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 			cell.Type = CellEmpty
 			cell.Raw = ""
 			cell.Text = ""
-			cell.Formula = expr
-			cell.FormulaSharedIndex = -1
+			ext := cell.ensureExtra()
+			ext.Formula = expr
+			ext.FormulaSharedIndex = -1
 			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(expr)
 			return cell
 		}
 	}
 	if !opt.ExcludeStyles && multiStyled && len(richRuns) > 1 {
-		cell.RichText = richRuns
+		cell.ensureExtra().RichText = richRuns
 	} else if trimmed := strings.TrimSpace(fullText); trimmed != "" && !strings.Contains(fullText, "\n") {
 		if interopIsExcelNumericLiteral(trimmed) {
 			cell.Type = CellNumber
@@ -2762,8 +2759,8 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 					fc := sCell.FillPaint.Color
 					s.FillColor = &fc
 					s.FillPattern = "solid"
-				} else if len(sCell.FillPaint.Stops) > 0 {
-					fc := sCell.FillPaint.Stops[0].Color
+				} else if stops := sCell.FillPaint.stops(); len(stops) > 0 {
+					fc := stops[0].Color
 					s.FillColor = &fc
 					s.FillPattern = "solid"
 				}
@@ -2794,10 +2791,12 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 		}
 	}
 	cell := Cell{
-		Type:    CellString,
-		Raw:     fullText,
-		Text:    fullText,
-		LinkURI: linkURI,
+		Type: CellString,
+		Raw:  fullText,
+		Text: fullText,
+	}
+	if linkURI != "" {
+		cell.ensureExtra().LinkURI = linkURI
 	}
 	if hasStyle {
 		cell.Style = st
@@ -2807,14 +2806,15 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 			cell.Type = CellEmpty
 			cell.Raw = ""
 			cell.Text = ""
-			cell.Formula = expr
-			cell.FormulaSharedIndex = -1
+			ext := cell.ensureExtra()
+			ext.Formula = expr
+			ext.FormulaSharedIndex = -1
 			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(expr)
 			return cell
 		}
 	}
 	if !opt.ExcludeStyles && multiStyled && len(richRuns) > 1 {
-		cell.RichText = richRuns
+		cell.ensureExtra().RichText = richRuns
 	} else if trimmed := strings.TrimSpace(fullText); trimmed != "" && !strings.Contains(fullText, "\n") {
 		if interopIsExcelNumericLiteral(trimmed) {
 			cell.Type = CellNumber
@@ -2850,8 +2850,8 @@ func interopWordCellToSlideCell(wCell WordTableCell, opt InteropOptions) SlideTa
 			} else if wCell.ShadingPaint.Kind == ScenePaintSolid {
 				fc := wCell.ShadingPaint.Color
 				sCell.Fill = &fc
-			} else if len(wCell.ShadingPaint.Stops) > 0 {
-				fc := wCell.ShadingPaint.Stops[0].Color
+			} else if stops := wCell.ShadingPaint.stops(); len(stops) > 0 {
+				fc := stops[0].Color
 				sCell.Fill = &fc
 			}
 		} else if wCell.Shading != nil {

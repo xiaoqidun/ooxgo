@@ -50,17 +50,6 @@ const (
 	gsubTypeChaining                    = 6
 	gsubTypeExtension                   = 7
 	gsubTypeReverseChain                = 8
-	maxOTParseUnits                     = 1 << (21 + (^uint(0) >> 63))
-	maxOTParseRules                     = 1 << (17 + (^uint(0) >> 63))
-	maxGSUBOutputMin                    = 4096
-	maxGSUBOutputFactor                 = 16
-	maxGSUBOutputExtra                  = 262144
-	maxFeatureVarConditions             = 65536
-	maxFeatureVarSubsts                 = 65536
-	maxFeatureVarLookups                = 1 << 20
-	maxOTShapingStepsMin                = 65536
-	maxOTShapingStepsPerGlyph           = 1024
-	maxOTShapingStepsCap                = 1 << 20
 	otMatchCoverage               uint8 = iota
 	otMatchGlyph
 	otMatchClass
@@ -239,10 +228,12 @@ type otClassDef struct {
 	ranges     []otRangeRecord
 }
 
-// otParseBudget 维护单次GSUB或GPOS表解析的累计分配单元与规则数量安全预算
-type otParseBudget struct {
-	remUnits int
-	remRules int
+// otActiveLookup 维护上下文嵌套查找调用链上的活跃帧以零堆分配方式检测自指或互指递归环
+type otActiveLookup struct {
+	parent *otActiveLookup
+	lkIdx  uint16
+	pos    int
+	gid    uint16
 }
 
 // otSubtableKey 标识OpenType子表的查找表类型与表内绝对字节偏移缓存键
@@ -396,7 +387,7 @@ type otContextIndex struct {
 	general    []int
 }
 
-// otGPOSLookup 保存单个已解析的GPOS查找表及其LookupFlag、MarkFilteringSet与上下文索引
+// otGPOSLookup 保存单个已解析的GPOS查找表及其LookupFlag、MarkFilteringSet、上下文索引与首字形位图
 type otGPOSLookup struct {
 	lookupType    uint16
 	lookupFlag    uint16
@@ -407,6 +398,8 @@ type otGPOSLookup struct {
 	marks         []gposMarkAttachSubtable
 	context       []otContextRule
 	ctxIndex      *otContextIndex
+	firstMap      *otGIDBitmap
+	firstMapReady bool
 }
 
 // gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表、CJK标点挤压表、按语言覆盖表与预合并查找列表
@@ -540,9 +533,8 @@ type gsubRevEntry struct {
 	ok  bool
 }
 
-// gposParseCtx 维护GPOS查找表按需或全量解析共享的安全预算与子表偏移去重缓存
+// gposParseCtx 维护GPOS查找表按需或全量解析共享的子表偏移去重缓存
 type gposParseCtx struct {
-	budget       *otParseBudget
 	lookupCache  map[int]otGPOSLookup
 	singleCache  map[int]gposSingleEntry
 	pairCache    map[int]gposPairEntry
@@ -552,9 +544,8 @@ type gposParseCtx struct {
 	chainCache   map[int]otCtxEntry
 }
 
-// gsubParseCtx 维护GSUB查找表按需或全量解析共享的安全预算与子表偏移去重缓存
+// gsubParseCtx 维护GSUB查找表按需或全量解析共享的子表偏移去重缓存
 type gsubParseCtx struct {
-	budget      *otParseBudget
 	lookupCache map[int]otGSUBLookup
 	singleCache map[int]map[uint16]uint16
 	multCache   map[int]map[uint16][]uint16
@@ -584,6 +575,8 @@ type sfntShaping struct {
 	markGlyphSets      []otCoverage
 	itemVarStore       *itemVariationStore
 	kernTables         []kernSubtable
+	kernMapOnce        sync.Once
+	kernFirstMap       *otGIDBitmap
 	rawGPOS            []byte
 	gposMetaOnce       sync.Once
 	gposLLOff          int
@@ -620,6 +613,154 @@ type sfntShaping struct {
 	hasVORG            bool
 	defaultVOrigin     int16
 	vorgEntries        []otVorgEntry
+}
+
+// buildGPOSLookupFirstBitmap 为已解析的GPOS查找表构建覆盖全部可能触发首字形的紧凑位图索引
+// 入参: lk 已解析的GPOS查找表指针
+// 返回: *otGIDBitmap 首字形位图索引，空查找表返回nil
+func buildGPOSLookupFirstBitmap(lk *otGPOSLookup) *otGIDBitmap {
+	if lk == nil {
+		return nil
+	}
+	if len(lk.single) == 0 && len(lk.pairs) == 0 && len(lk.cursive) == 0 && len(lk.marks) == 0 && len(lk.context) == 0 {
+		return nil
+	}
+	if len(lk.context) > 0 {
+		if lk.ctxIndex != nil && lk.ctxIndex.allPass {
+			return &otGIDBitmap{allPass: true}
+		}
+		for i := range lk.context {
+			r := &lk.context[i]
+			switch r.mode {
+			case otMatchCoverage:
+				if len(r.inputCov) == 0 || r.inputCov[0].format == 0 {
+					return &otGIDBitmap{allPass: true}
+				}
+			case otMatchClass:
+				if r.firstCov.format == 0 {
+					return &otGIDBitmap{allPass: true}
+				}
+			case otMatchGlyph:
+			default:
+				return &otGIDBitmap{allPass: true}
+			}
+		}
+	}
+	minG := uint16(0xFFFF)
+	maxG := uint16(0)
+	hasAny := false
+	noteGID := func(g uint16) {
+		if !hasAny {
+			minG, maxG, hasAny = g, g, true
+			return
+		}
+		if g < minG {
+			minG = g
+		}
+		if g > maxG {
+			maxG = g
+		}
+	}
+	noteCov := func(cov *otCoverage) {
+		if cov.format == 1 {
+			for _, g := range cov.glyphs {
+				noteGID(g)
+			}
+		} else if cov.format == 2 {
+			for _, rg := range cov.ranges {
+				if rg.start <= rg.end {
+					noteGID(rg.start)
+					noteGID(rg.end)
+				}
+			}
+		}
+	}
+	for i := range lk.single {
+		noteCov(&lk.single[i].cov)
+	}
+	for i := range lk.pairs {
+		if lk.pairs[i].format == 1 {
+			noteCov(&lk.pairs[i].f1.cov)
+		} else if lk.pairs[i].format == 2 {
+			noteCov(&lk.pairs[i].f2.cov)
+		}
+	}
+	for i := range lk.cursive {
+		noteCov(&lk.cursive[i].cov)
+	}
+	for i := range lk.marks {
+		noteCov(&lk.marks[i].markCov)
+	}
+	for i := range lk.context {
+		r := &lk.context[i]
+		switch r.mode {
+		case otMatchGlyph:
+			if len(r.inputIDs) > 0 {
+				noteGID(r.inputIDs[0])
+			}
+		case otMatchCoverage:
+			noteCov(&r.inputCov[0])
+		case otMatchClass:
+			noteCov(&r.firstCov)
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	span := int(maxG) - int(minG) + 1
+	words := make([]uint64, (span+63)/64)
+	setGID := func(g uint16) {
+		if g < minG || g > maxG {
+			return
+		}
+		off := g - minG
+		words[off>>6] |= 1 << (off & 63)
+	}
+	setCov := func(cov *otCoverage) {
+		if cov.format == 1 {
+			for _, g := range cov.glyphs {
+				setGID(g)
+			}
+		} else if cov.format == 2 {
+			for _, rg := range cov.ranges {
+				if rg.start <= rg.end {
+					for g := int(rg.start); g <= int(rg.end); g++ {
+						setGID(uint16(g))
+					}
+				}
+			}
+		}
+	}
+	for i := range lk.single {
+		setCov(&lk.single[i].cov)
+	}
+	for i := range lk.pairs {
+		if lk.pairs[i].format == 1 {
+			setCov(&lk.pairs[i].f1.cov)
+		} else if lk.pairs[i].format == 2 {
+			setCov(&lk.pairs[i].f2.cov)
+		}
+	}
+	for i := range lk.cursive {
+		setCov(&lk.cursive[i].cov)
+	}
+	for i := range lk.marks {
+		setCov(&lk.marks[i].markCov)
+	}
+	for i := range lk.context {
+		r := &lk.context[i]
+		switch r.mode {
+		case otMatchGlyph:
+			if len(r.inputIDs) > 0 {
+				setGID(r.inputIDs[0])
+			}
+		case otMatchCoverage:
+			setCov(&r.inputCov[0])
+		case otMatchClass:
+			setCov(&r.firstCov)
+		}
+	}
+	return &otGIDBitmap{minGID: minG, maxGID: maxG, words: words}
 }
 
 // buildGSUBLookupFirstBitmap 为已解析的GSUB查找表构建覆盖全部可能匹配首字形的紧凑位图索引
@@ -820,42 +961,6 @@ func parseSFNTShaping(tables map[string][]byte, numGlyphs int) *sfntShaping {
 	return sh
 }
 
-// newOTParseBudget 创建单次GSUB或GPOS解析使用的默认安全预算
-// 返回: *otParseBudget 初始化后的解析预算指针
-func newOTParseBudget() *otParseBudget {
-	return &otParseBudget{remUnits: maxOTParseUnits, remRules: maxOTParseRules}
-}
-
-// coverageUnits 估算单个Coverage结构占用的解析单元数
-// 入参: c 已解析的覆盖表结构
-// 返回: int 估算分配单元数
-func coverageUnits(c otCoverage) int {
-	if c.format == 1 && len(c.glyphs) > 0 {
-		return len(c.glyphs)
-	}
-	if c.format == 2 && len(c.ranges) > 0 {
-		return len(c.ranges)
-	}
-	return 1
-}
-
-// gsubMaxOutputLen 按初始输入字形数计算GSUB多字形替换允许的累计输出字形安全上限
-// 入参: initLen 整形前输入字形数量
-// 返回: int 允许的最大输出字形数量
-func gsubMaxOutputLen(initLen int) int {
-	if initLen < 0 {
-		initLen = 0
-	}
-	lim := initLen * maxGSUBOutputFactor
-	if lim < maxGSUBOutputMin {
-		lim = maxGSUBOutputMin
-	}
-	if capLim := initLen + maxGSUBOutputExtra; lim > capLim {
-		lim = capLim
-	}
-	return lim
-}
-
 // parseCoverage 解析OpenType Format 1或Format 2覆盖表
 // 入参: data Coverage表原始字节切片
 // 返回: otCoverage 解析后的覆盖表结构, bool 是否解析成功
@@ -1052,7 +1157,7 @@ func parseKernTable(kern []byte) []kernSubtable {
 		}
 		apple = true
 		nTablesRaw := binary.BigEndian.Uint32(kern[4:8])
-		if nTablesRaw == 0 || nTablesRaw > 128 {
+		if nTablesRaw == 0 || uint64(nTablesRaw) > uint64(len(kern)/8) {
 			return nil
 		}
 		nTables = int(nTablesRaw)
@@ -1063,7 +1168,7 @@ func parseKernTable(kern []byte) []kernSubtable {
 	} else {
 		return nil
 	}
-	if nTables <= 0 || nTables > 128 {
+	if nTables <= 0 {
 		return nil
 	}
 	var subs []kernSubtable
@@ -1595,7 +1700,6 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 	featTags := make([]string, featCount)
 	baseLookups := make([][]uint16, featCount)
 	featCache := make(map[int][]uint16)
-	lookupBudget := maxFeatureVarLookups
 	for i := 0; i < featCount; i++ {
 		rec := flOff + 2 + i*6
 		featTags[i] = string(table[rec : rec+4])
@@ -1612,10 +1716,6 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 			featCache[fOff] = nil
 			continue
 		}
-		if lkCnt > lookupBudget {
-			return nil
-		}
-		lookupBudget -= lkCnt
 		lks := make([]uint16, 0, lkCnt)
 		for j := 0; j < lkCnt; j++ {
 			idx := binary.BigEndian.Uint16(table[fOff+4+j*2:])
@@ -1635,7 +1735,7 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 		return nil
 	}
 	recCount := uint64(binary.BigEndian.Uint32(fv[4:8]))
-	if recCount == 0 || recCount > 4096 || 8+recCount*8 > uint64(len(fv)) {
+	if recCount == 0 || recCount > uint64(len(fv))/8 || 8+recCount*8 > uint64(len(fv)) {
 		return nil
 	}
 	type cachedCondSet struct {
@@ -1649,8 +1749,6 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 	csCache := make(map[uint64]cachedCondSet)
 	fsCache := make(map[uint64][]otFeatureSubst)
 	altCache := make(map[uint64]cachedAltFeat)
-	condBudget := maxFeatureVarConditions
-	substBudget := maxFeatureVarSubsts
 	records := make([]otFeatureVarRecord, 0, int(recCount))
 	for i := uint64(0); i < recCount; i++ {
 		pos := 8 + i*8
@@ -1671,10 +1769,6 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 					rec.impossible = true
 					csCache[csOff] = cachedCondSet{impossible: true}
 				} else {
-					if cCnt > condBudget {
-						return nil
-					}
-					condBudget -= cCnt
 					conds := make([]otFeatureCondition, 0, cCnt)
 					for c := 0; c < cCnt; c++ {
 						cOff := uint64(binary.BigEndian.Uint32(cs[2+c*4 : 6+c*4]))
@@ -1710,10 +1804,6 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 				if binary.BigEndian.Uint16(fs[0:2]) == 1 {
 					sCnt := int(binary.BigEndian.Uint16(fs[4:6]))
 					if 6+sCnt*6 <= len(fs) {
-						if sCnt > substBudget {
-							return nil
-						}
-						substBudget -= sCnt
 						substs = make([]otFeatureSubst, 0, sCnt)
 						for s := 0; s < sCnt; s++ {
 							sp := 6 + s*6
@@ -1731,10 +1821,6 @@ func parseFeatureVariations(table []byte, maxLookup int) *otFeatureVariations {
 									altCache[absAltOff] = cachedAltFeat{}
 									continue
 								}
-								if lkCnt > lookupBudget {
-									return nil
-								}
-								lookupBudget -= lkCnt
 								lks := make([]uint16, 0, lkCnt)
 								for j := 0; j < lkCnt; j++ {
 									idx := binary.BigEndian.Uint16(af[4+j*2:])
@@ -1953,11 +2039,10 @@ func readOTLookupTypes(table []byte, extType uint16) (int, int, []uint16) {
 	return llOff, count, types
 }
 
-// newGPOSParseCtx 创建共享安全预算与子表偏移去重缓存的GPOS查找表解析上下文
+// newGPOSParseCtx 创建共享子表偏移去重缓存的GPOS查找表解析上下文
 // 返回: *gposParseCtx 初始化后的GPOS解析上下文
 func newGPOSParseCtx() *gposParseCtx {
 	return &gposParseCtx{
-		budget:       newOTParseBudget(),
 		lookupCache:  make(map[int]otGPOSLookup),
 		singleCache:  make(map[int]gposSingleEntry),
 		pairCache:    make(map[int]gposPairEntry),
@@ -2373,10 +2458,10 @@ func parseGPOSAnchor(data []byte, offset int) gposAnchor {
 	return a
 }
 
-// parseGPOSMarkAttachSubtableWithBudget 解析GPOS LookupType 4/5/6附标定位子表并按偏移缓存与安全预算防御放大
-// 入参: sub 附标定位子表原始字节切片, lookupType GPOS查找表类型（4/5/6）, budget 共享解析安全预算
+// parseGPOSMarkAttachSubtable 解析GPOS LookupType 4/5/6附标定位子表并完整保留连字多分量锚点
+// 入参: sub 附标定位子表原始字节切片, lookupType GPOS查找表类型（4/5/6）
 // 返回: gposMarkAttachSubtable 解析后的附标定位子表, bool 是否解析成功
-func parseGPOSMarkAttachSubtableWithBudget(sub []byte, lookupType uint16, budget *otParseBudget) (gposMarkAttachSubtable, bool) {
+func parseGPOSMarkAttachSubtable(sub []byte, lookupType uint16) (gposMarkAttachSubtable, bool) {
 	if len(sub) < 12 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
 		return gposMarkAttachSubtable{}, false
 	}
@@ -2398,9 +2483,6 @@ func parseGPOSMarkAttachSubtableWithBudget(sub []byte, lookupType uint16, budget
 	if 2+markCount*4 > len(markArr) {
 		return gposMarkAttachSubtable{}, false
 	}
-	if !budget.consume(coverageUnits(markCov) + coverageUnits(baseCov) + markCount) {
-		return gposMarkAttachSubtable{}, false
-	}
 	marks := make([]gposMarkRecord, markCount)
 	for i := 0; i < markCount; i++ {
 		cls := binary.BigEndian.Uint16(markArr[2+i*4:])
@@ -2410,7 +2492,7 @@ func parseGPOSMarkAttachSubtableWithBudget(sub []byte, lookupType uint16, budget
 	baseArr := sub[baseArrOff:]
 	baseCount := int(binary.BigEndian.Uint16(baseArr[0:2]))
 	if lookupType == gposTypeMarkToLigature {
-		if 2+baseCount*2 > len(baseArr) || !budget.consume(baseCount) {
+		if 2+baseCount*2 > len(baseArr) {
 			return gposMarkAttachSubtable{}, false
 		}
 		ligAnchors := make([][][]gposAnchor, baseCount)
@@ -2429,10 +2511,6 @@ func parseGPOSMarkAttachSubtableWithBudget(sub []byte, lookupType uint16, budget
 			if compCount <= 0 || uint64(2)+uint64(compCount)*uint64(classCount)*2 > uint64(len(ligAttach)) {
 				laCache[laOff] = nil
 				continue
-			}
-			totalAnchors := uint64(compCount) * uint64(classCount)
-			if totalAnchors > uint64(maxOTParseUnits) || !budget.consume(int(totalAnchors)) {
-				return gposMarkAttachSubtable{}, false
 			}
 			comps := make([][]gposAnchor, compCount)
 			for c := 0; c < compCount; c++ {
@@ -2457,10 +2535,6 @@ func parseGPOSMarkAttachSubtableWithBudget(sub []byte, lookupType uint16, budget
 	if uint64(2)+uint64(baseCount)*uint64(classCount)*2 > uint64(len(baseArr)) {
 		return gposMarkAttachSubtable{}, false
 	}
-	totalAnchors := uint64(baseCount) * uint64(classCount)
-	if totalAnchors > uint64(maxOTParseUnits) || !budget.consume(int(totalAnchors)) {
-		return gposMarkAttachSubtable{}, false
-	}
 	baseAnchors := make([][]gposAnchor, baseCount)
 	for i := 0; i < baseCount; i++ {
 		row := make([]gposAnchor, classCount)
@@ -2479,18 +2553,10 @@ func parseGPOSMarkAttachSubtableWithBudget(sub []byte, lookupType uint16, budget
 	}, true
 }
 
-// parseGPOSMarkAttachSubtable 解析GPOS LookupType 4/5/6附标定位子表并完整保留连字多分量锚点
-// 入参: sub 附标定位子表原始字节切片, lookupType GPOS查找表类型（4/5/6）
-// 返回: gposMarkAttachSubtable 解析后的附标定位子表, bool 是否解析成功
-func parseGPOSMarkAttachSubtable(sub []byte, lookupType uint16) (gposMarkAttachSubtable, bool) {
-	return parseGPOSMarkAttachSubtableWithBudget(sub, lookupType, newOTParseBudget())
-}
-
-// newGSUBParseCtx 创建共享安全预算与子表偏移去重缓存的GSUB查找表解析上下文
+// newGSUBParseCtx 创建共享子表偏移去重缓存的GSUB查找表解析上下文
 // 返回: *gsubParseCtx 初始化后的GSUB解析上下文
 func newGSUBParseCtx() *gsubParseCtx {
 	return &gsubParseCtx{
-		budget:      newOTParseBudget(),
 		lookupCache: make(map[int]otGSUBLookup),
 		singleCache: make(map[int]map[uint16]uint16),
 		multCache:   make(map[int]map[uint16][]uint16),
@@ -2589,9 +2655,9 @@ func parseGSUBMetaTables(gsub []byte, lookupCount int, hasFV bool) (gsubScriptDa
 	return def, byScript
 }
 
-// parseGSUBSingleSubstWithBudget 解析GSUB SingleSubst Format 1与Format 2并受安全预算约束写入映射表
-// 入参: sub SingleSubst子表原始字节切片, dst 目标单替换映射表, overwrite 冲突时是否覆盖已有映射, budget 共享解析安全预算
-func parseGSUBSingleSubstWithBudget(sub []byte, dst map[uint16]uint16, overwrite bool, budget *otParseBudget) {
+// parseGSUBSingleSubst 解析GSUB SingleSubst Format 1与Format 2并写入映射表
+// 入参: sub SingleSubst子表原始字节切片, dst 目标单替换映射表, overwrite 冲突时是否覆盖已有映射
+func parseGSUBSingleSubst(sub []byte, dst map[uint16]uint16, overwrite bool) {
 	if len(sub) < 6 {
 		return
 	}
@@ -2601,16 +2667,11 @@ func parseGSUBSingleSubstWithBudget(sub []byte, dst map[uint16]uint16, overwrite
 		return
 	}
 	cov, ok := parseCoverage(sub[covOff:])
-	if !ok || !budget.consume(coverageUnits(cov)) {
+	if !ok {
 		return
 	}
 	set := func(gid, repl uint16) bool {
-		if _, exists := dst[gid]; !exists {
-			if !budget.consume(1) {
-				return false
-			}
-			dst[gid] = repl
-		} else if overwrite {
+		if _, exists := dst[gid]; !exists || overwrite {
 			dst[gid] = repl
 		}
 		return true
@@ -2635,9 +2696,9 @@ func parseGSUBSingleSubstWithBudget(sub []byte, dst map[uint16]uint16, overwrite
 	}
 }
 
-// parseGSUBMultipleSubstWithBudget 解析GSUB MultipleSubst Format 1一对多分解替换表并按偏移缓存与预算防御放大
-// 入参: sub MultipleSubst子表原始字节切片, dst 目标一对多分解映射表, budget 共享解析安全预算
-func parseGSUBMultipleSubstWithBudget(sub []byte, dst map[uint16][]uint16, budget *otParseBudget) {
+// parseGSUBMultipleSubst 解析GSUB MultipleSubst Format 1一对多分解替换表并按偏移缓存去重
+// 入参: sub MultipleSubst子表原始字节切片, dst 目标一对多分解映射表
+func parseGSUBMultipleSubst(sub []byte, dst map[uint16][]uint16) {
 	if len(sub) < 6 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
 		return
 	}
@@ -2647,7 +2708,7 @@ func parseGSUBMultipleSubstWithBudget(sub []byte, dst map[uint16][]uint16, budge
 		return
 	}
 	cov, ok := parseCoverage(sub[covOff:])
-	if !ok || !budget.consume(coverageUnits(cov)) {
+	if !ok {
 		return
 	}
 	seqCache := make(map[int][]uint16)
@@ -2669,9 +2730,6 @@ func parseGSUBMultipleSubstWithBudget(sub []byte, dst map[uint16][]uint16, budge
 				seqCache[sOff] = nil
 				return true
 			}
-			if !budget.consume(cnt) {
-				return false
-			}
 			seq = make([]uint16, cnt)
 			for i := 0; i < cnt; i++ {
 				seq[i] = binary.BigEndian.Uint16(sub[sOff+2+i*2:])
@@ -2681,17 +2739,14 @@ func parseGSUBMultipleSubstWithBudget(sub []byte, dst map[uint16][]uint16, budge
 		if len(seq) == 0 {
 			return true
 		}
-		if !budget.consume(1) {
-			return false
-		}
 		dst[gid] = seq
 		return true
 	})
 }
 
-// parseGSUBAlternateSubstWithBudget 解析GSUB Type 3 AlternateSubst Format 1候选替代字形表并按偏移缓存与预算防御放大
-// 入参: sub AlternateSubst子表原始字节切片, dst 目标候选替代映射表, budget 共享解析安全预算
-func parseGSUBAlternateSubstWithBudget(sub []byte, dst map[uint16][]uint16, budget *otParseBudget) {
+// parseGSUBAlternateSubst 解析GSUB Type 3 AlternateSubst Format 1候选替代字形表并按偏移缓存去重
+// 入参: sub AlternateSubst子表原始字节切片, dst 目标候选替代映射表
+func parseGSUBAlternateSubst(sub []byte, dst map[uint16][]uint16) {
 	if len(sub) < 6 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
 		return
 	}
@@ -2701,7 +2756,7 @@ func parseGSUBAlternateSubstWithBudget(sub []byte, dst map[uint16][]uint16, budg
 		return
 	}
 	cov, ok := parseCoverage(sub[covOff:])
-	if !ok || !budget.consume(coverageUnits(cov)) {
+	if !ok {
 		return
 	}
 	altCache := make(map[int][]uint16)
@@ -2723,9 +2778,6 @@ func parseGSUBAlternateSubstWithBudget(sub []byte, dst map[uint16][]uint16, budg
 				altCache[aOff] = nil
 				return true
 			}
-			if !budget.consume(cnt) {
-				return false
-			}
 			alts = make([]uint16, cnt)
 			for i := 0; i < cnt; i++ {
 				alts[i] = binary.BigEndian.Uint16(sub[aOff+2+i*2:])
@@ -2735,18 +2787,15 @@ func parseGSUBAlternateSubstWithBudget(sub []byte, dst map[uint16][]uint16, budg
 		if len(alts) == 0 {
 			return true
 		}
-		if !budget.consume(1) {
-			return false
-		}
 		dst[gid] = alts
 		return true
 	})
 }
 
-// parseGSUBReverseChainSubstWithBudget 解析GSUB Type 8 ReverseChainingContextSingle子表并按Coverage偏移缓存与预算防御放大
-// 入参: sub ReverseChainingContextSingle子表原始字节切片, budget 共享解析安全预算
+// parseGSUBReverseChainSubst 解析GSUB Type 8 ReverseChainingContextSingle Format 1逆向链式单替换子表
+// 入参: sub ReverseChainingContextSingle子表原始字节切片
 // 返回: otReverseChainRule 解析后的逆向链式规则, bool 是否解析成功
-func parseGSUBReverseChainSubstWithBudget(sub []byte, budget *otParseBudget) (otReverseChainRule, bool) {
+func parseGSUBReverseChainSubst(sub []byte) (otReverseChainRule, bool) {
 	if len(sub) < 10 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
 		return otReverseChainRule{}, false
 	}
@@ -2759,7 +2808,7 @@ func parseGSUBReverseChainSubstWithBudget(sub []byte, budget *otParseBudget) (ot
 			return otCoverage{}, false
 		}
 		c, ok := parseCoverage(sub[off:])
-		if !ok || !budget.consume(coverageUnits(c)) {
+		if !ok {
 			return otCoverage{}, false
 		}
 		covCache[off] = c
@@ -2773,7 +2822,7 @@ func parseGSUBReverseChainSubstWithBudget(sub []byte, budget *otParseBudget) (ot
 	pos := 4
 	btCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 	pos += 2
-	if pos+btCnt*2+2 > len(sub) || !budget.consume(btCnt) {
+	if pos+btCnt*2+2 > len(sub) {
 		return otReverseChainRule{}, false
 	}
 	btCovs := make([]otCoverage, btCnt)
@@ -2788,7 +2837,7 @@ func parseGSUBReverseChainSubstWithBudget(sub []byte, budget *otParseBudget) (ot
 	pos += btCnt * 2
 	laCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 	pos += 2
-	if pos+laCnt*2+2 > len(sub) || !budget.consume(laCnt) {
+	if pos+laCnt*2+2 > len(sub) {
 		return otReverseChainRule{}, false
 	}
 	laCovs := make([]otCoverage, laCnt)
@@ -2803,7 +2852,7 @@ func parseGSUBReverseChainSubstWithBudget(sub []byte, budget *otParseBudget) (ot
 	pos += laCnt * 2
 	glyphCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 	pos += 2
-	if glyphCnt <= 0 || pos+glyphCnt*2 > len(sub) || !budget.consume(glyphCnt) {
+	if glyphCnt <= 0 || pos+glyphCnt*2 > len(sub) {
 		return otReverseChainRule{}, false
 	}
 	substs := make([]uint16, glyphCnt)
@@ -2818,16 +2867,9 @@ func parseGSUBReverseChainSubstWithBudget(sub []byte, budget *otParseBudget) (ot
 	}, true
 }
 
-// parseGSUBReverseChainSubst 解析GSUB Type 8 ReverseChainingContextSingle Format 1逆向链式单替换子表
-// 入参: sub ReverseChainingContextSingle子表原始字节切片
-// 返回: otReverseChainRule 解析后的逆向链式规则, bool 是否解析成功
-func parseGSUBReverseChainSubst(sub []byte) (otReverseChainRule, bool) {
-	return parseGSUBReverseChainSubstWithBudget(sub, newOTParseBudget())
-}
-
-// parseGSUBLigatureSubstWithBudget 解析GSUB LigatureSubst Format 1并按LigatureSet/Ligature偏移缓存去重与预算防御放大
-// 入参: sub LigatureSubst子表原始字节切片, dst 目标连字规则映射表, budget 共享解析安全预算
-func parseGSUBLigatureSubstWithBudget(sub []byte, dst map[uint16][]otLigatureRule, budget *otParseBudget) {
+// parseGSUBLigatureSubst 解析GSUB LigatureSubst Format 1并按LigatureSet/Ligature偏移缓存去重
+// 入参: sub LigatureSubst子表原始字节切片, dst 目标连字规则映射表
+func parseGSUBLigatureSubst(sub []byte, dst map[uint16][]otLigatureRule) {
 	if len(sub) < 6 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
 		return
 	}
@@ -2837,7 +2879,7 @@ func parseGSUBLigatureSubstWithBudget(sub []byte, dst map[uint16][]otLigatureRul
 		return
 	}
 	cov, ok := parseCoverage(sub[covOff:])
-	if !ok || !budget.consume(coverageUnits(cov)) {
+	if !ok {
 		return
 	}
 	lsCache := make(map[int][]otLigatureRule)
@@ -2879,9 +2921,6 @@ func parseGSUBLigatureSubstWithBudget(sub []byte, dst map[uint16][]otLigatureRul
 				if compCount < 2 || 4+(compCount-1)*2 > len(lig) {
 					continue
 				}
-				if !budget.consumeRules(1) || !budget.consume(compCount-1) {
-					return false
-				}
 				comps := make([]uint16, compCount-1)
 				for j := 0; j < compCount-1; j++ {
 					comps[j] = binary.BigEndian.Uint16(lig[4+j*2:])
@@ -2894,14 +2933,8 @@ func parseGSUBLigatureSubstWithBudget(sub []byte, dst map[uint16][]otLigatureRul
 			return true
 		}
 		if existing, exists := dst[firstGID]; !exists {
-			if !budget.consume(1) {
-				return false
-			}
 			dst[firstGID] = rules
 		} else {
-			if !budget.consumeRules(len(rules)) {
-				return false
-			}
 			if !dirty[firstGID] {
 				cp := make([]otLigatureRule, len(existing), len(existing)+len(rules))
 				copy(cp, existing)
@@ -2935,15 +2968,15 @@ func parseSeqLookupRecords(data []byte, off, count int) ([]otSeqLookupRecord, bo
 }
 
 // parseContextRuleSetTemplates 按偏移去重解析单个SequenceRuleSet或ClassSequenceRuleSet规则模板列表
-// 入参: rs RuleSet起始字节切片, budget 共享解析安全预算
-// 返回: []otContextRuleTemplate 共享模板列表, bool 未超预算为true
-func parseContextRuleSetTemplates(rs []byte, budget *otParseBudget) ([]otContextRuleTemplate, bool) {
+// 入参: rs RuleSet起始字节切片
+// 返回: []otContextRuleTemplate 共享模板列表
+func parseContextRuleSetTemplates(rs []byte) []otContextRuleTemplate {
 	if len(rs) < 2 {
-		return nil, true
+		return nil
 	}
 	rCnt := int(binary.BigEndian.Uint16(rs[0:2]))
 	if 2+rCnt*2 > len(rs) {
-		return nil, true
+		return nil
 	}
 	var seenROff map[int]bool
 	if rCnt > 1 {
@@ -2967,9 +3000,6 @@ func parseContextRuleSetTemplates(rs []byte, budget *otParseBudget) ([]otContext
 		if gCnt < 1 || 4+(gCnt-1)*2+recCnt*4 > len(rule) {
 			continue
 		}
-		if !budget.consume(gCnt - 1 + recCnt) {
-			return tmpls, false
-		}
 		var tail []uint16
 		if gCnt > 1 {
 			tail = make([]uint16, gCnt-1)
@@ -2983,13 +3013,13 @@ func parseContextRuleSetTemplates(rs []byte, budget *otParseBudget) ([]otContext
 		}
 		tmpls = append(tmpls, otContextRuleTemplate{inputTail: tail, records: recs})
 	}
-	return tmpls, true
+	return tmpls
 }
 
-// parseContextRulesWithBudget 解析GSUB Type 5或GPOS Type 7的SequenceContext规则并按偏移缓存与预算防御放大
-// 入参: sub SequenceContext子表原始字节切片, budget 共享解析安全预算
+// parseContextRules 解析GSUB Type 5或GPOS Type 7的SequenceContext Format 1/2/3规则
+// 入参: sub SequenceContext子表原始字节切片
 // 返回: []otContextRule 解析后的上下文规则列表
-func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextRule {
+func parseContextRules(sub []byte) []otContextRule {
 	if len(sub) < 6 {
 		return nil
 	}
@@ -3002,7 +3032,7 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 			return nil
 		}
 		cov, ok := parseCoverage(sub[covOff:])
-		if !ok || !budget.consume(coverageUnits(cov)) {
+		if !ok {
 			return nil
 		}
 		rsCache := make(map[int][]otContextRuleTemplate)
@@ -3017,18 +3047,11 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 			}
 			tmpls, cached := rsCache[rsOff]
 			if !cached {
-				var okBudget bool
-				tmpls, okBudget = parseContextRuleSetTemplates(sub[rsOff:], budget)
+				tmpls = parseContextRuleSetTemplates(sub[rsOff:])
 				rsCache[rsOff] = tmpls
-				if !okBudget {
-					return false
-				}
 			}
 			for _, tm := range tmpls {
 				gCnt := 1 + len(tm.inputTail)
-				if !budget.consumeRules(1) || !budget.consume(gCnt) {
-					return false
-				}
 				inIDs := make([]uint16, gCnt)
 				inIDs[0] = firstGID
 				copy(inIDs[1:], tm.inputTail)
@@ -3049,7 +3072,7 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 		}
 		cov, ok1 := parseCoverage(sub[covOff:])
 		cd, ok2 := parseClassDef(sub[cdOff:])
-		if !ok1 || !ok2 || !budget.consume(coverageUnits(cov)+1) {
+		if !ok1 || !ok2 {
 			return nil
 		}
 		rsCache := make(map[int][]otContextRuleTemplate)
@@ -3061,18 +3084,11 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 			}
 			tmpls, cached := rsCache[rsOff]
 			if !cached {
-				var okBudget bool
-				tmpls, okBudget = parseContextRuleSetTemplates(sub[rsOff:], budget)
+				tmpls = parseContextRuleSetTemplates(sub[rsOff:])
 				rsCache[rsOff] = tmpls
-				if !okBudget {
-					return out
-				}
 			}
 			for _, tm := range tmpls {
 				gCnt := 1 + len(tm.inputTail)
-				if !budget.consumeRules(1) || !budget.consume(gCnt) {
-					return out
-				}
 				inIDs := make([]uint16, gCnt)
 				inIDs[0] = uint16(cls)
 				copy(inIDs[1:], tm.inputTail)
@@ -3084,9 +3100,6 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 		inCnt := int(binary.BigEndian.Uint16(sub[2:4]))
 		recCnt := int(binary.BigEndian.Uint16(sub[4:6]))
 		if inCnt <= 0 || 6+inCnt*2+recCnt*4 > len(sub) {
-			return nil
-		}
-		if !budget.consumeRules(1) || !budget.consume(inCnt+recCnt) {
 			return nil
 		}
 		covCache := make(map[int]otCoverage)
@@ -3101,7 +3114,7 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 				return nil
 			}
 			c, ok := parseCoverage(sub[off:])
-			if !ok || !budget.consume(coverageUnits(c)) {
+			if !ok {
 				return nil
 			}
 			covCache[off] = c
@@ -3114,13 +3127,6 @@ func parseContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextR
 		return []otContextRule{{mode: otMatchCoverage, inputCov: inputs, records: recs}}
 	}
 	return nil
-}
-
-// parseContextRules 解析GSUB Type 5或GPOS Type 7的SequenceContext Format 1/2/3规则
-// 入参: sub SequenceContext子表原始字节切片
-// 返回: []otContextRule 解析后的上下文规则列表
-func parseContextRules(sub []byte) []otContextRule {
-	return parseContextRulesWithBudget(sub, newOTParseBudget())
 }
 
 // parseChainedIDRule 解析ChainedSequenceRule或ChainedClassSequenceRule的共享四段ID序列及嵌套查找记录
@@ -3176,15 +3182,15 @@ func parseChainedIDRule(rule []byte, firstID uint16) (bt, in, la []uint16, recs 
 }
 
 // parseChainedRuleSetTemplates 按偏移去重解析单个ChainedSequenceRuleSet或ChainedClassSequenceRuleSet规则模板列表
-// 入参: rs RuleSet起始字节切片, budget 共享解析安全预算
-// 返回: []otContextRuleTemplate 共享模板列表, bool 未超预算为true
-func parseChainedRuleSetTemplates(rs []byte, budget *otParseBudget) ([]otContextRuleTemplate, bool) {
+// 入参: rs RuleSet起始字节切片
+// 返回: []otContextRuleTemplate 共享模板列表
+func parseChainedRuleSetTemplates(rs []byte) []otContextRuleTemplate {
 	if len(rs) < 2 {
-		return nil, true
+		return nil
 	}
 	rCnt := int(binary.BigEndian.Uint16(rs[0:2]))
 	if 2+rCnt*2 > len(rs) {
-		return nil, true
+		return nil
 	}
 	var seenROff map[int]bool
 	if rCnt > 1 {
@@ -3206,9 +3212,6 @@ func parseChainedRuleSetTemplates(rs []byte, budget *otParseBudget) ([]otContext
 		if !rok {
 			continue
 		}
-		if !budget.consume(len(bt) + len(in) - 1 + len(la) + len(recs)) {
-			return tmpls, false
-		}
 		var tail []uint16
 		if len(in) > 1 {
 			tail = in[1:]
@@ -3220,13 +3223,13 @@ func parseChainedRuleSetTemplates(rs []byte, budget *otParseBudget) ([]otContext
 			records:      recs,
 		})
 	}
-	return tmpls, true
+	return tmpls
 }
 
-// parseChainingContextRulesWithBudget 解析GSUB Type 6或GPOS Type 8的ChainedSequenceContext规则并按偏移缓存与预算防御放大
-// 入参: sub ChainedSequenceContext子表原始字节切片, budget 共享解析安全预算
+// parseChainingContextRules 解析GSUB Type 6或GPOS Type 8的ChainedSequenceContext Format 1/2/3规则
+// 入参: sub ChainedSequenceContext子表原始字节切片
 // 返回: []otContextRule 解析后的链式上下文规则列表
-func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []otContextRule {
+func parseChainingContextRules(sub []byte) []otContextRule {
 	if len(sub) < 6 {
 		return nil
 	}
@@ -3239,7 +3242,7 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 			return nil
 		}
 		cov, ok := parseCoverage(sub[covOff:])
-		if !ok || !budget.consume(coverageUnits(cov)) {
+		if !ok {
 			return nil
 		}
 		rsCache := make(map[int][]otContextRuleTemplate)
@@ -3254,18 +3257,11 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 			}
 			tmpls, cached := rsCache[rsOff]
 			if !cached {
-				var okBudget bool
-				tmpls, okBudget = parseChainedRuleSetTemplates(sub[rsOff:], budget)
+				tmpls = parseChainedRuleSetTemplates(sub[rsOff:])
 				rsCache[rsOff] = tmpls
-				if !okBudget {
-					return false
-				}
 			}
 			for _, tm := range tmpls {
 				gCnt := 1 + len(tm.inputTail)
-				if !budget.consumeRules(1) || !budget.consume(gCnt) {
-					return false
-				}
 				inIDs := make([]uint16, gCnt)
 				inIDs[0] = firstGID
 				copy(inIDs[1:], tm.inputTail)
@@ -3294,7 +3290,7 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 		}
 		cov, ok1 := parseCoverage(sub[covOff:])
 		inCD, ok2 := parseClassDef(sub[inCDOff:])
-		if !ok1 || !ok2 || !budget.consume(coverageUnits(cov)+1) {
+		if !ok1 || !ok2 {
 			return nil
 		}
 		var btCD, laCD otClassDef
@@ -3327,18 +3323,11 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 			}
 			tmpls, cached := rsCache[rsOff]
 			if !cached {
-				var okBudget bool
-				tmpls, okBudget = parseChainedRuleSetTemplates(sub[rsOff:], budget)
+				tmpls = parseChainedRuleSetTemplates(sub[rsOff:])
 				rsCache[rsOff] = tmpls
-				if !okBudget {
-					return out
-				}
 			}
 			for _, tm := range tmpls {
 				gCnt := 1 + len(tm.inputTail)
-				if !budget.consumeRules(1) || !budget.consume(gCnt) {
-					return out
-				}
 				inIDs := make([]uint16, gCnt)
 				inIDs[0] = uint16(cls)
 				copy(inIDs[1:], tm.inputTail)
@@ -3369,7 +3358,7 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 				return otCoverage{}, false
 			}
 			c, ok := parseCoverage(sub[off:])
-			if !ok || !budget.consume(coverageUnits(c)) {
+			if !ok {
 				return otCoverage{}, false
 			}
 			covCache[off] = c
@@ -3378,7 +3367,7 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 		pos := 2
 		btCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 		pos += 2
-		if pos+btCnt*2+2 > len(sub) || !budget.consume(btCnt) {
+		if pos+btCnt*2+2 > len(sub) {
 			return nil
 		}
 		bt := make([]otCoverage, btCnt)
@@ -3393,7 +3382,7 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 		pos += btCnt * 2
 		inCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 		pos += 2
-		if inCnt <= 0 || pos+inCnt*2+2 > len(sub) || !budget.consume(inCnt) {
+		if inCnt <= 0 || pos+inCnt*2+2 > len(sub) {
 			return nil
 		}
 		in := make([]otCoverage, inCnt)
@@ -3408,7 +3397,7 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 		pos += inCnt * 2
 		laCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 		pos += 2
-		if pos+laCnt*2+2 > len(sub) || !budget.consume(laCnt) {
+		if pos+laCnt*2+2 > len(sub) {
 			return nil
 		}
 		la := make([]otCoverage, laCnt)
@@ -3423,9 +3412,6 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 		pos += laCnt * 2
 		recCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
 		pos += 2
-		if !budget.consumeRules(1) || !budget.consume(recCnt) {
-			return nil
-		}
 		recs, rok := parseSeqLookupRecords(sub, pos, recCnt)
 		if !rok {
 			return nil
@@ -3433,13 +3419,6 @@ func parseChainingContextRulesWithBudget(sub []byte, budget *otParseBudget) []ot
 		return []otContextRule{{mode: otMatchCoverage, backtrackCov: bt, inputCov: in, lookaheadCov: la, records: recs}}
 	}
 	return nil
-}
-
-// parseChainingContextRules 解析GSUB Type 6或GPOS Type 8的ChainedSequenceContext Format 1/2/3规则
-// 入参: sub ChainedSequenceContext子表原始字节切片
-// 返回: []otContextRule 解析后的链式上下文规则列表
-func parseChainingContextRules(sub []byte) []otContextRule {
-	return parseChainingContextRulesWithBudget(sub, newOTParseBudget())
 }
 
 // parseVORGTable 解析OpenType VORG竖排原点表
@@ -3468,27 +3447,49 @@ func parseVORGTable(vorg []byte) (int16, []otVorgEntry, bool) {
 	return defY, entries, true
 }
 
-// otShapingStepBudget 计算单次GSUB或GPOS整形允许的最大跨递归查找步数预算以防止自指上下文查找指数级耗时或死循环
-// 入参: n 当前字形序列长度
-// 返回: int 跨递归共享的查找步数预算
-func otShapingStepBudget(n int) int {
-	if n <= 0 {
-		return maxOTShapingStepsMin
+// getKernFirstBitmap 惰性构建并返回覆盖全部传统kern子表左侧字形的首字形位图索引
+// 返回: *otGIDBitmap 传统kern表左侧字形位图索引，无有效字偶返回nil
+func (s *sfntShaping) getKernFirstBitmap() *otGIDBitmap {
+	if s == nil || len(s.kernTables) == 0 {
+		return nil
 	}
-	if n > maxOTShapingStepsCap/maxOTShapingStepsPerGlyph {
-		return maxOTShapingStepsCap
-	}
-	budget := n * maxOTShapingStepsPerGlyph
-	if budget < maxOTShapingStepsMin {
-		return maxOTShapingStepsMin
-	}
-	if budget > maxOTShapingStepsCap {
-		return maxOTShapingStepsCap
-	}
-	return budget
+	s.kernMapOnce.Do(func() {
+		minG := uint16(0xFFFF)
+		maxG := uint16(0)
+		hasAny := false
+		for _, kt := range s.kernTables {
+			for i := 0; i < kt.nPairs; i++ {
+				g := binary.BigEndian.Uint16(kt.pairs[i*6 : i*6+2])
+				if !hasAny {
+					minG, maxG, hasAny = g, g, true
+				} else {
+					if g < minG {
+						minG = g
+					}
+					if g > maxG {
+						maxG = g
+					}
+				}
+			}
+		}
+		if !hasAny {
+			return
+		}
+		span := int(maxG) - int(minG) + 1
+		words := make([]uint64, (span+63)/64)
+		for _, kt := range s.kernTables {
+			for i := 0; i < kt.nPairs; i++ {
+				g := binary.BigEndian.Uint16(kt.pairs[i*6 : i*6+2])
+				off := g - minG
+				words[off>>6] |= 1 << (off & 63)
+			}
+		}
+		s.kernFirstMap = &otGIDBitmap{minGID: minG, maxGID: maxG, words: words}
+	})
+	return s.kernFirstMap
 }
 
-// parseLookup 按共享安全预算与子表偏移缓存解析单个GPOS查找表
+// parseLookup 按子表偏移缓存解析单个GPOS查找表
 // 入参: gpos GPOS表原始字节切片, llOff LookupList表内偏移, idx 查找表索引
 // 返回: otGPOSLookup 解析后的单个GPOS查找表
 func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
@@ -3503,10 +3504,8 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 		for _, off := range subOffs {
 			ent, cached := ctx.singleCache[off]
 			if !cached {
-				if ctx.budget.consume(1) {
-					if ss, ok := parseGPOSSingleSubtable(gpos[off:]); ok && ctx.budget.consume(coverageUnits(ss.cov)+len(ss.values)) {
-						ent = gposSingleEntry{val: ss, ok: true}
-					}
+				if ss, ok := parseGPOSSingleSubtable(gpos[off:]); ok {
+					ent = gposSingleEntry{val: ss, ok: true}
 				}
 				ctx.singleCache[off] = ent
 			}
@@ -3518,18 +3517,8 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 		for _, off := range subOffs {
 			ent, cached := ctx.pairCache[off]
 			if !cached {
-				if ctx.budget.consume(1) {
-					if ps, ok := parseGPOSPairSubtable(gpos[off:]); ok {
-						cost := 1
-						if ps.format == 1 {
-							cost = coverageUnits(ps.f1.cov) + len(ps.f1.pairSetOffs)
-						} else {
-							cost = coverageUnits(ps.f2.cov) + 1
-						}
-						if ctx.budget.consume(cost) {
-							ent = gposPairEntry{val: ps, ok: true}
-						}
-					}
+				if ps, ok := parseGPOSPairSubtable(gpos[off:]); ok {
+					ent = gposPairEntry{val: ps, ok: true}
 				}
 				ctx.pairCache[off] = ent
 			}
@@ -3541,10 +3530,8 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 		for _, off := range subOffs {
 			ent, cached := ctx.cursiveCache[off]
 			if !cached {
-				if ctx.budget.consume(1) {
-					if cs, ok := parseGPOSCursiveSubtable(gpos[off:]); ok && ctx.budget.consume(coverageUnits(cs.cov)+len(cs.records)) {
-						ent = gposCursiveEntry{val: cs, ok: true}
-					}
+				if cs, ok := parseGPOSCursiveSubtable(gpos[off:]); ok {
+					ent = gposCursiveEntry{val: cs, ok: true}
 				}
 				ctx.cursiveCache[off] = ent
 			}
@@ -3557,7 +3544,7 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 			key := otSubtableKey{lookupType: lType, offset: off}
 			ent, cached := ctx.markCache[key]
 			if !cached {
-				if ms, ok := parseGPOSMarkAttachSubtableWithBudget(gpos[off:], lType, ctx.budget); ok {
+				if ms, ok := parseGPOSMarkAttachSubtable(gpos[off:], lType); ok {
 					ent = gposMarkEntry{val: ms, ok: true}
 				}
 				ctx.markCache[key] = ent
@@ -3571,7 +3558,7 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 			off := subOffs[0]
 			ent, cached := ctx.ctxCache[off]
 			if !cached {
-				rules := parseContextRulesWithBudget(gpos[off:], ctx.budget)
+				rules := parseContextRules(gpos[off:])
 				ent = otCtxEntry{rules: rules, idx: buildContextIndex(rules)}
 				ctx.ctxCache[off] = ent
 			} else if ent.idx == nil && len(ent.rules) > 0 {
@@ -3584,11 +3571,11 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 			for _, off := range subOffs {
 				ent, cached := ctx.ctxCache[off]
 				if !cached {
-					rules := parseContextRulesWithBudget(gpos[off:], ctx.budget)
+					rules := parseContextRules(gpos[off:])
 					ent = otCtxEntry{rules: rules}
 					ctx.ctxCache[off] = ent
 				}
-				if len(ent.rules) > 0 && ctx.budget.consumeRules(len(ent.rules)) {
+				if len(ent.rules) > 0 {
 					lk.context = append(lk.context, ent.rules...)
 				}
 			}
@@ -3599,7 +3586,7 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 			off := subOffs[0]
 			ent, cached := ctx.chainCache[off]
 			if !cached {
-				rules := parseChainingContextRulesWithBudget(gpos[off:], ctx.budget)
+				rules := parseChainingContextRules(gpos[off:])
 				ent = otCtxEntry{rules: rules, idx: buildContextIndex(rules)}
 				ctx.chainCache[off] = ent
 			} else if ent.idx == nil && len(ent.rules) > 0 {
@@ -3612,11 +3599,11 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 			for _, off := range subOffs {
 				ent, cached := ctx.chainCache[off]
 				if !cached {
-					rules := parseChainingContextRulesWithBudget(gpos[off:], ctx.budget)
+					rules := parseChainingContextRules(gpos[off:])
 					ent = otCtxEntry{rules: rules}
 					ctx.chainCache[off] = ent
 				}
-				if len(ent.rules) > 0 && ctx.budget.consumeRules(len(ent.rules)) {
+				if len(ent.rules) > 0 {
 					lk.context = append(lk.context, ent.rules...)
 				}
 			}
@@ -3627,7 +3614,7 @@ func (ctx *gposParseCtx) parseLookup(gpos []byte, llOff, idx int) otGPOSLookup {
 	return lk
 }
 
-// parseLookup 按共享安全预算与子表偏移缓存解析单个GSUB查找表
+// parseLookup 按子表偏移缓存解析单个GSUB查找表
 // 入参: gsub GSUB表原始字节切片, llOff LookupList表内偏移, idx 查找表索引
 // 返回: otGSUBLookup 解析后的单个GSUB查找表
 func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
@@ -3644,7 +3631,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			m, cached := ctx.singleCache[off]
 			if !cached {
 				m = make(map[uint16]uint16)
-				parseGSUBSingleSubstWithBudget(gsub[off:], m, false, ctx.budget)
+				parseGSUBSingleSubst(gsub[off:], m, false)
 				if len(m) == 0 {
 					m = nil
 				}
@@ -3657,7 +3644,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				sm, cached := ctx.singleCache[off]
 				if !cached {
 					sm = make(map[uint16]uint16)
-					parseGSUBSingleSubstWithBudget(gsub[off:], sm, false, ctx.budget)
+					parseGSUBSingleSubst(gsub[off:], sm, false)
 					if len(sm) == 0 {
 						sm = nil
 					}
@@ -3665,9 +3652,6 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				}
 				for k, v := range sm {
 					if _, exists := m[k]; !exists {
-						if !ctx.budget.consume(1) {
-							break
-						}
 						m[k] = v
 					}
 				}
@@ -3682,7 +3666,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			m, cached := ctx.multCache[off]
 			if !cached {
 				m = make(map[uint16][]uint16)
-				parseGSUBMultipleSubstWithBudget(gsub[off:], m, ctx.budget)
+				parseGSUBMultipleSubst(gsub[off:], m)
 				if len(m) == 0 {
 					m = nil
 				}
@@ -3695,7 +3679,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				sm, cached := ctx.multCache[off]
 				if !cached {
 					sm = make(map[uint16][]uint16)
-					parseGSUBMultipleSubstWithBudget(gsub[off:], sm, ctx.budget)
+					parseGSUBMultipleSubst(gsub[off:], sm)
 					if len(sm) == 0 {
 						sm = nil
 					}
@@ -3703,9 +3687,6 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				}
 				for k, v := range sm {
 					if _, exists := m[k]; !exists {
-						if !ctx.budget.consume(1) {
-							break
-						}
 						m[k] = v
 					}
 				}
@@ -3720,7 +3701,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			m, cached := ctx.altCache[off]
 			if !cached {
 				m = make(map[uint16][]uint16)
-				parseGSUBAlternateSubstWithBudget(gsub[off:], m, ctx.budget)
+				parseGSUBAlternateSubst(gsub[off:], m)
 				if len(m) == 0 {
 					m = nil
 				}
@@ -3733,7 +3714,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				sm, cached := ctx.altCache[off]
 				if !cached {
 					sm = make(map[uint16][]uint16)
-					parseGSUBAlternateSubstWithBudget(gsub[off:], sm, ctx.budget)
+					parseGSUBAlternateSubst(gsub[off:], sm)
 					if len(sm) == 0 {
 						sm = nil
 					}
@@ -3741,9 +3722,6 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				}
 				for k, v := range sm {
 					if _, exists := m[k]; !exists {
-						if !ctx.budget.consume(1) {
-							break
-						}
 						m[k] = v
 					}
 				}
@@ -3758,7 +3736,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			m, cached := ctx.ligCache[off]
 			if !cached {
 				m = make(map[uint16][]otLigatureRule)
-				parseGSUBLigatureSubstWithBudget(gsub[off:], m, ctx.budget)
+				parseGSUBLigatureSubst(gsub[off:], m)
 				if len(m) == 0 {
 					m = nil
 				}
@@ -3772,7 +3750,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				sm, cached := ctx.ligCache[off]
 				if !cached {
 					sm = make(map[uint16][]otLigatureRule)
-					parseGSUBLigatureSubstWithBudget(gsub[off:], sm, ctx.budget)
+					parseGSUBLigatureSubst(gsub[off:], sm)
 					if len(sm) == 0 {
 						sm = nil
 					}
@@ -3780,14 +3758,8 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 				}
 				for first, rules := range sm {
 					if existing, exists := m[first]; !exists {
-						if !ctx.budget.consume(1) {
-							break
-						}
 						m[first] = rules
 					} else {
-						if !ctx.budget.consumeRules(len(rules)) {
-							break
-						}
 						if !dirty[first] {
 							cp := make([]otLigatureRule, len(existing), len(existing)+len(rules))
 							copy(cp, existing)
@@ -3807,7 +3779,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			off := subOffs[0]
 			ent, cached := ctx.ctxCache[off]
 			if !cached {
-				rules := parseContextRulesWithBudget(gsub[off:], ctx.budget)
+				rules := parseContextRules(gsub[off:])
 				ent = otCtxEntry{rules: rules, idx: buildContextIndex(rules)}
 				ctx.ctxCache[off] = ent
 			} else if ent.idx == nil && len(ent.rules) > 0 {
@@ -3820,11 +3792,11 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			for _, off := range subOffs {
 				ent, cached := ctx.ctxCache[off]
 				if !cached {
-					rules := parseContextRulesWithBudget(gsub[off:], ctx.budget)
+					rules := parseContextRules(gsub[off:])
 					ent = otCtxEntry{rules: rules}
 					ctx.ctxCache[off] = ent
 				}
-				if len(ent.rules) > 0 && ctx.budget.consumeRules(len(ent.rules)) {
+				if len(ent.rules) > 0 {
 					lk.context = append(lk.context, ent.rules...)
 				}
 			}
@@ -3835,7 +3807,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			off := subOffs[0]
 			ent, cached := ctx.chainCache[off]
 			if !cached {
-				rules := parseChainingContextRulesWithBudget(gsub[off:], ctx.budget)
+				rules := parseChainingContextRules(gsub[off:])
 				ent = otCtxEntry{rules: rules, idx: buildContextIndex(rules)}
 				ctx.chainCache[off] = ent
 			} else if ent.idx == nil && len(ent.rules) > 0 {
@@ -3848,11 +3820,11 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 			for _, off := range subOffs {
 				ent, cached := ctx.chainCache[off]
 				if !cached {
-					rules := parseChainingContextRulesWithBudget(gsub[off:], ctx.budget)
+					rules := parseChainingContextRules(gsub[off:])
 					ent = otCtxEntry{rules: rules}
 					ctx.chainCache[off] = ent
 				}
-				if len(ent.rules) > 0 && ctx.budget.consumeRules(len(ent.rules)) {
+				if len(ent.rules) > 0 {
 					lk.context = append(lk.context, ent.rules...)
 				}
 			}
@@ -3862,7 +3834,7 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 		for _, off := range subOffs {
 			ent, cached := ctx.revCache[off]
 			if !cached {
-				if r, ok := parseGSUBReverseChainSubstWithBudget(gsub[off:], ctx.budget); ok {
+				if r, ok := parseGSUBReverseChainSubst(gsub[off:]); ok {
 					ent = gsubRevEntry{val: r, ok: true}
 				}
 				ctx.revCache[off] = ent
@@ -3874,36 +3846,6 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 	}
 	ctx.lookupCache[lOff] = lk
 	return lk
-}
-
-// consume 扣减解析单元预算并在耗尽时返回false
-// 入参: units 待扣减分配单元数量
-// 返回: bool 预算充足返回true
-func (b *otParseBudget) consume(units int) bool {
-	if b == nil {
-		return true
-	}
-	if units < 0 || units > b.remUnits {
-		b.remUnits = 0
-		return false
-	}
-	b.remUnits -= units
-	return true
-}
-
-// consumeRules 扣减规则数量预算并在耗尽时返回false
-// 入参: n 待扣减规则数量
-// 返回: bool 预算充足返回true
-func (b *otParseBudget) consumeRules(n int) bool {
-	if b == nil {
-		return true
-	}
-	if n < 0 || n > b.remRules {
-		b.remRules = 0
-		return false
-	}
-	b.remRules -= n
-	return true
 }
 
 // matchSubsts 按OpenType首命中原则匹配当前归一化轴坐标对应的FeatureTableSubstitution替代集合
@@ -4574,6 +4516,8 @@ func (s *sfntShaping) getGPOSLookup(idx uint16) *otGPOSLookup {
 			s.gposParseState = newGPOSParseCtx()
 		}
 		s.gposLookups[idx] = s.gposParseState.parseLookup(s.rawGPOS, s.gposLLOff, int(idx))
+		s.gposLookups[idx].firstMap = buildGPOSLookupFirstBitmap(&s.gposLookups[idx])
+		s.gposLookups[idx].firstMapReady = true
 		s.gposLookupDone[idx].Store(true)
 	}
 	s.gposLoadMu.Unlock()
@@ -4865,6 +4809,101 @@ func (s *sfntShaping) hasActiveGPOSForPlainLang(script, lang string, coords []fl
 	}
 	if enableKern && len(s.kernTables) > 0 {
 		return true
+	}
+	return false
+}
+
+// isGIDAffectedByGPOSForPlainLang 精确判断单个字形编号在当前脚本、语言与开关条件下是否命中任一活跃GPOS或kern查找表的首字形覆盖集
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, coords 当前归一化可变轴坐标切片, gid 目标字形编号, enableKern 是否启用字偶距, hasMarks 文本段是否含组合附标, hasCJKPunct 文本段是否含可挤压CJK标点
+// 返回: bool 该字形是否可能触发GPOS或kern定位调整
+func (s *sfntShaping) isGIDAffectedByGPOSForPlainLang(script, lang string, coords []float64, gid uint16, enableKern, hasMarks, hasCJKPunct bool) bool {
+	if s == nil || !s.hasActiveGPOSForPlainLang(script, lang, coords, enableKern, hasMarks, hasCJKPunct) {
+		return false
+	}
+	checkLookup := func(lkIdx uint16) bool {
+		if !hasMarks && s.hasGDEF {
+			lt := s.gposLookupType(lkIdx)
+			if lt == gposTypeMarkToBase || lt == gposTypeMarkToLigature || lt == gposTypeMarkToMark {
+				return false
+			}
+		}
+		lk := s.getGPOSLookup(lkIdx)
+		if lk == nil {
+			return false
+		}
+		if s.shouldSkipGlyph(gid, lk.lookupFlag, lk.markFilterSet) {
+			return false
+		}
+		if lk.firstMapReady {
+			return lk.firstMap != nil && lk.firstMap.contains(gid)
+		}
+		bm := buildGPOSLookupFirstBitmap(lk)
+		return bm != nil && bm.contains(gid)
+	}
+	checkList := func(idxs []uint16) bool {
+		for _, lkIdx := range idxs {
+			if checkLookup(lkIdx) {
+				return true
+			}
+		}
+		return false
+	}
+	sd := s.gposForScriptLang(script, lang)
+	hasKernGPOS := false
+	if sd != nil {
+		useFV := false
+		if len(coords) > 0 {
+			s.ensureGPOSFeatureVars()
+			useFV = s.gposFeatureVars != nil && len(s.gposFeatureVars.matchSubsts(coords)) > 0
+		}
+		if useFV {
+			for _, tag := range []string{"dist", "curs"} {
+				if checkList(s.resolveGPOSFeatureLookups(sd, tag, coords)) {
+					return true
+				}
+			}
+			if hasMarks || !s.hasGDEF {
+				for _, tag := range []string{"mark", "mkmk", "abvm", "blwm"} {
+					if checkList(s.resolveGPOSFeatureLookups(sd, tag, coords)) {
+						return true
+					}
+				}
+			}
+			if hasCJKPunct && checkList(s.resolveGPOSFeatureLookups(sd, "chws", coords)) {
+				return true
+			}
+			if enableKern {
+				kLks := s.resolveGPOSFeatureLookups(sd, "kern", coords)
+				if len(kLks) > 0 {
+					hasKernGPOS = true
+					if checkList(kLks) {
+						return true
+					}
+				}
+			}
+		} else {
+			if enableKern && len(sd.kernLookups) > 0 {
+				hasKernGPOS = true
+				if checkList(sd.kernLookups) {
+					return true
+				}
+			}
+			if hasCJKPunct && len(sd.chwsLookups) > 0 {
+				if checkList(sd.chwsLookups) {
+					return true
+				}
+			}
+			if len(sd.baseLookups) > 0 && (hasMarks || !s.hasGDEF || sd.hasNonMarkBase) {
+				if checkList(sd.baseLookups) {
+					return true
+				}
+			}
+		}
+	}
+	if enableKern && !hasKernGPOS && len(s.kernTables) > 0 && !s.isMarkGlyph(gid) {
+		if bm := s.getKernFirstBitmap(); bm != nil && bm.contains(gid) {
+			return true
+		}
 	}
 	return false
 }
@@ -5177,22 +5216,21 @@ func (s *sfntShaping) markOffsetForScriptWithCoords(script string, baseGID, mark
 	return 0, 0, false
 }
 
-// applyGPOSLookupAtDir 按文本方向在指定字形位置执行单个GPOS查找表并叠加GDEF v1.3可变增量更新设计空间状态数组（受跨递归共享步数预算约束）
-// 入参: gids 字形编号序列, compIdxs 连字分量索引（可为nil）, state 设计空间定位状态数组, pos 目标位置下标, lkIdx 查找表索引, coords 归一化可变轴坐标切片, depth 递归深度, budget 跨递归共享剩余查找步数指针, rtl 是否为从右到左段落
+// applyGPOSLookupAtDir 按文本方向在指定字形位置执行单个GPOS查找表并叠加GDEF v1.3可变增量更新设计空间状态数组
+// 入参: gids 字形编号序列, compIdxs 连字分量索引（可为nil）, state 设计空间定位状态数组, pos 目标位置下标, lkIdx 查找表索引, coords 归一化可变轴坐标切片, active 当前嵌套递归活动帧链, rtl 是否为从右到左段落
 // 返回: int 位置推进步长, bool 是否命中调整
-func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state []gposRunState, pos int, lkIdx uint16, coords []float64, depth int, budget *int, rtl bool) (int, bool) {
-	if depth > 8 || pos < 0 || pos >= len(gids) {
+func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state []gposRunState, pos int, lkIdx uint16, coords []float64, active *otActiveLookup, rtl bool) (int, bool) {
+	if pos < 0 || pos >= len(gids) {
 		return 1, false
+	}
+	for a := active; a != nil; a = a.parent {
+		if a.lkIdx == lkIdx && a.pos == pos {
+			return 1, false
+		}
 	}
 	lk := s.getGPOSLookup(lkIdx)
 	if lk == nil {
 		return 1, false
-	}
-	if budget != nil {
-		if *budget <= 0 {
-			return 1, false
-		}
-		*budget--
 	}
 	if s.shouldSkipGlyph(gids[pos], lk.lookupFlag, lk.markFilterSet) {
 		return 1, false
@@ -5391,12 +5429,10 @@ func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state 
 				return 1, false
 			}
 			applied := false
+			frame := otActiveLookup{parent: active, lkIdx: lkIdx, pos: pos}
 			for _, rec := range lk.context[i].records {
-				if budget != nil && *budget <= 0 {
-					break
-				}
 				if int(rec.seqIndex) < len(inPos) {
-					if _, hit := s.applyGPOSLookupAtDir(gids, compIdxs, state, inPos[rec.seqIndex], rec.lookupIndex, coords, depth+1, budget, rtl); hit {
+					if _, hit := s.applyGPOSLookupAtDir(gids, compIdxs, state, inPos[rec.seqIndex], rec.lookupIndex, coords, &frame, rtl); hit {
 						applied = true
 					}
 				}
@@ -5541,16 +5577,12 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsDirInto(dst []GlyphPos, 
 		state[i] = gposRunState{origAdv: adv, attachParent: -1, cursiveNext: -1}
 	}
 	gposTotal := s.gposLookupTotal()
-	stepBudget := otShapingStepBudget(n)
 	for _, lkIdx := range lookups {
-		if stepBudget <= 0 {
-			break
-		}
 		if int(lkIdx) >= gposTotal {
 			continue
 		}
-		for pos := 0; pos < n && stepBudget > 0; {
-			step, _ := s.applyGPOSLookupAtDir(gids, compIdxs, state, pos, lkIdx, coords, 0, &stepBudget, rtl)
+		for pos := 0; pos < n; {
+			step, _ := s.applyGPOSLookupAtDir(gids, compIdxs, state, pos, lkIdx, coords, nil, rtl)
 			if step < 1 {
 				step = 1
 			}
@@ -5652,30 +5684,34 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsDirInto(dst []GlyphPos, 
 			accX += state[i].origAdv + state[i].xAdv
 		}
 	}
-	absResolved := make([]bool, n)
+	absState := make([]uint8, n)
 	absX := make([]float64, n)
 	absY := make([]float64, n)
-	var resolveAbs func(idx, depth int) (float64, float64)
-	resolveAbs = func(idx, depth int) (float64, float64) {
-		if idx < 0 || idx >= n || depth > 32 {
+	var resolveAbs func(idx int) (float64, float64)
+	resolveAbs = func(idx int) (float64, float64) {
+		if idx < 0 || idx >= n {
 			return 0, 0
 		}
-		if absResolved[idx] {
+		if absState[idx] == 2 {
 			return absX[idx], absY[idx]
 		}
-		absResolved[idx] = true
+		if absState[idx] == 1 {
+			return curX[idx] + state[idx].xPlace + state[idx].rtlAdvShift, cursiveY[idx]
+		}
+		absState[idx] = 1
 		if state[idx].attached && state[idx].attachParent >= 0 {
-			px, py := resolveAbs(state[idx].attachParent, depth+1)
+			px, py := resolveAbs(state[idx].attachParent)
 			absX[idx] = px + state[idx].attachDX + state[idx].xPlace
 			absY[idx] = py + state[idx].attachDY + cursiveY[idx]
 		} else {
 			absX[idx] = curX[idx] + state[idx].xPlace + state[idx].rtlAdvShift
 			absY[idx] = cursiveY[idx]
 		}
+		absState[idx] = 2
 		return absX[idx], absY[idx]
 	}
 	for i := 0; i < n; i++ {
-		ax, ay := resolveAbs(i, 0)
+		ax, ay := resolveAbs(i)
 		xAdv := state[i].xAdv * toEM
 		if state[i].attached {
 			xAdv = -state[i].origAdv * toEM
@@ -6026,34 +6062,34 @@ func (s *sfntShaping) matchContextRuleInSyllable(rule *otContextRule, items []Sh
 	return inPos, true
 }
 
-// applyLookupAtInfoMasked 在带元数据的字形序列指定位置按逐字形掩码、硬隔离段、音节边界、最大输出长度与跨递归步数预算约束应用单个GSUB查找表
-// 入参: items 当前带元数据字形序列, pos 应用起始下标, lkIdx GSUB查找表索引, reqMask 要求字形具备的特征位掩码（0表示全局）, syl 继承的音节隔离编号（0表示不限制）, enforceSyl 是否按当前字形音节边界隔离, depth 嵌套递归深度, maxLen 累计输出字形安全上限, budget 跨递归共享剩余查找步数指针
+// applyLookupAtInfoMasked 在带元数据的字形序列指定位置按逐字形掩码、硬隔离段与音节边界应用单个GSUB查找表
+// 入参: items 当前带元数据字形序列, pos 应用起始下标, lkIdx GSUB查找表索引, reqMask 要求字形具备的特征位掩码（0表示全局）, syl 继承的音节隔离编号（0表示不限制）, enforceSyl 是否按当前字形音节边界隔离
 // 返回: []ShapedGlyph 替换后的字形序列, int 位置推进步长, bool 是否发生替换
-func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkIdx uint16, reqMask uint32, syl uint16, enforceSyl bool, depth int, maxLen int, budget *int) ([]ShapedGlyph, int, bool) {
-	return s.applyLookupAtInfoMaskedTracked(items, pos, lkIdx, reqMask, syl, enforceSyl, depth, maxLen, budget, nil)
+func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkIdx uint16, reqMask uint32, syl uint16, enforceSyl bool) ([]ShapedGlyph, int, bool) {
+	return s.applyLookupAtInfoMaskedTracked(items, pos, lkIdx, reqMask, syl, enforceSyl, nil, nil)
 }
 
 // applyLookupAtInfoMaskedTracked 执行单步GSUB查找并沿嵌套上下文追踪链按真实消耗或展开字形位置精确重映射所有外层输入槽位与结束边界
-// 入参: items 当前带元数据字形序列, pos 应用起始下标, lkIdx GSUB查找表索引, reqMask 要求字形具备的特征位掩码（0表示全局）, syl 继承的音节隔离编号（0表示不限制）, enforceSyl 是否按当前字形音节边界隔离, depth 嵌套递归深度, maxLen 累计输出字形安全上限, budget 跨递归共享剩余查找步数指针, tracker 外层嵌套上下文位置追踪链
+// 入参: items 当前带元数据字形序列, pos 应用起始下标, lkIdx GSUB查找表索引, reqMask 要求字形具备的特征位掩码（0表示全局）, syl 继承的音节隔离编号（0表示不限制）, enforceSyl 是否按当前字形音节边界隔离, active 当前嵌套递归活动帧链, tracker 外层嵌套上下文位置追踪链
 // 返回: []ShapedGlyph 替换后的字形序列, int 位置推进步长, bool 是否发生替换
-func (s *sfntShaping) applyLookupAtInfoMaskedTracked(items []ShapedGlyph, pos int, lkIdx uint16, reqMask uint32, syl uint16, enforceSyl bool, depth int, maxLen int, budget *int, tracker *otPosTracker) ([]ShapedGlyph, int, bool) {
-	if depth > 8 || pos < 0 || pos >= len(items) {
+func (s *sfntShaping) applyLookupAtInfoMaskedTracked(items []ShapedGlyph, pos int, lkIdx uint16, reqMask uint32, syl uint16, enforceSyl bool, active *otActiveLookup, tracker *otPosTracker) ([]ShapedGlyph, int, bool) {
+	if pos < 0 || pos >= len(items) {
 		return items, 1, false
+	}
+	curGID := items[pos].GID
+	for a := active; a != nil; a = a.parent {
+		if a.lkIdx == lkIdx && a.pos == pos && a.gid == curGID {
+			return items, 1, false
+		}
 	}
 	lk := s.getGSUBLookup(lkIdx)
 	if lk == nil {
 		return items, 1, false
 	}
-	if budget != nil {
-		if *budget <= 0 {
-			return items, 1, false
-		}
-		*budget--
-	}
 	if reqMask != 0 && items[pos].Mask&reqMask == 0 {
 		return items, 1, false
 	}
-	if s.shouldSkipGlyph(items[pos].GID, lk.lookupFlag, lk.markFilterSet) {
+	if s.shouldSkipGlyph(curGID, lk.lookupFlag, lk.markFilterSet) {
 		return items, 1, false
 	}
 	bar := items[pos].Barrier
@@ -6069,9 +6105,6 @@ func (s *sfntShaping) applyLookupAtInfoMaskedTracked(items []ShapedGlyph, pos in
 	case gsubTypeMultiple:
 		if seq, ok := lk.multiple[items[pos].GID]; ok && len(seq) > 0 {
 			newLen := len(items) - 1 + len(seq)
-			if maxLen > 0 && newLen > maxLen {
-				return items, 1, false
-			}
 			src := items[pos]
 			out := make([]ShapedGlyph, 0, newLen)
 			out = append(out, items[:pos]...)
@@ -6227,10 +6260,8 @@ func (s *sfntShaping) applyLookupAtInfoMaskedTracked(items []ShapedGlyph, pos in
 			applied := false
 			endBound := inPos[len(inPos)-1] + 1
 			tr := otPosTracker{parent: tracker, inPos: inPos, endBound: &endBound}
+			frame := otActiveLookup{parent: active, lkIdx: lkIdx, pos: pos, gid: curGID}
 			for _, rec := range lk.context[i].records {
-				if budget != nil && *budget <= 0 {
-					break
-				}
 				if int(rec.seqIndex) >= len(inPos) {
 					continue
 				}
@@ -6238,7 +6269,7 @@ func (s *sfntShaping) applyLookupAtInfoMaskedTracked(items []ShapedGlyph, pos in
 				if tPos < 0 || tPos >= len(cur) {
 					continue
 				}
-				nextItems, subStep, hit := s.applyLookupAtInfoMaskedTracked(cur, tPos, rec.lookupIndex, 0, syl, false, depth+1, maxLen, budget, &tr)
+				nextItems, subStep, hit := s.applyLookupAtInfoMaskedTracked(cur, tPos, rec.lookupIndex, 0, syl, false, &frame, &tr)
 				if hit {
 					applied = true
 					if subStep < 1 {
@@ -6359,8 +6390,6 @@ func (s *sfntShaping) applyMaskedFeaturesForLangCoords(items []ShapedGlyph, scri
 		return items
 	}
 	cur := items
-	maxLen := gsubMaxOutputLen(len(cur))
-	stepBudget := otShapingStepBudget(len(cur))
 	hasRvrn := false
 	for _, sp := range specs {
 		if sp.Tag == "rvrn" {
@@ -6371,18 +6400,15 @@ func (s *sfntShaping) applyMaskedFeaturesForLangCoords(items []ShapedGlyph, scri
 	if !hasRvrn && len(coords) > 0 {
 		if rvrnLks := s.resolveGSUBFeatureLookups(sd, "rvrn", coords); len(rvrnLks) > 0 {
 			for _, idx := range rvrnLks {
-				if stepBudget <= 0 {
-					break
-				}
 				if s.gsubLookupType(idx) == gsubTypeReverseChain {
-					for pos := len(cur) - 1; pos >= 0 && stepBudget > 0; pos-- {
-						next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
+					for pos := len(cur) - 1; pos >= 0; pos-- {
+						next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false)
 						cur = next
 					}
 					continue
 				}
-				for pos := 0; pos < len(cur) && stepBudget > 0; {
-					next, step, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
+				for pos := 0; pos < len(cur); {
+					next, step, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false)
 					cur = next
 					if step < 1 {
 						step = 1
@@ -6424,22 +6450,19 @@ func (s *sfntShaping) applyMaskedFeaturesForLangCoords(items []ShapedGlyph, scri
 		}
 	}
 	for _, ml := range merged {
-		if stepBudget <= 0 {
-			break
-		}
 		reqMask := ml.mask
 		if ml.global {
 			reqMask = 0
 		}
 		if s.gsubLookupType(ml.idx) == gsubTypeReverseChain {
-			for pos := len(cur) - 1; pos >= 0 && stepBudget > 0; pos-- {
-				next, _, _ := s.applyLookupAtInfoMasked(cur, pos, ml.idx, reqMask, 0, ml.syllableOnly, 0, maxLen, &stepBudget)
+			for pos := len(cur) - 1; pos >= 0; pos-- {
+				next, _, _ := s.applyLookupAtInfoMasked(cur, pos, ml.idx, reqMask, 0, ml.syllableOnly)
 				cur = next
 			}
 			continue
 		}
-		for pos := 0; pos < len(cur) && stepBudget > 0; {
-			next, step, _ := s.applyLookupAtInfoMasked(cur, pos, ml.idx, reqMask, 0, ml.syllableOnly, 0, maxLen, &stepBudget)
+		for pos := 0; pos < len(cur); {
+			next, step, _ := s.applyLookupAtInfoMasked(cur, pos, ml.idx, reqMask, 0, ml.syllableOnly)
 			cur = next
 			if step < 1 {
 				step = 1
@@ -6482,8 +6505,6 @@ func (s *sfntShaping) applyScriptFeaturesForLangWithInfoCoordsInto(dst []ShapedG
 	if !useFV && len(sd.features) == 0 {
 		return cur
 	}
-	maxLen := gsubMaxOutputLen(len(cur))
-	stepBudget := otShapingStepBudget(len(cur))
 	hasRvrnTag := false
 	for _, tag := range featureTags {
 		if tag == "rvrn" {
@@ -6494,18 +6515,15 @@ func (s *sfntShaping) applyScriptFeaturesForLangWithInfoCoordsInto(dst []ShapedG
 	if !hasRvrnTag && len(coords) > 0 {
 		if rvrnLks := s.resolveGSUBFeatureLookups(sd, "rvrn", coords); len(rvrnLks) > 0 {
 			for _, idx := range rvrnLks {
-				if stepBudget <= 0 {
-					break
-				}
 				if s.gsubLookupType(idx) == gsubTypeReverseChain {
-					for pos := len(cur) - 1; pos >= 0 && stepBudget > 0; pos-- {
-						next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
+					for pos := len(cur) - 1; pos >= 0; pos-- {
+						next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false)
 						cur = next
 					}
 					continue
 				}
-				for pos := 0; pos < len(cur) && stepBudget > 0; {
-					next, step, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
+				for pos := 0; pos < len(cur); {
+					next, step, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false)
 					cur = next
 					if step < 1 {
 						step = 1
@@ -6539,9 +6557,6 @@ func (s *sfntShaping) applyScriptFeaturesForLangWithInfoCoordsInto(dst []ShapedG
 		idxs = slices.Compact(idxs)
 	}
 	for _, idx := range idxs {
-		if stepBudget <= 0 {
-			break
-		}
 		lk := s.getGSUBLookup(idx)
 		if lk == nil {
 			continue
@@ -6564,14 +6579,14 @@ func (s *sfntShaping) applyScriptFeaturesForLangWithInfoCoordsInto(dst []ShapedG
 			}
 		}
 		if s.gsubLookupType(idx) == gsubTypeReverseChain {
-			for pos := len(cur) - 1; pos >= 0 && stepBudget > 0; pos-- {
-				next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
+			for pos := len(cur) - 1; pos >= 0; pos-- {
+				next, _, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false)
 				cur = next
 			}
 			continue
 		}
-		for pos := 0; pos < len(cur) && stepBudget > 0; {
-			next, step, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false, 0, maxLen, &stepBudget)
+		for pos := 0; pos < len(cur); {
+			next, step, _ := s.applyLookupAtInfoMasked(cur, pos, idx, 0, 0, false)
 			cur = next
 			if step < 1 {
 				step = 1

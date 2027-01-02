@@ -569,18 +569,11 @@ func parseThemeXMLWithOpts(data []byte, opts ...mceOption) (*Theme, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty theme xml", ErrUnsupportedFormat)
 	}
-	cfg := newMCEConfig(opts...)
-	scanDepth := 0
-	if cfg.maxDepth == 0 {
-		scanDepth = -1
-	} else if cfg.maxDepth != mceDefaultMaxDepth {
-		scanDepth = cfg.maxDepth
-	}
 	processed, merr := preprocessMCEXML(data, opts...)
 	if merr != nil {
 		return nil, merr
 	}
-	sc := newXMLScannerWithDepth(processed, scanDepth)
+	sc := newXMLScanner(processed)
 	hasTheme := false
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("theme") {
@@ -594,7 +587,7 @@ func parseThemeXMLWithOpts(data []byte, opts ...mceOption) (*Theme, error) {
 	if !hasTheme {
 		return nil, fmt.Errorf("%w: missing theme root element", ErrUnsupportedFormat)
 	}
-	td, err := parseThemeStrictPreprocessedWithDepth(processed, data, scanDepth)
+	td, err := parseThemeStrictPreprocessed(processed, data)
 	if err != nil {
 		return nil, err
 	}
@@ -691,9 +684,9 @@ func themeDataCloneShallowColors(src *themeData) *themeData {
 	return &cp
 }
 
-// themeDataFromPublicChecked 将公开Theme模型转换为包内*themeData并向上传播RawXML的MCE校验或深度超限错误
+// themeDataFromPublicChecked 将公开Theme模型转换为包内*themeData并向上传播RawXML的MCE校验错误
 // 入参: t 公开Theme模型指针（nil时返回默认Office主题）
-// 返回: *themeData 包内主题数据, error MCE校验或超限错误
+// 返回: *themeData 包内主题数据, error MCE校验错误
 func themeDataFromPublicChecked(t *Theme) (*themeData, error) {
 	if t == nil {
 		return defaultTheme(), nil
@@ -2465,42 +2458,24 @@ func defaultTheme() *themeData {
 	return th
 }
 
-// parseThemeStrict 按ECMA-376规范严格解析主题XML并在MCE校验或深度超限时返回错误（不静默回退原始XML）
+// parseThemeStrict 按ECMA-376规范严格解析主题XML并在MCE校验失败时返回错误（不静默回退原始XML）
 // 入参: data 主题XML原始字节
-// 返回: *themeData 解析后的主题数据, error MCE校验或超限错误
+// 返回: *themeData 解析后的主题数据, error MCE校验错误
 func parseThemeStrict(data []byte) (*themeData, error) {
-	return parseThemeStrictWithDepth(data, 0)
-}
-
-// parseThemeStrictWithDepth 按指定深度上限严格预处理并解析主题XML（透传mceWithMaxDepth并同步扫描器深度）
-// 入参: data 主题XML原始字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
-// 返回: *themeData 解析后的主题数据, error MCE校验或超限错误
-func parseThemeStrictWithDepth(data []byte, maxDepth int) (*themeData, error) {
 	if len(data) == 0 {
 		return defaultTheme(), nil
 	}
-	var mceOpts []mceOption
-	if maxDepth != 0 {
-		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
-	}
-	processed, err := preprocessMCEXML(data, mceOpts...)
+	processed, err := preprocessMCEXML(data)
 	if err != nil {
 		return nil, err
 	}
-	return parseThemeStrictPreprocessedWithDepth(processed, data, maxDepth)
+	return parseThemeStrictPreprocessed(processed, data)
 }
 
 // parseThemeStrictPreprocessed 解析已完成MCE预处理的主题XML并保留原始RawXML
 // 入参: processed 已预处理的主题XML字节, origRaw 原始未预处理主题XML字节
 // 返回: *themeData 解析后的主题数据, error 解析错误
 func parseThemeStrictPreprocessed(processed, origRaw []byte) (*themeData, error) {
-	return parseThemeStrictPreprocessedWithDepth(processed, origRaw, 0)
-}
-
-// parseThemeStrictPreprocessedWithDepth 按指定深度上限解析已完成MCE预处理的主题XML并保留原始RawXML
-// 入参: processed 已预处理的主题XML字节, origRaw 原始未预处理主题XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
-// 返回: *themeData 解析后的主题数据, error 解析错误
-func parseThemeStrictPreprocessedWithDepth(processed, origRaw []byte, maxDepth int) (*themeData, error) {
 	th := defaultTheme()
 	if len(origRaw) > 0 {
 		th.RawXML = bytes.Clone(origRaw)
@@ -2508,7 +2483,7 @@ func parseThemeStrictPreprocessedWithDepth(processed, origRaw []byte, maxDepth i
 	if len(processed) == 0 {
 		return th, nil
 	}
-	sc := newXMLScannerWithDepth(processed, maxDepth)
+	sc := newXMLScanner(processed)
 	inTheme := false
 	themeDepth := 0
 	inThemeElems := false

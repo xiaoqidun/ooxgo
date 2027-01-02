@@ -35,31 +35,19 @@ import (
 
 // 流式XML扫描器初始缓冲、空读保护与文本分片阈值常量
 const (
-	xmlStreamInitBufSize     = 64 * 1024
-	xmlStreamTextChunkSize   = 32 * 1024
-	xmlStreamMinProbeBuf     = 16
-	xmlStreamMinFreeSpace    = 4096
-	xmlStreamMaxEmptyReads   = 100
-	xmlStreamMaxEntityLen    = 16
-	xmlStreamMaxTokenBufSize = 16 << 20
-	xmlStreamMaxElemTextSize = 64 << 20
-	xmlStreamMaxCaptureSize  = 128 << 20
-	xmlStreamMaxDepth        = 2048
-	xmlStreamMaxNSStack      = 16384
-	xmlStreamNSLinearLimit   = 16
-	streamMemWarnDefault     = int64(64 << 20)
-	streamMaxMemBytesDefault = int64(256 << 20)
+	xmlStreamInitBufSize   = 64 * 1024
+	xmlStreamTextChunkSize = 32 * 1024
+	xmlStreamMinFreeSpace  = 4096
+	xmlStreamMaxEmptyReads = 100
+	xmlStreamMaxEntityLen  = 16
+	xmlStreamNSLinearLimit = 16
+	streamMemWarnDefault   = int64(64 << 20)
 )
 
 // createTempFile 指向创建临时文件的底层函数，供无盘降级路径复用与测试注入
 var (
-	createTempFile             = os.CreateTemp
-	streamMemWarnLimit         = streamMemWarnDefault
-	streamMaxMemBytes          = streamMaxMemBytesDefault
-	errXMLStreamTokenTooLarge  = fmt.Errorf("%w: xml token exceeds size limit", ErrLimitExceeded)
-	errXMLStreamElemTooLarge   = fmt.Errorf("%w: xml element exceeds size limit", ErrLimitExceeded)
-	errXMLStreamDepthTooDeep   = fmt.Errorf("%w: xml element nesting exceeds limit", ErrLimitExceeded)
-	errXMLStreamNSStackTooDeep = fmt.Errorf("%w: xml namespace stack exceeds limit", ErrLimitExceeded)
+	createTempFile     = os.CreateTemp
+	streamMemWarnLimit = streamMemWarnDefault
 )
 
 // xmlStreamNSBinding 保存流式XML扫描器的命名空间作用域绑定（脱离滑动缓冲独立持有）
@@ -106,11 +94,6 @@ type xmlStreamScanner struct {
 	inCDATA         bool
 	capture         *bytes.Buffer
 	capPos          int
-	maxTokenBuf     int
-	maxElemText     int
-	maxCapture      int
-	maxDepth        int
-	maxNSStack      int
 }
 
 // opcStreamOverride 记录流式OPC写出器已写入部件的Override内容类型
@@ -143,12 +126,6 @@ type opcStreamWriter struct {
 	stripExternalLinks   bool
 	deterministic        bool
 	deterministicModTime time.Time
-	hasStreamLimits      bool
-	maxStreamPartBytes   int64
-	maxCopyTotalBytes    int64
-	copyTracker          opcDecompTracker
-	overlapTracker       opcDecompTracker
-	overlapDet           opcOverlapTracker
 	partGen              uint64
 	stickyErr            error
 	closed               bool
@@ -167,10 +144,9 @@ type streamCountingWriter struct {
 	n int64
 }
 
-// limitedMemBuffer 封装无盘降级内存缓冲并在写入期间强制执行内存上限保护与阈值告警
-type limitedMemBuffer struct {
+// warnMemBuffer 封装无盘降级内存缓冲并在写入期间按阈值发出内存告警
+type warnMemBuffer struct {
 	buf       bytes.Buffer
-	limit     int64
 	warning   WarningFunc
 	nextWarn  int64
 	warnLabel string
@@ -186,7 +162,6 @@ type ooxmlStreamSink struct {
 	pendingPostBuf             bool
 	cfg                        writeConfig
 	warning                    WarningFunc
-	maxMemBytes                int64
 	nextMemWarn                int64
 	inlineExtraApplied         bool
 	inlineStrictApplied        bool
@@ -201,13 +176,8 @@ type ooxmlStreamSink struct {
 // 返回: *xmlStreamScanner 流式XML扫描器实例
 func newXMLStreamScanner(r io.Reader) *xmlStreamScanner {
 	s := &xmlStreamScanner{
-		r:           r,
-		buf:         make([]byte, xmlStreamInitBufSize),
-		maxTokenBuf: xmlStreamMaxTokenBufSize,
-		maxElemText: xmlStreamMaxElemTextSize,
-		maxCapture:  xmlStreamMaxCaptureSize,
-		maxDepth:    xmlStreamMaxDepth,
-		maxNSStack:  xmlStreamMaxNSStack,
+		r:   r,
+		buf: make([]byte, xmlStreamInitBufSize),
 	}
 	s.attrs = s.attrScratch[:0]
 	s.nsStack = s.nsScratch[:0]
@@ -284,14 +254,12 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 		return nil, fmt.Errorf("%w: nil writer", ErrNilArgument)
 	}
 	outCW := &streamCountingWriter{w: w}
-	maxMem := resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
 	if !cfg.encrypted && len(cfg.signatures) == 0 && !cfg.needsStreamPostProcess() {
 		return &ooxmlStreamSink{
-			plainCW:     outCW,
-			outCW:       outCW,
-			cfg:         cfg,
-			warning:     cfg.warning,
-			maxMemBytes: maxMem,
+			plainCW: outCW,
+			outCW:   outCW,
+			cfg:     cfg,
+			warning: cfg.warning,
 		}, nil
 	}
 	if !cfg.encrypted && len(cfg.signatures) == 0 {
@@ -300,7 +268,6 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 			pendingPostBuf: true,
 			cfg:            cfg,
 			warning:        cfg.warning,
-			maxMemBytes:    maxMem,
 			nextMemWarn:    streamMemWarnLimit,
 		}, nil
 	}
@@ -313,7 +280,6 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 			memBuf:      memBuf,
 			cfg:         cfg,
 			warning:     cfg.warning,
-			maxMemBytes: maxMem,
 			nextMemWarn: streamMemWarnLimit,
 		}, nil
 	}
@@ -327,7 +293,6 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 			memBuf:      memBuf,
 			cfg:         cfg,
 			warning:     cfg.warning,
-			maxMemBytes: maxMem,
 			nextMemWarn: streamMemWarnLimit,
 		}, nil
 	}
@@ -338,21 +303,20 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 		tmpPath:     tmpFile.Name(),
 		cfg:         cfg,
 		warning:     cfg.warning,
-		maxMemBytes: maxMem,
 		nextMemWarn: streamMemWarnLimit,
 	}, nil
 }
 
-// saveOOXMLFileAtomic 通过同目录临时文件原子落盘OOXML文档，无盘环境下自动降级为受内存上限保护的缓冲写出
+// saveOOXMLFileAtomic 通过同目录临时文件原子落盘OOXML文档，无盘环境下自动降级为内存缓冲写出
 // 入参: ctx 取消上下文, filePath 目标文件路径, writeFn 执行实际流式写出的回调函数
-// 返回: error 写出、超限、原子替换或取消错误
+// 返回: error 写出、原子替换或取消错误
 func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.Writer) (int64, error)) error {
 	return saveOOXMLFileAtomicWithConfig(ctx, filePath, writeConfig{}, writeFn)
 }
 
-// saveOOXMLFileAtomicWithConfig 携带可选无盘开关与内存上限配置原子落盘OOXML文档，防无盘回退无界内存缓冲OOM
-// 入参: ctx 取消上下文, filePath 目标文件路径, cfg 写出配置（使用disableTempFiles、maxMemoryBytes与warning）, writeFn 执行实际流式写出的回调函数
-// 返回: error 写出、超限、原子替换或取消错误
+// saveOOXMLFileAtomicWithConfig 携带可选无盘开关原子落盘OOXML文档
+// 入参: ctx 取消上下文, filePath 目标文件路径, cfg 写出配置, writeFn 执行实际流式写出的回调函数
+// 返回: error 写出、原子替换或取消错误
 func saveOOXMLFileAtomicWithConfig(ctx context.Context, filePath string, cfg writeConfig, writeFn func(io.Writer) (int64, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -377,9 +341,7 @@ func saveOOXMLFileAtomicWithConfig(ctx context.Context, filePath string, cfg wri
 		tmpFile, err = createTempFile(dir, ".ooxgo-save-*")
 	}
 	if cfg.disableTempFiles || err != nil {
-		maxMem := resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
-		buf := limitedMemBuffer{
-			limit:     maxMem,
+		buf := warnMemBuffer{
 			warning:   cfg.warning,
 			nextWarn:  streamMemWarnLimit,
 			warnLabel: "in-memory atomic save buffer",
@@ -496,25 +458,6 @@ func xmlSafeTextCut(b []byte) int {
 	return cut
 }
 
-// resolveStreamXMLBufferLimit 按流式优先原则计算流式XML与MCE单标签缓冲上限（-1不限，0默认）
-// 入参: rawPartBytes 原始内存单部件上限, streamBytes 生效流式单部件上限
-// 返回: int64 生效流式XML/MCE缓冲上限（<0表示不限，>0表示显式上限，0表示维持默认）
-func resolveStreamXMLBufferLimit(rawPartBytes, streamBytes int64) int64 {
-	if streamBytes < 0 {
-		return -1
-	}
-	if streamBytes > 0 {
-		return streamBytes
-	}
-	if rawPartBytes < 0 {
-		return -1
-	}
-	if rawPartBytes > 0 {
-		return rawPartBytes
-	}
-	return 0
-}
-
 // xmlSafeUTF8Cut 计算流式CDATA分片的安全UTF-8字节截断点
 // 入参: b 待分片字节切片
 // 返回: int 安全UTF-8截断字节长度
@@ -548,154 +491,10 @@ func xmlSafeUTF8Cut(b []byte) int {
 	return cut
 }
 
-// tokenBufLimit 返回流式扫描器单标签缓冲字节上限（0表示不限）
-// 返回: int 最大标签缓冲字节数
-func (s *xmlStreamScanner) tokenBufLimit() int {
-	if s.maxTokenBuf < 0 {
-		return 0
-	}
-	if s.maxTokenBuf > 0 {
-		return s.maxTokenBuf
-	}
-	return xmlStreamMaxTokenBufSize
-}
-
-// effectiveBufLimit 返回流式扫描器物理滑动缓冲容量上限（不低于最小词法前瞻窗口）
-// 返回: int 物理滑动缓冲最大字节数（0表示不限）
-func (s *xmlStreamScanner) effectiveBufLimit() int {
-	maxBuf := s.tokenBufLimit()
-	if maxBuf > 0 && maxBuf < xmlStreamMinProbeBuf {
-		return xmlStreamMinProbeBuf
-	}
-	return maxBuf
-}
-
-// textChunkThreshold 返回流式文本与空白动态分片字节阈值
-// 返回: int 文本分片触发字节数
-func (s *xmlStreamScanner) textChunkThreshold() int {
-	chunk := xmlStreamTextChunkSize
-	if eff := s.effectiveBufLimit(); eff > 0 && eff < chunk {
-		return eff
-	}
-	return chunk
-}
-
-// cdataChunkThreshold 返回流式CDATA动态分片字节阈值
-// 返回: int CDATA分片触发字节数
-func (s *xmlStreamScanner) cdataChunkThreshold() int {
-	chunk := xmlStreamTextChunkSize + 2
-	if eff := s.effectiveBufLimit(); eff > 0 && eff < chunk {
-		return eff
-	}
-	return chunk
-}
-
-// setTokenBufLimit 同步设置流式扫描器单标签、文本与捕获字节上限并在未开始读取时安全收缩物理缓冲
-// 入参: limit 缓冲上限（<0不限，>0显式上限）
-func (s *xmlStreamScanner) setTokenBufLimit(limit int) {
-	if s == nil || limit == 0 {
-		return
-	}
-	if limit < 0 {
-		s.maxTokenBuf = -1
-		s.maxElemText = -1
-		s.maxCapture = -1
-		return
-	}
-	s.maxTokenBuf = limit
-	s.maxElemText = limit
-	s.maxCapture = limit
-	bufSize := limit
-	if bufSize < xmlStreamMinProbeBuf {
-		bufSize = xmlStreamMinProbeBuf
-	}
-	if s.end == 0 && bufSize < len(s.buf) {
-		s.buf = make([]byte, bufSize)
-	}
-}
-
-// elemTextLimit 返回流式扫描器单元素文本收集字节上限（0表示不限）
-// 返回: int 最大元素文本字节数
-func (s *xmlStreamScanner) elemTextLimit() int {
-	if s.maxElemText < 0 {
-		return 0
-	}
-	if s.maxElemText > 0 {
-		return s.maxElemText
-	}
-	return xmlStreamMaxElemTextSize
-}
-
-// captureLimit 返回流式扫描器单元素原始XML子树捕获字节上限（0表示不限）
-// 返回: int 最大子树捕获字节数
-func (s *xmlStreamScanner) captureLimit() int {
-	if s.maxCapture < 0 {
-		return 0
-	}
-	if s.maxCapture > 0 {
-		return s.maxCapture
-	}
-	return xmlStreamMaxCaptureSize
-}
-
-// depthLimit 返回流式扫描器最大元素嵌套深度上限（0表示不限）
-// 返回: int 最大嵌套深度
-func (s *xmlStreamScanner) depthLimit() int {
-	if s.maxDepth < 0 {
-		return 0
-	}
-	if s.maxDepth > 0 {
-		return s.maxDepth
-	}
-	return xmlStreamMaxDepth
-}
-
-// nsStackLimit 返回流式扫描器活跃命名空间栈条目总数上限（0表示不限）
-// 返回: int 最大命名空间栈条目数
-func (s *xmlStreamScanner) nsStackLimit() int {
-	if s.maxNSStack < 0 {
-		return 0
-	}
-	if s.maxNSStack > 0 {
-		return s.maxNSStack
-	}
-	return xmlStreamMaxNSStack
-}
-
-// applyOPCPackageLimits 按已打开OPC容器的流式单部件与嵌套深度配置同步流式XML扫描器安全上限
-// 入参: pkg 只读OPC容器包（可为nil）
-func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
-	if s == nil || pkg == nil {
-		return
-	}
-	effBufLim := resolveStreamXMLBufferLimit(pkg.rawMaxPartBytes, pkg.maxStreamBytes)
-	if effBufLim < 0 {
-		s.setTokenBufLimit(-1)
-	} else if effBufLim > 0 {
-		maxInt := int64(int(^uint(0) >> 1))
-		lim := effBufLim
-		if lim > maxInt {
-			lim = maxInt
-		}
-		if int(lim) > 0 {
-			s.setTokenBufLimit(int(lim))
-		}
-	}
-	if pkg.maxDepth < 0 {
-		s.maxDepth = -1
-		s.maxNSStack = -1
-	} else if pkg.maxDepth > 0 {
-		s.maxDepth = pkg.maxDepth
-		if pkg.maxDepth > xmlStreamMaxNSStack/2 {
-			s.maxNSStack = pkg.maxDepth * 2
-		}
-	}
-}
-
-// failLimit 记录流式扫描器安全上限错误并立即置为终止态
-// 入参: err 安全上限错误
+// failErr 记录流式扫描器终止错误并立即置为终止态
+// 入参: err 终止错误
 // 返回: bool 固定返回false中止事件流
-func (s *xmlStreamScanner) failLimit(err error) bool {
+func (s *xmlStreamScanner) failErr(err error) bool {
 	if s.readErr == nil {
 		s.readErr = err
 	}
@@ -712,13 +511,9 @@ func (s *xmlStreamScanner) failLimit(err error) bool {
 	return false
 }
 
-// pushNS 向流式扫描器压入命名空间作用域绑定并在超限时中止，超过线性阈值自动启用O(1)前缀索引
+// pushNS 向流式扫描器压入命名空间作用域绑定，超过线性阈值自动启用O(1)前缀索引
 // 入参: prefix 命名空间前缀, uri 命名空间URI
-// 返回: bool 是否压栈成功
-func (s *xmlStreamScanner) pushNS(prefix, uri string) bool {
-	if nsLim := s.nsStackLimit(); nsLim > 0 && len(s.nsStack) >= nsLim {
-		return s.failLimit(errXMLStreamNSStackTooDeep)
-	}
+func (s *xmlStreamScanner) pushNS(prefix, uri string) {
 	if s.nsIndex == nil && len(s.nsStack) >= xmlStreamNSLinearLimit {
 		idxMap := make(map[string]int, len(s.nsStack)+8)
 		for i := range s.nsStack {
@@ -746,7 +541,6 @@ func (s *xmlStreamScanner) pushNS(prefix, uri string) bool {
 		prev:   prev,
 	})
 	s.nsMaxDepth = s.depth
-	return true
 }
 
 // compact 平移滑动缓冲丢弃drop之前的已消费字节并同步刷新捕获缓冲
@@ -759,19 +553,8 @@ func (s *xmlStreamScanner) compact(drop int) {
 		drop = s.end
 	}
 	if s.capture != nil && drop > s.capPos {
-		capLimit := s.captureLimit()
-		addLen := drop - s.capPos
-		if capLimit > 0 && s.capture.Len() > capLimit-addLen {
-			if s.readErr == nil {
-				s.readErr = errXMLStreamElemTooLarge
-			}
-			s.eof = true
-			s.capture = nil
-			s.capPos = 0
-		} else {
-			s.capture.Write(s.buf[s.capPos:drop])
-			s.capPos = drop
-		}
+		s.capture.Write(s.buf[s.capPos:drop])
+		s.capPos = drop
 	}
 	copy(s.buf, s.buf[drop:s.end])
 	s.end -= drop
@@ -802,27 +585,13 @@ func (s *xmlStreamScanner) fillMore(keepFrom int) (int, bool) {
 		}
 	}
 	if s.end == len(s.buf) {
-		maxBuf := s.effectiveBufLimit()
-		if maxBuf > 0 && len(s.buf) >= maxBuf {
+		newCap := len(s.buf) * 2
+		if newCap <= len(s.buf) {
 			if s.readErr == nil {
-				s.readErr = errXMLStreamTokenTooLarge
+				s.readErr = fmt.Errorf("%w: xml token buffer size overflow", ErrUnsupportedFormat)
 			}
 			s.eof = true
 			return shifted, false
-		}
-		newCap := len(s.buf) * 2
-		if newCap <= len(s.buf) {
-			if maxBuf > 0 {
-				newCap = maxBuf
-			} else {
-				if s.readErr == nil {
-					s.readErr = errXMLStreamTokenTooLarge
-				}
-				s.eof = true
-				return shifted, false
-			}
-		} else if maxBuf > 0 && newCap > maxBuf {
-			newCap = maxBuf
 		}
 		grown := make([]byte, newCap)
 		copy(grown, s.buf[:s.end])
@@ -915,10 +684,10 @@ func (s *xmlStreamScanner) nextCDATAChunk() bool {
 			return true
 		}
 		if s.eof {
-			return s.failLimit(fmt.Errorf("unterminated xml cdata section: %w", io.ErrUnexpectedEOF))
+			return s.failErr(fmt.Errorf("unterminated xml cdata section: %w", io.ErrUnexpectedEOF))
 		}
 		avail := s.end - s.tokStart
-		if avail >= s.cdataChunkThreshold() {
+		if avail >= xmlStreamTextChunkSize+2 {
 			safeLimit := avail - 2
 			cut := xmlSafeUTF8Cut(s.buf[s.tokStart : s.tokStart+safeLimit])
 			if cut > 0 {
@@ -950,7 +719,7 @@ func (s *xmlStreamScanner) skipComment() {
 			return
 		}
 		if s.eof {
-			s.failLimit(fmt.Errorf("unterminated xml comment: %w", io.ErrUnexpectedEOF))
+			s.failErr(fmt.Errorf("unterminated xml comment: %w", io.ErrUnexpectedEOF))
 			return
 		}
 		if s.end-s.pos > 2 {
@@ -969,7 +738,7 @@ func (s *xmlStreamScanner) skipPI() {
 			return
 		}
 		if s.eof {
-			s.failLimit(fmt.Errorf("unterminated xml processing instruction: %w", io.ErrUnexpectedEOF))
+			s.failErr(fmt.Errorf("unterminated xml processing instruction: %w", io.ErrUnexpectedEOF))
 			return
 		}
 		if s.end-s.pos > 1 {
@@ -990,7 +759,7 @@ func (s *xmlStreamScanner) skipDeclaration() {
 			return
 		}
 		if !s.ensureAvail(1) {
-			s.failLimit(fmt.Errorf("unterminated xml declaration: %w", io.ErrUnexpectedEOF))
+			s.failErr(fmt.Errorf("unterminated xml declaration: %w", io.ErrUnexpectedEOF))
 			return
 		}
 		b := s.buf[s.pos]
@@ -1032,9 +801,6 @@ func (s *xmlStreamScanner) scanEndTag() bool {
 	if s.pos+2 < s.end {
 		if gt := bytes.IndexByte(s.buf[s.pos+2:s.end], '>'); gt >= 0 {
 			closePos := s.pos + 2 + gt
-			if maxBuf := s.tokenBufLimit(); maxBuf > 0 && closePos+1-s.tokStart > maxBuf {
-				return s.failLimit(errXMLStreamTokenTooLarge)
-			}
 			data := s.buf
 			p := s.pos + 2
 			for p < closePos && isXMLSpace(data[p]) {
@@ -1080,10 +846,7 @@ func (s *xmlStreamScanner) scanEndTag() bool {
 		scanPos -= shifted
 	}
 	if !closed {
-		return s.failLimit(fmt.Errorf("unterminated xml end tag: %w", io.ErrUnexpectedEOF))
-	}
-	if maxBuf := s.tokenBufLimit(); maxBuf > 0 && closePos+1-s.tokStart > maxBuf {
-		return s.failLimit(errXMLStreamTokenTooLarge)
+		return s.failErr(fmt.Errorf("unterminated xml end tag: %w", io.ErrUnexpectedEOF))
 	}
 	p := s.tokStart + 2
 	for p < closePos && isXMLSpace(s.buf[p]) {
@@ -1232,9 +995,6 @@ func (s *xmlStreamScanner) scanStartTagFast() (bool, bool) {
 			}
 		}
 	}
-	if maxBuf := s.tokenBufLimit(); maxBuf > 0 && p-base > maxBuf {
-		return true, s.failLimit(errXMLStreamTokenTooLarge)
-	}
 	if s.readErr != nil && p >= end {
 		s.pos = end
 		s.kind = xmlEOF
@@ -1244,9 +1004,6 @@ func (s *xmlStreamScanner) scanStartTagFast() (bool, bool) {
 		s.attrs = s.attrScratch[:0]
 		s.inCDATA = false
 		return true, false
-	}
-	if dLim := s.depthLimit(); dLim > 0 && s.depth >= dLim {
-		return true, s.failLimit(errXMLStreamDepthTooDeep)
 	}
 	s.tokStart = base
 	s.rawName = data[nameStart:nameEnd]
@@ -1264,13 +1021,9 @@ func (s *xmlStreamScanner) scanStartTagFast() (bool, bool) {
 			an := attrs[i].name
 			if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
 				if len(an) == 5 {
-					if !s.pushNS("", decodeXMLText(attrs[i].value)) {
-						return true, false
-					}
+					s.pushNS("", decodeXMLText(attrs[i].value))
 				} else if len(an) > 6 && an[5] == ':' {
-					if !s.pushNS(string(an[6:]), decodeXMLText(attrs[i].value)) {
-						return true, false
-					}
+					s.pushNS(string(an[6:]), decodeXMLText(attrs[i].value))
 				}
 			}
 		}
@@ -1450,10 +1203,7 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 	}
 	base := s.tokStart
 	if !tagClosed {
-		return s.failLimit(fmt.Errorf("unterminated xml start tag: %w", io.ErrUnexpectedEOF))
-	}
-	if maxBuf := s.tokenBufLimit(); maxBuf > 0 && rel > maxBuf {
-		return s.failLimit(errXMLStreamTokenTooLarge)
+		return s.failErr(fmt.Errorf("unterminated xml start tag: %w", io.ErrUnexpectedEOF))
 	}
 	if s.readErr != nil && base+rel >= s.end {
 		s.pos = s.end
@@ -1466,9 +1216,6 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		return false
 	}
 	data := s.buf
-	if dLim := s.depthLimit(); dLim > 0 && s.depth >= dLim {
-		return s.failLimit(errXMLStreamDepthTooDeep)
-	}
 	s.rawName = data[base+nameStart : base+nameEnd]
 	s.local = xmlLocalNameBytes(s.rawName)
 	s.text = nil
@@ -1482,13 +1229,9 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		s.attrs = append(s.attrs, xmlAttr{name: an, value: av})
 		if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
 			if len(an) == 5 {
-				if !s.pushNS("", decodeXMLText(av)) {
-					return false
-				}
+				s.pushNS("", decodeXMLText(av))
 			} else if len(an) > 6 && an[5] == ':' {
-				if !s.pushNS(string(an[6:]), decodeXMLText(av)) {
-					return false
-				}
+				s.pushNS(string(an[6:]), decodeXMLText(av))
 			}
 		}
 	}
@@ -1564,7 +1307,7 @@ func (s *xmlStreamScanner) next() bool {
 					s.inCDATA = false
 					return len(s.text) > 0
 				}
-				if s.end-s.tokStart >= s.textChunkThreshold() {
+				if s.end-s.tokStart >= xmlStreamTextChunkSize {
 					cut := xmlSafeTextCut(s.buf[s.tokStart:s.end])
 					if cut > 0 {
 						s.pos = s.tokStart + cut
@@ -1583,7 +1326,7 @@ func (s *xmlStreamScanner) next() bool {
 			}
 		}
 		if !s.ensureAvail(2) {
-			return s.failLimit(fmt.Errorf("unterminated xml tag: %w", io.ErrUnexpectedEOF))
+			return s.failErr(fmt.Errorf("unterminated xml tag: %w", io.ErrUnexpectedEOF))
 		}
 		switch s.buf[s.pos+1] {
 		case '!':
@@ -1806,12 +1549,11 @@ func (s *xmlStreamScanner) skipElement() error {
 }
 
 // readElementBytes 零分配将当前已进入开始标签内的解码文本收集至内部复用缓冲并消耗至对应结束标签
-// 返回: []byte 复用缓冲中的解码文本切片（下次调用前有效）, error 底层流读取或超限错误
+// 返回: []byte 复用缓冲中的解码文本切片（下次调用前有效）, error 底层流读取错误
 func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
 	if s.kind != xmlStart {
 		return nil, s.readErr
 	}
-	limit := s.elemTextLimit()
 	dst := s.textScratch[:0]
 	depth := 1
 	for depth > 0 && s.next() {
@@ -1825,47 +1567,24 @@ func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
 				continue
 			}
 			if s.inCDATA || bytes.IndexByte(s.text, '&') < 0 {
-				if limit > 0 && len(dst) > limit-len(s.text) {
-					if s.readErr == nil {
-						s.readErr = errXMLStreamElemTooLarge
-					}
-					s.eof = true
-					s.textScratch = nil
-					return nil, s.readErr
-				}
 				dst = append(dst, s.text...)
 			} else {
-				dec := decodeXMLText(s.text)
-				if limit > 0 && len(dst) > limit-len(dec) {
-					if s.readErr == nil {
-						s.readErr = errXMLStreamElemTooLarge
-					}
-					s.eof = true
-					s.textScratch = nil
-					return nil, s.readErr
-				}
-				dst = append(dst, dec...)
+				dst = append(dst, decodeXMLText(s.text)...)
 			}
 		}
-	}
-	if errors.Is(s.readErr, errXMLStreamElemTooLarge) || errors.Is(s.readErr, errXMLStreamTokenTooLarge) {
-		s.textScratch = nil
-		return nil, s.readErr
 	}
 	s.textScratch = dst
 	return dst, s.readErr
 }
 
 // readElementText 流式读取当前已进入开始标签内的全部合并解码文本并消耗至对应结束标签
-// 返回: string 合并解码后的文本内容, error 底层流读取或超限错误
+// 返回: string 合并解码后的文本内容, error 底层流读取错误
 func (s *xmlStreamScanner) readElementText() (string, error) {
 	if s.kind != xmlStart {
 		return "", s.readErr
 	}
-	limit := s.elemTextLimit()
 	var first string
 	hasFirst := false
-	totalLen := 0
 	var sb strings.Builder
 	depth := 1
 	for depth > 0 && s.next() {
@@ -1879,14 +1598,6 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 			if chunk == "" {
 				continue
 			}
-			if limit > 0 && totalLen > limit-len(chunk) {
-				if s.readErr == nil {
-					s.readErr = errXMLStreamElemTooLarge
-				}
-				s.eof = true
-				return "", s.readErr
-			}
-			totalLen += len(chunk)
 			if !hasFirst {
 				first = chunk
 				hasFirst = true
@@ -1898,9 +1609,6 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 			}
 		}
 	}
-	if errors.Is(s.readErr, errXMLStreamElemTooLarge) || errors.Is(s.readErr, errXMLStreamTokenTooLarge) {
-		return "", s.readErr
-	}
 	if sb.Len() > 0 {
 		return sb.String(), s.readErr
 	}
@@ -1908,17 +1616,9 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 }
 
 // captureElementXML 捕获当前开始或自闭合标签对应的完整原始XML字节片段并消耗至该元素结束
-// 返回: []byte 完整元素原始XML字节切片, error 底层流读取或超限错误
+// 返回: []byte 完整元素原始XML字节切片, error 底层流读取错误
 func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 	if s.kind != xmlStart && s.kind != xmlSelfClose {
-		return nil, s.readErr
-	}
-	limit := s.captureLimit()
-	if limit > 0 && s.pos-s.tokStart > limit {
-		if s.readErr == nil {
-			s.readErr = errXMLStreamElemTooLarge
-		}
-		s.eof = true
 		return nil, s.readErr
 	}
 	if s.kind == xmlSelfClose {
@@ -1930,19 +1630,6 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 	s.capPos = s.pos
 	depth := 1
 	for depth > 0 && s.next() {
-		pending := s.pos - s.capPos
-		if pending < 0 {
-			pending = 0
-		}
-		if s.capture == nil || (limit > 0 && out.Len() > limit-pending) {
-			if s.readErr == nil {
-				s.readErr = errXMLStreamElemTooLarge
-			}
-			s.eof = true
-			s.capture = nil
-			s.capPos = 0
-			return nil, s.readErr
-		}
 		switch s.kind {
 		case xmlStart:
 			depth++
@@ -1950,30 +1637,11 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 			depth--
 		}
 	}
-	if s.capture == nil {
-		if s.readErr == nil {
-			s.readErr = errXMLStreamElemTooLarge
-		}
-		return nil, s.readErr
-	}
 	if s.pos > s.capPos {
-		tailLen := s.pos - s.capPos
-		if limit > 0 && out.Len() > limit-tailLen {
-			if s.readErr == nil {
-				s.readErr = errXMLStreamElemTooLarge
-			}
-			s.eof = true
-			s.capture = nil
-			s.capPos = 0
-			return nil, s.readErr
-		}
 		out.Write(s.buf[s.capPos:s.pos])
 	}
 	s.capture = nil
 	s.capPos = 0
-	if errors.Is(s.readErr, errXMLStreamElemTooLarge) || errors.Is(s.readErr, errXMLStreamTokenTooLarge) {
-		return nil, s.readErr
-	}
 	return out.Bytes(), s.readErr
 }
 
@@ -2223,28 +1891,17 @@ func (w *opcStreamWriter) AddPart(partPath, contentType string, data []byte) err
 	return err
 }
 
-// SetContainerLimits 为流式OPC写出器配置拷贝ZIP条目时生效的解压安全上限
-// 入参: limits 容器安全限额配置
-func (w *opcStreamWriter) SetContainerLimits(limits ContainerLimits) {
-	if w == nil {
-		return
-	}
-	w.hasStreamLimits = true
-	w.maxStreamPartBytes = limits.MaxStreamPartBytes
-	w.maxCopyTotalBytes = limits.MaxTotalBytes
-}
-
-// CopyZipFile 将源ZIP条目写入流式OPC写出器，满足零解压直通条件时直接调用zip.Writer.Copy原样透传压缩流，否则按受限解压流拷贝
+// CopyZipFile 将源ZIP条目写入流式OPC写出器，满足零解压直通条件时直接调用zip.Writer.Copy原样透传压缩流，否则流式拷贝
 // 入参: zf 源ZIP条目指针, partPath 目标OPC部件路径（为空时自动清洗zf.Name）, contentType 部件MIME内容类型
 // 返回: error 拷贝或写入错误
 func (w *opcStreamWriter) CopyZipFile(zf *zip.File, partPath, contentType string) error {
-	return w.copyZipFileBounded(zf, partPath, contentType, nil)
+	return w.copyZipFileFromPkg(zf, partPath, contentType, nil)
 }
 
-// copyFastEntryBounded 携带可选源容器安全限额直接从自研高速只读ZIP容器零重压直拷或受限流式拷贝单个条目
-// 入参: fz 高速只读ZIP读取器, fidx 条目下标, partPath 目标OPC部件路径, contentType 部件MIME内容类型, srcPkg 可选源OPC容器
-// 返回: error 拷贝、超限或写入错误
-func (w *opcStreamWriter) copyFastEntryBounded(fz *opcFastZipReader, fidx int, partPath, contentType string, srcPkg *opcPackage) error {
+// copyFastEntry 直接从高速只读ZIP容器零重压直拷或流式拷贝单个条目
+// 入参: fz 高速只读ZIP读取器, fidx 条目下标, partPath 目标OPC部件路径, contentType 部件MIME内容类型
+// 返回: error 拷贝或写入错误
+func (w *opcStreamWriter) copyFastEntry(fz *opcFastZipReader, fidx int, partPath, contentType string) error {
 	if w == nil {
 		return os.ErrClosed
 	}
@@ -2275,21 +1932,7 @@ func (w *opcStreamWriter) copyFastEntryBounded(fz *opcFastZipReader, fidx int, p
 	if w.written[key] {
 		return fmt.Errorf("%w: duplicate opc part %q", ErrInvalidArgument, cleaned)
 	}
-	rawSize := int64(0)
-	if srcPkg != nil {
-		rawSize = srcPkg.rawSize
-	}
-	overlapped := w.overlapDet.recordFast(key, fz, fidx, rawSize)
-	if srcPkg != nil {
-		srcKey := fz.key(fidx)
-		if srcKey == "" {
-			srcKey = key
-		}
-		if srcPkg.overlapDet.checkForReadFast(srcKey, fz, fidx, rawSize, w.copyTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
-			overlapped = true
-		}
-	}
-	if !overlapped && !w.deterministic && opcCanCopyFastEntry(fz, fidx, cleaned, w.compressionLevel) {
+	if !w.deterministic && opcCanCopyFastEntry(fz, fidx, cleaned, w.compressionLevel) {
 		w.partGen++
 		if err := fz.copyEntryRawToZip(w.zw, fidx, cleaned); err != nil {
 			w.stickyErr = err
@@ -2305,79 +1948,10 @@ func (w *opcStreamWriter) copyFastEntryBounded(fz *opcFastZipReader, fidx int, p
 		}
 		return nil
 	}
-	rawRC, err := fz.open(fidx, 0)
+	rc, err := fz.open(fidx, 0)
 	if err != nil {
 		w.stickyErr = err
 		return err
-	}
-	explicitStream := opcMaxStreamPartBytes
-	if w.hasStreamLimits {
-		explicitStream = w.maxStreamPartBytes
-	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
-		explicitStream = srcPkg.maxStreamBytes
-	}
-	e := fz.entries[fidx]
-	partLimit := resolveStreamPartLimitForFastEntry(e, rawSize, explicitStream)
-	var totalTracker *opcDecompTracker
-	var extraTracker *opcDecompTracker
-	if explicitStream >= 0 && (overlapped || e.method != zip.Store) {
-		var totalLimit int64
-		if w.hasStreamLimits {
-			if w.maxCopyTotalBytes > 0 {
-				totalLimit = w.maxCopyTotalBytes
-			} else if w.maxCopyTotalBytes == 0 {
-				totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
-			}
-		} else if srcPkg != nil && srcPkg.hasExplicitMaxTotal && srcPkg.maxTotalBytes > 0 {
-			totalLimit = srcPkg.maxTotalBytes
-		} else {
-			totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
-		}
-		if totalLimit > 0 {
-			if w.copyTracker.limit == 0 || totalLimit < w.copyTracker.limit {
-				w.copyTracker.limit = totalLimit
-			}
-			if w.copyTracker.errPrefix == "" {
-				w.copyTracker.errPrefix = "opc stream copy decompressed size"
-			}
-			totalTracker = &w.copyTracker
-		}
-		if overlapped {
-			ovLimit := resolveOverlapLimit(rawSize, totalLimit, explicitStream)
-			if ovLimit > 0 {
-				if w.overlapTracker.limit == 0 || ovLimit < w.overlapTracker.limit {
-					w.overlapTracker.limit = ovLimit
-				}
-				if w.overlapTracker.errPrefix == "" {
-					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-				}
-				extraTracker = &w.overlapTracker
-			}
-		}
-	}
-	rc := rawRC
-	if partLimit > 0 || totalTracker != nil || extraTracker != nil {
-		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, totalTracker, extraTracker)
-	}
-	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
-		ovLim := resolveOverlapLimit(rawSize, 0, explicitStream)
-		if ovLim > 0 {
-			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
-				w.overlapTracker.limit = ovLim
-			}
-			if w.overlapTracker.errPrefix == "" {
-				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-			}
-			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-			} else {
-				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-				rc = limRC
-			}
-		}
 	}
 	pw, err := w.CreatePart(cleaned, contentType)
 	if err != nil {
@@ -2400,17 +1974,17 @@ func (w *opcStreamWriter) copyFastEntryBounded(fz *opcFastZipReader, fidx int, p
 	return nil
 }
 
-// copyZipFileBounded 携带可选源容器安全限额拷贝源ZIP条目，优先复用自研高速只读ZIP零重压直拷，非重叠Store条目不计入解压放大预算
+// copyZipFileFromPkg 拷贝源ZIP条目，优先复用高速只读ZIP零重压直拷
 // 入参: zf 源ZIP条目指针, partPath 目标OPC部件路径, contentType 部件MIME内容类型, srcPkg 可选源OPC容器
-// 返回: error 拷贝、超限或写入错误
-func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType string, srcPkg *opcPackage) error {
+// 返回: error 拷贝或写入错误
+func (w *opcStreamWriter) copyZipFileFromPkg(zf *zip.File, partPath, contentType string, srcPkg *opcPackage) error {
 	if zf != nil && srcPkg != nil && srcPkg.fastZip != nil {
 		lookupKey := canonicalOPCPartKey(zf.Name)
 		if lookupKey == "" {
 			lookupKey = normalizeOPCPartName(zf.Name)
 		}
 		if fidx, ok := srcPkg.fastZip.lookup(lookupKey); ok && srcPkg.fastZip.rawName(fidx) == zf.Name {
-			return w.copyFastEntryBounded(srcPkg.fastZip, fidx, partPath, contentType, srcPkg)
+			return w.copyFastEntry(srcPkg.fastZip, fidx, partPath, contentType)
 		}
 	}
 	if w == nil {
@@ -2442,21 +2016,7 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 	if w.written[key] {
 		return fmt.Errorf("%w: duplicate opc part %q", ErrInvalidArgument, cleaned)
 	}
-	rawSize := int64(0)
-	if srcPkg != nil {
-		rawSize = srcPkg.rawSize
-	}
-	overlapped := w.overlapDet.record(key, zf, rawSize)
-	if srcPkg != nil {
-		srcKey := canonicalOPCPartKey(zf.Name)
-		if srcKey == "" {
-			srcKey = key
-		}
-		if srcPkg.overlapDet.checkForRead(srcKey, zf, rawSize, w.copyTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
-			overlapped = true
-		}
-	}
-	if !overlapped && !w.deterministic && opcCanCopyZipFile(zf, cleaned, w.compressionLevel) {
+	if !w.deterministic && opcCanCopyZipFile(zf, cleaned, w.compressionLevel) {
 		w.partGen++
 		if err := w.zw.Copy(zf); err != nil {
 			w.stickyErr = err
@@ -2472,78 +2032,10 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 		}
 		return nil
 	}
-	rawRC, err := zf.Open()
+	rc, err := zf.Open()
 	if err != nil {
 		w.stickyErr = err
 		return err
-	}
-	explicitStream := opcMaxStreamPartBytes
-	if w.hasStreamLimits {
-		explicitStream = w.maxStreamPartBytes
-	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
-		explicitStream = srcPkg.maxStreamBytes
-	}
-	partLimit := resolveStreamPartLimit(zf, rawSize, explicitStream)
-	var totalTracker *opcDecompTracker
-	var extraTracker *opcDecompTracker
-	if explicitStream >= 0 && (overlapped || zf.Method != zip.Store) {
-		var totalLimit int64
-		if w.hasStreamLimits {
-			if w.maxCopyTotalBytes > 0 {
-				totalLimit = w.maxCopyTotalBytes
-			} else if w.maxCopyTotalBytes == 0 {
-				totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
-			}
-		} else if srcPkg != nil && srcPkg.hasExplicitMaxTotal && srcPkg.maxTotalBytes > 0 {
-			totalLimit = srcPkg.maxTotalBytes
-		} else {
-			totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
-		}
-		if totalLimit > 0 {
-			if w.copyTracker.limit == 0 || totalLimit < w.copyTracker.limit {
-				w.copyTracker.limit = totalLimit
-			}
-			if w.copyTracker.errPrefix == "" {
-				w.copyTracker.errPrefix = "opc stream copy decompressed size"
-			}
-			totalTracker = &w.copyTracker
-		}
-		if overlapped {
-			ovLimit := resolveOverlapLimit(rawSize, totalLimit, explicitStream)
-			if ovLimit > 0 {
-				if w.overlapTracker.limit == 0 || ovLimit < w.overlapTracker.limit {
-					w.overlapTracker.limit = ovLimit
-				}
-				if w.overlapTracker.errPrefix == "" {
-					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-				}
-				extraTracker = &w.overlapTracker
-			}
-		}
-	}
-	rc := rawRC
-	if partLimit > 0 || totalTracker != nil || extraTracker != nil {
-		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, totalTracker, extraTracker)
-	}
-	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
-		ovLim := resolveOverlapLimit(rawSize, 0, explicitStream)
-		if ovLim > 0 {
-			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
-				w.overlapTracker.limit = ovLim
-			}
-			if w.overlapTracker.errPrefix == "" {
-				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-			}
-			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-			} else {
-				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-				rc = limRC
-			}
-		}
 	}
 	pw, err := w.CreatePart(cleaned, contentType)
 	if err != nil {
@@ -2566,88 +2058,18 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 	return nil
 }
 
-// validatePreservedXMLFastEntry 以常数内存流式校验待保真拷贝高速ZIP XML条目的MCE MustUnderstand与嵌套深度上限
-// 入参: fz 高速只读ZIP读取器, fidx 条目下标, partPath 部件路径, srcPkg 源OPC容器
-// 返回: error MCE不支持、深度超限或解压读取错误
-func (w *opcStreamWriter) validatePreservedXMLFastEntry(fz *opcFastZipReader, fidx int, partPath string, srcPkg *opcPackage) error {
+// validatePreservedXMLFastEntry 以常数内存流式校验待保真拷贝高速ZIP XML条目的MCE MustUnderstand合法性
+// 入参: fz 高速只读ZIP读取器, fidx 条目下标
+// 返回: error MCE不支持或解压读取错误
+func (w *opcStreamWriter) validatePreservedXMLFastEntry(fz *opcFastZipReader, fidx int) error {
 	if fz == nil || fidx < 0 || fidx >= len(fz.entries) {
 		return nil
 	}
-	rawSize := int64(0)
-	maxDepth := 0
-	if srcPkg != nil {
-		rawSize = srcPkg.rawSize
-		maxDepth = srcPkg.maxDepth
-	}
-	explicitStream := opcMaxStreamPartBytes
-	if w.hasStreamLimits {
-		explicitStream = w.maxStreamPartBytes
-	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
-		explicitStream = srcPkg.maxStreamBytes
-	}
-	partLimit := resolveStreamPartLimitForFastEntry(fz.entries[fidx], rawSize, explicitStream)
-	key := normalizeOPCPartName(partPath)
-	var ovTracker *opcDecompTracker
-	overlapped := false
-	if srcPkg != nil {
-		srcKey := fz.key(fidx)
-		if srcKey == "" {
-			srcKey = key
-		}
-		if srcPkg.overlapDet.checkForReadFast(srcKey, fz, fidx, rawSize, srcPkg.streamTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
-			overlapped = true
-			if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
-				if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
-					w.overlapTracker.limit = ovLim
-				}
-				if w.overlapTracker.errPrefix == "" {
-					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-				}
-				ovTracker = &w.overlapTracker
-			}
-		}
-	}
-	rawRC, err := fz.open(fidx, 0)
+	rc, err := fz.open(fidx, 0)
 	if err != nil {
 		return err
 	}
-	rc := rawRC
-	if partLimit > 0 || ovTracker != nil {
-		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, nil, ovTracker)
-	}
-	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
-		if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
-			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
-				w.overlapTracker.limit = ovLim
-			}
-			if w.overlapTracker.errPrefix == "" {
-				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-			}
-			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-			} else {
-				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-				rc = limRC
-			}
-		}
-	}
-	var mceOpts []mceOption
-	if maxDepth != 0 {
-		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
-	}
-	var rawPart int64
-	if srcPkg != nil {
-		rawPart = srcPkg.rawMaxPartBytes
-	}
-	if effBufLim := resolveStreamXMLBufferLimit(rawPart, explicitStream); effBufLim < 0 {
-		mceOpts = append(mceOpts, mceWithMaxTokenBuf(-1))
-	} else if effBufLim > 0 {
-		mceOpts = append(mceOpts, mceWithMaxTokenBuf(effBufLim))
-	}
-	mr := newMCEXMLReader(rc, mceOpts...)
+	mr := newMCEXMLReader(rc)
 	_, copyErr := io.Copy(io.Discard, mr)
 	closeErr := rc.Close()
 	if copyErr != nil {
@@ -2656,88 +2078,18 @@ func (w *opcStreamWriter) validatePreservedXMLFastEntry(fz *opcFastZipReader, fi
 	return closeErr
 }
 
-// validatePreservedXMLZipFile 以常数内存流式校验待保真拷贝XML ZIP条目的MCE MustUnderstand与嵌套深度上限
-// 入参: zf 源ZIP条目指针, partPath 部件路径, srcPkg 源OPC容器
-// 返回: error MCE不支持、深度超限或解压读取错误
-func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File, partPath string, srcPkg *opcPackage) error {
+// validatePreservedXMLZipFile 以常数内存流式校验待保真拷贝XML ZIP条目的MCE MustUnderstand合法性
+// 入参: zf 源ZIP条目指针
+// 返回: error MCE不支持或解压读取错误
+func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File) error {
 	if zf == nil {
 		return nil
 	}
-	rawSize := int64(0)
-	maxDepth := 0
-	if srcPkg != nil {
-		rawSize = srcPkg.rawSize
-		maxDepth = srcPkg.maxDepth
-	}
-	explicitStream := opcMaxStreamPartBytes
-	if w.hasStreamLimits {
-		explicitStream = w.maxStreamPartBytes
-	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
-		explicitStream = srcPkg.maxStreamBytes
-	}
-	partLimit := resolveStreamPartLimit(zf, rawSize, explicitStream)
-	key := normalizeOPCPartName(partPath)
-	var ovTracker *opcDecompTracker
-	overlapped := false
-	if srcPkg != nil {
-		srcKey := canonicalOPCPartKey(zf.Name)
-		if srcKey == "" {
-			srcKey = key
-		}
-		if srcPkg.overlapDet.checkForRead(srcKey, zf, rawSize, srcPkg.streamTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
-			overlapped = true
-			if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
-				if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
-					w.overlapTracker.limit = ovLim
-				}
-				if w.overlapTracker.errPrefix == "" {
-					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-				}
-				ovTracker = &w.overlapTracker
-			}
-		}
-	}
-	rawRC, err := zf.Open()
+	rc, err := zf.Open()
 	if err != nil {
 		return err
 	}
-	rc := rawRC
-	if partLimit > 0 || ovTracker != nil {
-		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, nil, ovTracker)
-	}
-	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
-		if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
-			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
-				w.overlapTracker.limit = ovLim
-			}
-			if w.overlapTracker.errPrefix == "" {
-				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
-			}
-			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-			} else {
-				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
-				limRC.lazyOverlapDet = &srcPkg.overlapDet
-				limRC.lazyOverlapTracker = &w.overlapTracker
-				rc = limRC
-			}
-		}
-	}
-	var mceOpts []mceOption
-	if maxDepth != 0 {
-		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
-	}
-	var rawPart int64
-	if srcPkg != nil {
-		rawPart = srcPkg.rawMaxPartBytes
-	}
-	if effBufLim := resolveStreamXMLBufferLimit(rawPart, explicitStream); effBufLim < 0 {
-		mceOpts = append(mceOpts, mceWithMaxTokenBuf(-1))
-	} else if effBufLim > 0 {
-		mceOpts = append(mceOpts, mceWithMaxTokenBuf(effBufLim))
-	}
-	mr := newMCEXMLReader(rc, mceOpts...)
+	mr := newMCEXMLReader(rc)
 	_, copyErr := io.Copy(io.Discard, mr)
 	closeErr := rc.Close()
 	if copyErr != nil {
@@ -2851,7 +2203,7 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 				return rerr
 			}
 			if rerr == nil && len(raw) > 0 {
-				existing, perr := parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+				existing, perr := parseCustomPropsXMLStrict(raw)
 				if perr != nil {
 					w.stickyErr = perr
 					return perr
@@ -2874,12 +2226,12 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 		if srcPkg.fastZip != nil {
 			if fidx, fok := srcPkg.fastZip.lookup(norm); fok {
 				if isXMLPart {
-					if merr := w.validatePreservedXMLFastEntry(srcPkg.fastZip, fidx, part, srcPkg); merr != nil {
+					if merr := w.validatePreservedXMLFastEntry(srcPkg.fastZip, fidx); merr != nil {
 						w.stickyErr = merr
 						return merr
 					}
 				}
-				if err := w.copyFastEntryBounded(srcPkg.fastZip, fidx, part, ct, srcPkg); err != nil {
+				if err := w.copyFastEntry(srcPkg.fastZip, fidx, part, ct); err != nil {
 					return err
 				}
 				if err := w.mergePreservedPartRels(srcPkg, part, nil); err != nil {
@@ -2890,12 +2242,12 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 		}
 		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
 			if isXMLPart {
-				if merr := w.validatePreservedXMLZipFile(zf, part, srcPkg); merr != nil {
+				if merr := w.validatePreservedXMLZipFile(zf); merr != nil {
 					w.stickyErr = merr
 					return merr
 				}
 			}
-			if err := w.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
+			if err := w.copyZipFileFromPkg(zf, part, ct, srcPkg); err != nil {
 				return err
 			}
 		} else {
@@ -2904,11 +2256,7 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 				return err
 			}
 			if isXMLPart {
-				var mceOpts []mceOption
-				if srcPkg.maxDepth != 0 {
-					mceOpts = append(mceOpts, mceWithMaxDepth(srcPkg.maxDepth))
-				}
-				if _, merr := preprocessMCEXML(data, mceOpts...); merr != nil {
+				if _, merr := preprocessMCEXML(data); merr != nil {
 					w.stickyErr = merr
 					return merr
 				}
@@ -3690,17 +3038,10 @@ func (c *streamCountingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Write 向受控内存缓冲写入字节并在超出安全上限时返回ErrLimitExceeded
+// Write 向内存缓冲写入字节并按阈值发出内存告警
 // 入参: p 待写入字节切片
-// 返回: int 实际写入字节数, error 内存超限错误
-func (b *limitedMemBuffer) Write(p []byte) (int, error) {
-	if b.limit > 0 && int64(b.buf.Len())+int64(len(p)) > b.limit {
-		label := b.warnLabel
-		if label == "" {
-			label = "in-memory buffer"
-		}
-		return 0, fmt.Errorf("%w: %s exceeds limit %d", ErrLimitExceeded, label, b.limit)
-	}
+// 返回: int 实际写入字节数, error 写入错误
+func (b *warnMemBuffer) Write(p []byte) (int, error) {
 	n, err := b.buf.Write(p)
 	if b.nextWarn > 0 && int64(b.buf.Len()) >= b.nextWarn {
 		label := b.warnLabel
@@ -3769,8 +3110,6 @@ func (s *ooxmlStreamSink) adoptDeferredPostProcess(cfg writeConfig) {
 	s.cfg.deterministicModTime = cfg.deterministicModTime
 	s.cfg.tempDir = cfg.tempDir
 	s.cfg.disableTempFiles = cfg.disableTempFiles
-	s.cfg.maxMemoryBytes = cfg.maxMemoryBytes
-	s.maxMemBytes = resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
 	s.cfg.extraParts = cfg.extraParts
 	s.cfg.extraRels = cfg.extraRels
 	s.cfg.extraContentTypes = cfg.extraContentTypes
@@ -3839,9 +3178,9 @@ func (s *ooxmlStreamSink) markInlineExtraAppliedFull(strictDone, deterministicDo
 	}
 }
 
-// Write 将OOXML明文流写入目标输出流或加密临时缓存文件，并在无盘内存缓冲越过上限或告警阈值时执行保护与诊断提示
+// Write 将OOXML明文流写入目标输出流或加密临时缓存文件，并在无盘内存缓冲越过告警阈值时发出诊断提示
 // 入参: p 待写入明文字节切片
-// 返回: int 实际写入字节数, error 写入、超限或关闭错误
+// 返回: int 实际写入字节数, error 写入或关闭错误
 func (s *ooxmlStreamSink) Write(p []byte) (int, error) {
 	if s == nil || s.aborted || s.finished {
 		return 0, os.ErrClosed
@@ -3851,11 +3190,6 @@ func (s *ooxmlStreamSink) Write(p []byte) (int, error) {
 	}
 	if s.plainCW == nil {
 		return 0, os.ErrClosed
-	}
-	if s.memBuf != nil && s.maxMemBytes > 0 && s.plainCW.n+int64(len(p)) > s.maxMemBytes {
-		err := fmt.Errorf("%w: in-memory stream buffer exceeds limit %d", ErrLimitExceeded, s.maxMemBytes)
-		s.finishErr = err
-		return 0, err
 	}
 	n, err := s.plainCW.Write(p)
 	if s.memBuf != nil && s.nextMemWarn > 0 && s.plainCW.n >= s.nextMemWarn {
@@ -3941,14 +3275,6 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		s.finishErr = os.ErrClosed
 		return s.outCW.n, s.finishErr
 	}
-	postLimits := ContainerLimits{
-		MaxEntries:         -1,
-		MaxPartBytes:       -1,
-		MaxTotalBytes:      -1,
-		MaxStreamPartBytes: -1,
-		MaxRelsBytes:       -1,
-		MaxDepth:           -1,
-	}
 	detMod := s.cfg.effectiveDeterministicModTime()
 	if needsPost {
 		var srcRA io.ReaderAt
@@ -3957,7 +3283,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		} else {
 			srcRA = bytes.NewReader(curMem)
 		}
-		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithContainerLimits(postLimits), WithWarning(s.warning))
+		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithWarning(s.warning))
 		if perr != nil {
 			s.finishErr = perr
 			return s.outCW.n, perr
@@ -4016,7 +3342,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			} else {
 				emitStreamWarning(s.warning, "disklessFallback", fmt.Sprintf("temp file unavailable during post-process, falling back to memory buffer: %v", terr))
 			}
-			nextBuf := limitedMemBuffer{limit: s.maxMemBytes, warning: s.warning, nextWarn: s.nextMemWarn, warnLabel: "in-memory post-process buffer"}
+			nextBuf := warnMemBuffer{warning: s.warning, nextWarn: s.nextMemWarn, warnLabel: "in-memory post-process buffer"}
 			werr := editPkg.writePlainZipWithConfigContext(ctx, &nextBuf, level, s.cfg.deterministic, detMod)
 			_ = editPkg.Close()
 			if werr != nil {
@@ -4046,7 +3372,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			srcRA = bytes.NewReader(curMem)
 		}
 		if !s.cfg.encrypted {
-			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, s.outCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod, postLimits); serr != nil {
+			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, s.outCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod); serr != nil {
 				s.finishErr = serr
 				if ctx.Err() != nil {
 					s.Abort()
@@ -4063,7 +3389,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		if nextFile != nil && terr == nil {
 			nextPath := nextFile.Name()
 			nextCW := &streamCountingWriter{w: nextFile}
-			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, nextCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod, postLimits); serr != nil {
+			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, nextCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod); serr != nil {
 				_ = nextFile.Close()
 				_ = os.Remove(nextPath)
 				s.finishErr = serr
@@ -4082,8 +3408,8 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			} else {
 				emitStreamWarning(s.warning, "disklessFallback", fmt.Sprintf("temp file unavailable during signing, falling back to memory buffer: %v", terr))
 			}
-			nextBuf := limitedMemBuffer{limit: s.maxMemBytes, warning: s.warning, nextWarn: s.nextMemWarn, warnLabel: "in-memory signing buffer"}
-			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, &nextBuf, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod, postLimits); serr != nil {
+			nextBuf := warnMemBuffer{warning: s.warning, nextWarn: s.nextMemWarn, warnLabel: "in-memory signing buffer"}
+			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, &nextBuf, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod); serr != nil {
 				clear(nextBuf.buf.Bytes())
 				s.finishErr = serr
 				if ctx.Err() != nil {
@@ -4100,7 +3426,6 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 	ecfg := cryptoStreamConfig{
 		tempDir:          s.cfg.tempDir,
 		disableTempFiles: s.cfg.disableTempFiles,
-		maxMemBytes:      s.maxMemBytes,
 		warning:          s.warning,
 	}
 	if curFile != nil {

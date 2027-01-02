@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"path"
 	"sort"
 	"strconv"
@@ -51,9 +52,7 @@ const (
 	docxFootnoteFontSize       = 9.0
 	docxNSSVGBlip              = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
 	docxSVGExtURI              = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
-	docxMaxChicagoRepeat       = 64
-	docxMaxTabLeaderCount      = 4096
-	docxMaxFormulaDepSteps     = 65536
+	docxTabLeaderDashThreshold = 4096
 )
 
 // 天干地支、中文大写数字、全角数字与Word边框线型权重映射表
@@ -211,22 +210,12 @@ func docxMCSupports(prefix, uri string) bool {
 	return false
 }
 
-// docxScanAlternateContent 按ECMA-376 Part 3 MCE规范单遍协商<mc:AlternateContent>并限制嵌套深度以防指数退化与栈溢出
+// docxScanAlternateContent 按ECMA-376 Part 3 MCE规范单遍协商<mc:AlternateContent>
 // 入参: sc XML扫描器, onBranch 分支处理回调
 // 返回: bool 是否成功产出有效内容
 func docxScanAlternateContent(sc *xmlScanner, onBranch func(branchSc *xmlScanner) bool) bool {
 	if sc == nil || sc.kind != xmlStart {
 		return false
-	}
-	if sc.maxDepth >= 0 {
-		limit := sc.maxDepth
-		if limit == 0 {
-			limit = docxMaxParseDepth
-		}
-		if sc.depth > limit {
-			sc.skipElement()
-			return false
-		}
 	}
 	produced := false
 	sc.scanAlternateContent(docxMCSupports, func(bSc *xmlScanner) {
@@ -481,9 +470,6 @@ func docxFormatChicago(n int) string {
 	}
 	sym := docxChicagoSymbols[(n-1)%len(docxChicagoSymbols)]
 	rep := (n-1)/len(docxChicagoSymbols) + 1
-	if rep > docxMaxChicagoRepeat {
-		rep = docxMaxChicagoRepeat
-	}
 	return strings.Repeat(sym, rep)
 }
 
@@ -752,6 +738,10 @@ func docxParseBorderExt(sc *xmlScanner, theme *themeData) docxBorderSpec {
 		compound = "thickThin"
 		effW = math.Max(szPt*1.8, 1.6)
 	}
+	var stExtra *SceneStrokeExtra
+	if len(dash) > 0 || compound != "" {
+		stExtra = &SceneStrokeExtra{Dash: dash, Compound: compound}
+	}
 	return docxBorderSpec{
 		set:     true,
 		shadow:  shadow,
@@ -766,8 +756,7 @@ func docxParseBorderExt(sc *xmlScanner, theme *themeData) docxBorderSpec {
 			Cap:        gfxgo.CapButt,
 			Join:       gfxgo.JoinMiter,
 			MiterLimit: 4.0,
-			Dash:       dash,
-			Compound:   compound,
+			Extra:      stExtra,
 		},
 	}
 }
@@ -1066,7 +1055,11 @@ func docxEmitBorderElements(x0, y0, x1, y1 float64, st *SceneStroke, style strin
 		amp := math.Max(st.Width*1.1, 1.0)
 		step := math.Max(st.Width*3.0, 3.0)
 		wStroke := *st
-		wStroke.Compound = ""
+		if wStroke.Extra != nil && wStroke.Extra.Compound != "" {
+			ex := *wStroke.Extra
+			ex.Compound = ""
+			wStroke.Extra = &ex
+		}
 		p1 := docxWaveLinePath(x0, y0, x1, y1, amp, step)
 		out := []SceneElement{{
 			Kind: SceneElementPath,
@@ -2188,7 +2181,7 @@ func docxEvalIfFieldRecursive(rawIf string, resolveSub func(instr string) (strin
 // 入参: ctx 取消上下文，nil采用Background, rawIf 完整IF域指令文本, resolveSub 可选子域求值回调函数, depth 当前递归深度
 // 返回: string 命中分支求值结果, bool 是否求值成功
 func docxEvalIfFieldRecursiveContext(ctx context.Context, rawIf string, resolveSub func(instr string) (string, bool), depth int) (string, bool) {
-	if depth > 16 || (ctx != nil && ctx.Err() != nil) {
+	if ctx != nil && ctx.Err() != nil {
 		return "", false
 	}
 	s := strings.TrimSpace(rawIf)
@@ -3397,13 +3390,10 @@ func docxEQExtractColsOption(opts string) int {
 	return 1
 }
 
-// docxEQPlainTextDepth 带嵌套深度限制将EQ排版域指令转换为可读纯文本表示
-// 入参: rawInstr EQ域指令全文, depth 当前递归深度
+// docxEQPlainTextDepth 将EQ排版域指令转换为可读纯文本表示
+// 入参: rawInstr EQ域指令全文, depth 当前递归层级
 // 返回: string 纯文本表示
 func docxEQPlainTextDepth(rawInstr string, depth int) string {
-	if depth >= docxMaxEQDepth {
-		return strings.TrimSpace(rawInstr)
-	}
 	cmd, opts, args, ok := docxParseEQFirstOp(rawInstr)
 	if !ok {
 		s := strings.TrimSpace(rawInstr)
@@ -3985,7 +3975,6 @@ func docxCollectTableRangeVals(grid [][]string, curR, curC int, arg string) []fl
 // 入参: expr 算术表达式字符串
 // 返回: float64 计算结果, bool 是否求值成功
 func docxEvalSimpleArith(expr string) (float64, bool) {
-	const maxArithDepth = 128
 	s := strings.ReplaceAll(strings.TrimSpace(expr), " ", "")
 	if s == "" {
 		return 0, false
@@ -3995,7 +3984,7 @@ func docxEvalSimpleArith(expr string) (float64, bool) {
 	var parseTerm func(depth int) (float64, bool)
 	var parseFactor func(depth int) (float64, bool)
 	parseFactor = func(depth int) (float64, bool) {
-		if depth > maxArithDepth || pos >= len(s) {
+		if pos >= len(s) {
 			return 0, false
 		}
 		if s[pos] == '+' {
@@ -4030,9 +4019,6 @@ func docxEvalSimpleArith(expr string) (float64, bool) {
 		return v, true
 	}
 	parseTerm = func(depth int) (float64, bool) {
-		if depth > maxArithDepth {
-			return 0, false
-		}
 		v, ok := parseFactor(depth + 1)
 		if !ok {
 			return 0, false
@@ -4056,9 +4042,6 @@ func docxEvalSimpleArith(expr string) (float64, bool) {
 		return v, true
 	}
 	parseExpr = func(depth int) (float64, bool) {
-		if depth > maxArithDepth {
-			return 0, false
-		}
 		v, ok := parseTerm(depth + 1)
 		if !ok {
 			return 0, false
@@ -4354,13 +4337,10 @@ func docxEvalTableFormulaExprWithGrids(expr string, grid [][]string, curR, curC 
 	return docxEvalTableFormulaExprWithGridsDepth(expr, grid, curR, curC, vars, bmGrids, 0)
 }
 
-// docxEvalTableFormulaExprWithGridsDepth 带递归深度上限求值支持单元格范围、书签变量与函数调用的Word公式表达式
-// 入参: expr 公式主体表达式, grid 当前表格文本二维网格, curR 当前单元格0基行索引, curC 当前单元格0基列索引, vars 书签与SET变量数值表, bmGrids 书签关联外部表格网格表, depth 当前递归深度
+// docxEvalTableFormulaExprWithGridsDepth 递归求值支持单元格范围、书签变量与函数调用的Word公式表达式
+// 入参: expr 公式主体表达式, grid 当前表格文本二维网格, curR 当前单元格0基行索引, curC 当前单元格0基列索引, vars 书签与SET变量数值表, bmGrids 书签关联外部表格网格表, depth 当前递归层级
 // 返回: float64 数值结果, bool 是否求值成功
 func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, curC int, vars map[string]float64, bmGrids map[string][][]string, depth int) (float64, bool) {
-	if depth >= docxMaxFormulaDepth {
-		return 0, false
-	}
 	s := strings.TrimSpace(expr)
 	if strings.HasPrefix(s, "=") {
 		s = strings.TrimSpace(s[1:])
@@ -4420,9 +4400,6 @@ func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, 
 	var parseUnary func() (float64, bool)
 	var parsePrimary func() (float64, bool)
 	evalFunc := func(name string, rawArgs []string) (float64, bool) {
-		if exprDepth >= docxMaxFormulaDepth {
-			return 0, false
-		}
 		collectArgs := func() ([]float64, bool) {
 			var vals []float64
 			for _, ra := range rawArgs {
@@ -4656,9 +4633,6 @@ func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, 
 			return 0, false
 		}
 		if s[pos] == '(' {
-			if exprDepth >= docxMaxFormulaDepth {
-				return 0, false
-			}
 			exprDepth++
 			pos++
 			v, ok := parseCompare()
@@ -4777,9 +4751,6 @@ func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, 
 	parseUnary = func() (float64, bool) {
 		skipWS()
 		if pos < len(s) && (s[pos] == '+' || s[pos] == '-') {
-			if exprDepth >= docxMaxFormulaDepth {
-				return 0, false
-			}
 			neg := s[pos] == '-'
 			pos++
 			exprDepth++
@@ -4799,9 +4770,6 @@ func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, 
 		}
 		skipWS()
 		if pos < len(s) && s[pos] == '^' {
-			if exprDepth >= docxMaxFormulaDepth {
-				return 0, false
-			}
 			pos++
 			exprDepth++
 			rhs, ok2 := parsePower()
@@ -5146,18 +5114,13 @@ func docxBuildTableFormulaGridWithMode(tbl *WordTable, includeFormulaText bool) 
 	if tbl == nil || len(tbl.Rows) == 0 {
 		return nil, 0
 	}
-	colCap := docxTableColCap(tbl)
 	maxCols := 0
 	for _, row := range tbl.Rows {
-		col := docxClampGridCount(row.GridBefore, colCap)
+		col := max(row.GridBefore, 0)
 		for _, cell := range row.Cells {
-			span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
-			if col >= colCap {
-				col = colCap
-				break
-			}
-			if span > colCap-col {
-				span = colCap - col
+			span := max(cell.ColSpan, 1)
+			if col > math.MaxInt-span {
+				return nil, 0
 			}
 			col += span
 		}
@@ -5165,18 +5128,21 @@ func docxBuildTableFormulaGridWithMode(tbl *WordTable, includeFormulaText bool) 
 			maxCols = col
 		}
 	}
-	if maxCols <= 0 || int64(len(tbl.Rows))*int64(maxCols) > docxMaxFormulaGridCells {
+	if maxCols <= 0 {
+		return nil, 0
+	}
+	if hi, total := bits.Mul64(uint64(len(tbl.Rows)), uint64(maxCols)); hi != 0 || total > uint64(math.MaxInt) {
 		return nil, 0
 	}
 	grid := make([][]string, len(tbl.Rows))
 	for ri, row := range tbl.Rows {
 		grid[ri] = make([]string, maxCols)
-		col := docxClampGridCount(row.GridBefore, maxCols)
+		col := min(max(row.GridBefore, 0), maxCols)
 		for _, cell := range row.Cells {
 			if col >= maxCols {
 				break
 			}
-			span := max(docxClampGridCount(cell.ColSpan, maxCols-col), 1)
+			span := max(min(max(cell.ColSpan, 1), maxCols-col), 1)
 			hasF := false
 			if !includeFormulaText {
 				var runsHaveFormula func(runs []WordRun) bool
@@ -5371,7 +5337,6 @@ func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
 		return
 	}
 	grid, maxCols := docxBuildTableFormulaGrid(tbl)
-	colCap := docxTableColCap(tbl)
 	numRows := len(tbl.Rows)
 	var nodes []docxFormulaNode
 	var collectCellRuns func(bp *WordParagraph, runs []WordRun, ri, col int)
@@ -5433,17 +5398,13 @@ func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
 		}
 	}
 	for ri := range tbl.Rows {
-		col := docxClampGridCount(tbl.Rows[ri].GridBefore, colCap)
+		col := max(tbl.Rows[ri].GridBefore, 0)
 		for ci := range tbl.Rows[ri].Cells {
 			cell := &tbl.Rows[ri].Cells[ci]
-			span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
+			span := max(cell.ColSpan, 1)
 			collectCellBlocks(cell.Blocks, ri, col)
-			if col < colCap {
-				if span > colCap-col {
-					col = colCap
-				} else {
-					col += span
-				}
+			if col <= math.MaxInt-span {
+				col += span
 			}
 		}
 	}
@@ -5614,22 +5575,17 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 				}
 				tIdx := len(grids)
 				grid, maxCols := docxBuildTableFormulaGrid(blk.Table)
-				colCap := docxTableColCap(blk.Table)
 				grids = append(grids, grid)
 				tRows := len(blk.Table.Rows)
 				for ri := range blk.Table.Rows {
-					col := docxClampGridCount(blk.Table.Rows[ri].GridBefore, colCap)
+					col := max(blk.Table.Rows[ri].GridBefore, 0)
 					for ci := range blk.Table.Rows[ri].Cells {
 						cell := &blk.Table.Rows[ri].Cells[ci]
-						span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
+						span := max(cell.ColSpan, 1)
 						collectCellBMBlocks(cell.Blocks, grid)
 						collectBlocks(cell.Blocks, tIdx, ri, col, tRows, maxCols)
-						if col < colCap {
-							if span > colCap-col {
-								col = colCap
-							} else {
-								col += span
-							}
+						if col <= math.MaxInt-span {
+							col += span
 						}
 					}
 				}
@@ -6232,7 +6188,7 @@ func docxBuildTabLeaderElements(fonts *fontCatalog, leader string, x0, x1, baseY
 	if math.IsNaN(rawCount) || math.IsInf(rawCount, 0) || rawCount <= 0 {
 		return nil
 	}
-	if rawCount > float64(docxMaxTabLeaderCount) {
+	if rawCount > float64(docxTabLeaderDashThreshold) {
 		ly := baseY - fontSize*0.08
 		strokeW := math.Max(fontSize*0.09, 0.6)
 		dashOn := math.Max(chW*0.45, strokeW)
@@ -6250,7 +6206,7 @@ func docxBuildTabLeaderElements(fonts *fontCatalog, leader string, x0, x1, baseY
 			Kind: SceneElementPath,
 			Path: &ScenePath{
 				Path:    docxLinePath(gridStart, ly, endLimit, ly),
-				Stroke:  &SceneStroke{Paint: SolidScenePaint(color), Width: strokeW, Cap: capStyle, Join: gfxgo.JoinMiter, Dash: []float64{dashOn, dashOff}},
+				Stroke:  &SceneStroke{Paint: SolidScenePaint(color), Width: strokeW, Cap: capStyle, Join: gfxgo.JoinMiter, Extra: &SceneStrokeExtra{Dash: []float64{dashOn, dashOff}}},
 				Matrix:  gfxgo.Identity(),
 				Opacity: 1,
 			},
@@ -6918,40 +6874,26 @@ func docxParseSignatureLineAttrs(sc *xmlScanner) *WordSignatureLine {
 	return sl
 }
 
-// docxExpandAltChunkDataWithOptions 携带显式深度上限与父容器配置展开altChunk（深度上限<=0或budget==nil表示不限，触限时通过父容器Warning发出诊断告警）
-// 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, altDepth 当前altChunk嵌套深度, parseDepth 继承的解析器递归深度, budget 剩余字节预算指针（nil表示不限）, maxAltDepth 最大altChunk嵌套深度（<=0不限）, maxParseDepth 最大解析递归深度（<=0不限）, parentPkg 父OPC容器包
+// docxExpandAltChunkData 展开altChunk外部嵌入载荷（通过seen集合防止循环自嵌套）
+// 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, seen 活跃防环指纹集合, parentPkg 父OPC容器包
 // 返回: []WordBlock 展开后的块列表
-func docxExpandAltChunkDataWithOptions(data []byte, contentType, partPath string, altDepth, parseDepth int, budget *int64, maxAltDepth, maxParseDepth int, parentPkg *opcPackage) []WordBlock {
+func docxExpandAltChunkData(data []byte, contentType, partPath string, seen map[blobHash128]bool, parentPkg *opcPackage) []WordBlock {
 	if len(data) == 0 {
 		return nil
 	}
-	if (maxAltDepth > 0 && altDepth >= maxAltDepth) || (maxParseDepth > 0 && parseDepth >= maxParseDepth) {
-		if parentPkg != nil && parentPkg.warning != nil {
-			parentPkg.warning(Diagnostic{Stage: "parse", Code: "docxAltChunkDepthLimit", Part: partPath, Message: fmt.Sprintf("altChunk nesting depth exceeded limit (%d/%d)", altDepth, parseDepth)})
-		}
+	h := hashBlob128(data)
+	if seen[h] {
 		return nil
 	}
-	if budget != nil {
-		if int64(len(data)) > *budget {
-			if parentPkg != nil && parentPkg.warning != nil {
-				parentPkg.warning(Diagnostic{Stage: "parse", Code: "docxAltChunkSizeLimit", Part: partPath, Message: fmt.Sprintf("altChunk byte size %d exceeds remaining budget %d", len(data), *budget)})
-			}
-			return nil
-		}
-		*budget -= int64(len(data))
+	if seen == nil {
+		seen = make(map[blobHash128]bool, 4)
 	}
+	seen[h] = true
+	defer delete(seen, h)
 	ctLow := strings.ToLower(strings.TrimSpace(contentType))
 	extLow := strings.ToLower(path.Ext(partPath))
 	if strings.Contains(ctLow, "wordprocessingml") || extLow == ".docx" || (len(data) >= 4 && data[0] == 'P' && data[1] == 'K' && data[2] == 0x03 && data[3] == 0x04) {
-		var subLimits ContainerLimits
-		if parentPkg != nil {
-			subLimits.MaxPartBytes = parentPkg.rawMaxPartBytes
-			subLimits.MaxDepth = parentPkg.maxDepth
-			if parentPkg.maxTotalBytes == 0 {
-				subLimits.MaxTotalBytes = -1
-			}
-		}
-		if subPkg, err := openOPCWithLimits(bytes.NewReader(data), int64(len(data)), subLimits); err == nil && subPkg != nil {
+		if subPkg, err := openOPC(bytes.NewReader(data), int64(len(data))); err == nil && subPkg != nil {
 			if parentPkg != nil {
 				subPkg.warning = parentPkg.warning
 			}
@@ -6972,9 +6914,7 @@ func docxExpandAltChunkDataWithOptions(data []byte, contentType, partPath string
 				boundBookmarks:  make(map[string]bool),
 				bookmarkTexts:   make(map[string]*strings.Builder),
 				styleNumMap:     make(map[string][2]int),
-				parseDepth:      parseDepth + 1,
-				altChunkDepth:   altDepth + 1,
-				altChunkBudget:  budget,
+				seenAltChunks:   seen,
 			}
 			if subDoc, err2 := subParser.parse(); err2 == nil && subDoc != nil {
 				var out []WordBlock
@@ -8317,14 +8257,6 @@ func (p *docxParser) parseRubyElement(sc *xmlScanner, part string, linkURI strin
 	if sc.kind != xmlStart {
 		return rb
 	}
-	if p.depthExceeded(p.parseDepth) {
-		sc.skipElement()
-		return rb
-	}
-	p.parseDepth++
-	defer func() {
-		p.parseDepth--
-	}()
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -8390,14 +8322,6 @@ func (p *docxParser) parseRubyElement(sc *xmlScanner, part string, linkURI strin
 // 入参: sc 指向rt或rubyBase元素的XML扫描器, part 所属OPC部件路径, linkURI 外层继承的超链接地址
 // 返回: []docxRawChild 原始内联原子切片
 func (p *docxParser) parseRubyRuns(sc *xmlScanner, part, linkURI string) []docxRawChild {
-	if p.depthExceeded(p.parseDepth) {
-		sc.skipElement()
-		return nil
-	}
-	p.parseDepth++
-	defer func() {
-		p.parseDepth--
-	}()
 	var out []docxRawChild
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -8479,18 +8403,7 @@ func (p *docxParser) parseAltChunkElement(sc *xmlScanner, part string) *WordAltC
 			ac.ContentType = p.pkg.contentType(target)
 			if data, err := p.pkg.readPart(target); err == nil && len(data) > 0 {
 				ac.Data = bytes.Clone(data)
-				subBudget := resolveOPCPartSubLimit(p.pkg, docxMaxAltChunkBytes)
-				var useBudget *int64
-				if subBudget > 0 {
-					if p.altChunkBudget == nil {
-						b := subBudget
-						p.altChunkBudget = &b
-					}
-					useBudget = p.altChunkBudget
-				}
-				maxAltDepth := resolveOPCDepthLimit(p.pkg, docxMaxAltChunkDepth)
-				maxParseDepth := resolveOPCDepthLimit(p.pkg, docxMaxParseDepth)
-				ac.Blocks = docxExpandAltChunkDataWithOptions(data, ac.ContentType, target, p.altChunkDepth, p.parseDepth, useBudget, maxAltDepth, maxParseDepth, p.pkg)
+				ac.Blocks = docxExpandAltChunkData(data, ac.ContentType, target, p.seenAltChunks, p.pkg)
 			}
 		}
 	}
@@ -9263,14 +9176,6 @@ func (p *docxParser) parseDMLPic(sc *xmlScanner, part string, w, h float64) *Wor
 // 入参: sc 指向wsp或cxnSp元素的XML扫描器, part 所属OPC部件路径, w 外部声明宽度，单位pt, h 外部声明高度，单位pt, isCxn 是否为连接线形状
 // 返回: *WordShape 解析后的矢量形状对象
 func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, isCxn bool) *WordShape {
-	if p.depthExceeded(p.parseDepth) {
-		sc.skipElement()
-		return nil
-	}
-	p.parseDepth++
-	defer func() {
-		p.parseDepth--
-	}()
 	var spPr dmlShapeProps
 	var styleRef docxDMLStyleRef
 	bodyPr := docxDMLBodyPr{
@@ -9483,14 +9388,6 @@ func (p *docxParser) parseTxbxElement(sc *xmlScanner, part string) []WordBlock {
 // 入参: sc 指向wgp元素的XML扫描器, part 所属OPC部件路径, w 外部声明宽度，单位pt, h 外部声明高度，单位pt
 // 返回: *WordShape 解析后的组合形状对象
 func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *WordShape {
-	if p.depthExceeded(p.parseDepth) {
-		sc.skipElement()
-		return nil
-	}
-	p.parseDepth++
-	defer func() {
-		p.parseDepth--
-	}()
 	grp := &WordShape{
 		PresetGeometry: "rect",
 		Width:          w,
@@ -9569,14 +9466,6 @@ func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *W
 // 入参: sc 指向wpc元素的XML扫描器, part 所属OPC部件路径, w 画布宽度，单位pt, h 画布高度，单位pt
 // 返回: *WordShape 解析后的画布形状对象
 func (p *docxParser) parseWPCCanvas(sc *xmlScanner, part string, w, h float64) *WordShape {
-	if p.depthExceeded(p.parseDepth) {
-		sc.skipElement()
-		return nil
-	}
-	p.parseDepth++
-	defer func() {
-		p.parseDepth--
-	}()
 	cnv := &WordShape{
 		PresetGeometry: "rect",
 		Width:          w,
@@ -12936,7 +12825,7 @@ func (e *docxLayoutEngine) renderEndnotesSection(ctx context.Context) {
 	e.renderEndnoteListWithContinuations(ctx, e.curPage.sec, e.usedEndnotes)
 }
 
-// resolveDynamicTextTokenAtDepth 带递归深度上限与防环集合求值动态域令牌并单遍推进游标
+// resolveDynamicTextTokenAtDepth 携带防环集合求值动态域令牌并单遍推进游标
 // 入参: text 待替换文本, pb 所属页面构建器, pageNum 绝对页码（1基）, totalPages 全文档总页数, secPages 当前节总页数, fieldFmt 域格式开关, refY 当前引用纵坐标pt, depth 当前递归深度, seen 活跃防环键集合
 // 返回: string 求值后的文本, bool 是否发生替换
 func (e *docxLayoutEngine) resolveDynamicTextTokenAtDepth(text string, pb *docxPageBuilder, pageNum, totalPages, secPages int, fieldFmt string, refY float64, depth int, seen map[string]bool) (string, bool) {
@@ -12954,8 +12843,7 @@ func (e *docxLayoutEngine) resolveDynamicTextTokenWithGridAtDepth(text string, p
 // 入参: text 待替换文本, pb 所属页面构建器, pageNum 绝对页码（1基）, totalPages 全文档总页数, secPages 当前节总页数, fieldFmt 域\*格式开关, numPic 域\#数字图片开关, refY 引用纵坐标pt, depth 当前递归深度, seen 活跃防环键集合, tblCtx 可选表格网格上下文
 // 返回: string 替换后文本, bool 是否发生替换
 func (e *docxLayoutEngine) resolveDynamicTextTokenWithNumPicAtDepth(text string, pb *docxPageBuilder, pageNum, totalPages, secPages int, fieldFmt, numPic string, refY float64, depth int, seen map[string]bool, tblCtx *docxFormulaGridCtx) (string, bool) {
-	const maxDynamicFieldDepth = 16
-	if depth >= maxDynamicFieldDepth || !strings.ContainsRune(text, '{') {
+	if !strings.ContainsRune(text, '{') {
 		return text, false
 	}
 	if seen == nil {
@@ -13663,14 +13551,18 @@ func (e *docxLayoutEngine) currentTime() time.Time {
 // 入参: text 原始显示文本, instr 域指令文本, pb 所属页面构建器, pageNum 绝对页码（1基）, totalPages 全文档总页数, secPages 当前节总页数, fieldFmt 域格式开关, refY 当前引用纵坐标pt, depth 当前递归深度, seen 活跃防环键集合, tblCtx 可选表格网格上下文, dirty 是否强制更新缓存
 // 返回: string 求值后的文本, bool 是否发生替换
 func (e *docxLayoutEngine) resolveFieldInstrDynamic(text, instr string, pb *docxPageBuilder, pageNum, totalPages, secPages int, fieldFmt string, refY float64, depth int, seen map[string]bool, tblCtx *docxFormulaGridCtx, dirty bool) (string, bool) {
-	const maxDynamicFieldDepth = 16
-	if depth >= maxDynamicFieldDepth {
-		return text, false
-	}
 	if seen == nil {
 		seen = make(map[string]bool)
 	}
 	norm := docxNormalizeDynamicFieldExpr(strings.TrimSpace(instr))
+	if norm != "" {
+		instrKey := "instr:" + norm
+		if seen[instrKey] {
+			return text, false
+		}
+		seen[instrKey] = true
+		defer delete(seen, instrKey)
+	}
 	var fp docxFieldParsed
 	numPic := ""
 	fmtSw := fieldFmt
@@ -14121,7 +14013,7 @@ func (e *docxLayoutEngine) resolvePageFieldsAndLinks(pb *docxPageBuilder, pageNu
 					}
 					if prev, exists := e.resolvedDynFieldTexts[rec.dynKey]; !exists || prev != newText {
 						e.resolvedDynFieldTexts[rec.dynKey] = newText
-						if e.hasDynamicPageRef && math.Abs(rebuilt.Width-oldW) > 0.5 && e.convergePass+1 < docxMaxConvergeRounds {
+						if e.hasDynamicPageRef && math.Abs(rebuilt.Width-oldW) > 0.5 && e.convergePass+1 < docxMaxConvergeRounds && !rec.isLastLine {
 							e.needConverge = true
 						}
 					}
@@ -14660,7 +14552,7 @@ func (e *docxLayoutEngine) renderCommentBalloonsForPage(pb *docxPageBuilder) flo
 	visiting := make(map[int]bool)
 	var collectThread func(c WordComment, depth int, anchor *gfxgo.Point, groupY float64)
 	collectThread = func(c WordComment, depth int, anchor *gfxgo.Point, groupY float64) {
-		if rendered[c.ID] || visiting[c.ID] || depth > 64 {
+		if rendered[c.ID] || visiting[c.ID] {
 			return
 		}
 		visiting[c.ID] = true
@@ -14849,7 +14741,7 @@ func (e *docxLayoutEngine) renderCommentBalloonsForPage(pb *docxPageBuilder) flo
 				Kind: SceneElementPath,
 				Path: &ScenePath{
 					Path:    lp.Build(),
-					Stroke:  &SceneStroke{Paint: SolidScenePaint(c.ac), Width: 0.6, Dash: []float64{2.5, 2.0}, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter},
+					Stroke:  &SceneStroke{Paint: SolidScenePaint(c.ac), Width: 0.6, Extra: &SceneStrokeExtra{Dash: []float64{2.5, 2.0}}, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter},
 					Matrix:  gfxgo.Identity(),
 					Opacity: 0.85,
 				},

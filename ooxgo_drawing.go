@@ -2610,8 +2610,8 @@ func dmlExtractPaintBaseColor(p ScenePaint) gfxgo.Color {
 			return p.Color
 		}
 	case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient, ScenePaintSweep:
-		if len(p.Stops) > 0 {
-			return p.Stops[0].Color
+		if p.Extra != nil && len(p.Extra.Stops) > 0 {
+			return p.Extra.Stops[0].Color
 		}
 	}
 	return gfxgo.Color{R: 0.45, G: 0.55, B: 0.72, A: 1}
@@ -8052,10 +8052,11 @@ func dmlRemapPaintToRect(p *ScenePaint, rect gfxgo.Rect) *ScenePaint {
 		return nil
 	}
 	cp := cloneScenePaint(*p)
-	if rect.Width() <= 1e-6 || rect.Height() <= 1e-6 {
+	if rect.Width() <= 1e-6 || rect.Height() <= 1e-6 || cp.Extra == nil {
 		return &cp
 	}
-	oldB := cp.Bounds
+	pe := cp.Extra
+	oldB := pe.Bounds
 	oldW := oldB.Width()
 	oldH := oldB.Height()
 	hasOld := oldW > 1e-6 && oldH > 1e-6
@@ -8081,36 +8082,36 @@ func dmlRemapPaintToRect(p *ScenePaint, rect gfxgo.Rect) *ScenePaint {
 	switch cp.Kind {
 	case ScenePaintLinear:
 		if hasOld {
-			cp.Start = remapPt(cp.Start)
-			cp.End = remapPt(cp.End)
-			cp.TileRect = remapRect(cp.TileRect)
+			pe.Start = remapPt(pe.Start)
+			pe.End = remapPt(pe.End)
+			pe.TileRect = remapRect(pe.TileRect)
 		}
-		cp.Bounds = rect
+		pe.Bounds = rect
 	case ScenePaintRadial:
 		if hasOld {
-			cp.Start = remapPt(cp.Start)
-			cp.End = remapPt(cp.End)
+			pe.Start = remapPt(pe.Start)
+			pe.End = remapPt(pe.End)
 			oldDiag := math.Hypot(oldW, oldH)
 			newDiag := math.Hypot(rect.Width(), rect.Height())
 			if oldDiag > 1e-6 {
 				radScale := newDiag / oldDiag
-				cp.StartRadius *= radScale
-				cp.Radius *= radScale
+				pe.StartRadius *= radScale
+				pe.Radius *= radScale
 			}
-			cp.TileRect = remapRect(cp.TileRect)
+			pe.TileRect = remapRect(pe.TileRect)
 		}
-		cp.Bounds = rect
+		pe.Bounds = rect
 	case ScenePaintSweep:
 		if hasOld {
-			cp.Start = remapPt(cp.Start)
-			cp.TileRect = remapRect(cp.TileRect)
+			pe.Start = remapPt(pe.Start)
+			pe.TileRect = remapRect(pe.TileRect)
 		}
-		cp.Bounds = rect
+		pe.Bounds = rect
 	case ScenePaintPathGradient, ScenePaintImage:
 		if hasOld {
-			cp.TileRect = remapRect(cp.TileRect)
+			pe.TileRect = remapRect(pe.TileRect)
 		}
-		cp.Bounds = rect
+		pe.Bounds = rect
 	}
 	return &cp
 }
@@ -8530,19 +8531,22 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 						if z < 0 {
 							sp = applyGeomPartFillMode(sp, "darkenLess")
 						}
+						stDecor := &SceneStroke{
+							Paint: sp,
+							Width: w,
+							Cap:   gfxgo.CapRound,
+							Join:  gfxgo.JoinRound,
+						}
+						if len(sd.dash) > 0 {
+							stDecor.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+						}
 						ringSlices = append(ringSlices, ringSlice{
 							z: z,
 							elem: SceneElement{
 								Kind: SceneElementPath,
 								Path: &ScenePath{
-									Path: ws,
-									Stroke: &SceneStroke{
-										Paint: sp,
-										Width: w,
-										Dash:  append([]float64(nil), sd.dash...),
-										Cap:   gfxgo.CapRound,
-										Join:  gfxgo.JoinRound,
-									},
+									Path:    ws,
+									Stroke:  stDecor,
 									Matrix:  warpMat,
 									Opacity: 1,
 								},
@@ -8718,6 +8722,15 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 					if w <= 0 {
 						w = math.Max(st.FontSize*0.065, 0.5)
 					}
+					stDecor := &SceneStroke{
+						Paint: SolidScenePaint(sd.color),
+						Width: w,
+						Cap:   gfxgo.CapRound,
+						Join:  gfxgo.JoinRound,
+					}
+					if len(sd.dash) > 0 {
+						stDecor.Extra = &SceneStrokeExtra{Dash: append([]float64(nil), sd.dash...)}
+					}
 					out = append(out, SceneElement{
 						Kind:           SceneElementPath,
 						ShapeID:        el.ShapeID,
@@ -8725,14 +8738,8 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 						ObjectName:     el.ObjectName,
 						ParagraphIndex: el.ParagraphIndex,
 						Path: &ScenePath{
-							Path: ws,
-							Stroke: &SceneStroke{
-								Paint: SolidScenePaint(sd.color),
-								Width: w,
-								Dash:  append([]float64(nil), sd.dash...),
-								Cap:   gfxgo.CapRound,
-								Join:  gfxgo.JoinRound,
-							},
+							Path:    ws,
+							Stroke:  stDecor,
 							Matrix:  warpMat,
 							Opacity: 1,
 						},

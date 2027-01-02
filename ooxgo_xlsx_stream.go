@@ -35,13 +35,12 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// XLSX流式读写引擎缓冲尺寸、初始容量、防OOM列界与磁盘SST有界LRU上限常量
+// XLSX流式读写引擎缓冲尺寸、初始容量与磁盘SST有界LRU上限常量
 const (
 	xlsxStreamBufSize           = 64 * 1024
 	xlsxStreamRowInitCap        = 4096
 	xlsxStreamSSTCacheMaxItems  = 4096
 	xlsxStreamSSTCacheMaxBytes  = 4 * 1024 * 1024
-	xlsxStreamMaxSafeCol        = 65535
 	xlsxStreamSnapPartMemLimit  = 4 * 1024 * 1024
 	xlsxStreamSnapTotalMemLimit = 16 * 1024 * 1024
 )
@@ -100,7 +99,6 @@ type xlsxSheetRowsConfig struct {
 	hasImagesOpt bool
 	loadImages   bool
 	loadComments bool
-	maxDenseCols int
 }
 
 // xlsxStreamSheetConfig 保存单个流式工作表的初始化选项
@@ -219,14 +217,14 @@ type xlsxStreamPendingCellImage struct {
 	data []byte
 }
 
-// xlsxStreamPartSnapshot 保存已流式写出XML部件的有界内存与自动溢盘只读快照供DuplicateSheet复用
+// xlsxStreamPartSnapshot 保存已流式写出XML部件的内存与自动溢盘只读快照供DuplicateSheet复用
 type xlsxStreamPartSnapshot struct {
 	wb       *WorkbookStreamWriter
 	mem      []byte
 	diskFile *os.File
 	diskPath string
 	size     int64
-	overflow bool
+	spillErr bool
 	err      error
 }
 
@@ -236,7 +234,7 @@ type xlsxStreamTeeWriter struct {
 	snap *xlsxStreamPartSnapshot
 }
 
-// xlsxStreamWriteSST 实现带自动磁盘溢盘与有界去重哈希表的常数内存写侧共享字符串构建器
+// xlsxStreamWriteSST 实现带自动磁盘溢盘与有界去重哈希表的写侧共享字符串构建器
 type xlsxStreamWriteSST struct {
 	items            []xlsxSSItem
 	index            map[string]int
@@ -246,7 +244,6 @@ type xlsxStreamWriteSST struct {
 	memBytes         int64
 	tempDir          string
 	disableTempFiles bool
-	maxMemBytes      int64
 	diskMode         bool
 	spillFail        bool
 	diskFile         *os.File
@@ -273,13 +270,12 @@ type xlsxSSTCacheNode struct {
 	next  *xlsxSSTCacheNode
 }
 
-// xlsxStreamSST 实现带自动磁盘临时文件回退与有界LRU缓存的常数内存共享字符串随机索引表
+// xlsxStreamSST 实现带自动磁盘临时文件回退与有界LRU缓存的共享字符串随机索引表
 type xlsxStreamSST struct {
 	items            []xlsxSharedStringItem
 	memBytes         int64
 	tempDir          string
 	disableTempFiles bool
-	maxMemBytes      int64
 	diskMode         bool
 	spillFail        bool
 	diskFile         *os.File
@@ -815,15 +811,6 @@ func WithSheetRowComments(enable bool) SheetRowOption {
 	}
 }
 
-// WithSheetRowMaxDenseCols 配置Cells与Values返回稠密切片时的最大列数上限（0采用默认防OOM上限65536，负值表示不限；SparseCells始终保留全部合法列）
-// 入参: maxCols 最大稠密列数上限
-// 返回: SheetRowOption 流式行读取配置选项
-func WithSheetRowMaxDenseCols(maxCols int) SheetRowOption {
-	return func(c *xlsxSheetRowsConfig) {
-		c.maxDenseCols = maxCols
-	}
-}
-
 // WithSheetStreamPatchVars 配置模板工作表流式修补器要替换的{{key}}模板变量映射
 // 入参: vars 变量名到替换值的映射(整格纯占位符支持原生数值、布尔与时间类型)
 // 返回: SheetStreamPatchOption 修补器配置选项
@@ -1004,7 +991,7 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 			sw.tplOrigStylesXML = origStyles
 			sw.tplStyles = xp.loadStyles()
 			var cntErr error
-			sw.tplOrigXfCount, sw.tplOrigFontCount, sw.tplOrigFillCount, sw.tplOrigBorderCount, sw.tplOrigDXFCount, sw.tplOrigNumFmtCount, sw.tplOrigMaxNumFmtID, cntErr = xlsxStreamCountStylesSectionsCheckedWithPkg(origStyles, xp.pkg)
+			sw.tplOrigXfCount, sw.tplOrigFontCount, sw.tplOrigFillCount, sw.tplOrigBorderCount, sw.tplOrigDXFCount, sw.tplOrigNumFmtCount, sw.tplOrigMaxNumFmtID, cntErr = xlsxStreamCountStylesSectionsChecked(origStyles)
 			if cntErr != nil {
 				sw.Abort()
 				return nil, cntErr
@@ -1044,7 +1031,6 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 				}
 			}
 			ssc := newXMLStreamScanner(bytes.NewReader(sstRaw))
-			ssc.applyOPCPackageLimits(xp.pkg)
 			idx := 0
 			for ssc.next() {
 				ev := ssc.event()
@@ -1474,15 +1460,14 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 	return sw, nil
 }
 
-// xlsxNewStreamWriteSSTWithConfig 按指定临时文件与内存预算配置创建写侧共享字符串构建器
-// 入参: tempDir 临时文件目录(空用系统默认), disableTempFiles 是否禁止写临时文件, maxMemBytes 内存模式硬上限字节数(0采用默认上限,<0不限)
+// xlsxNewStreamWriteSSTWithConfig 按指定临时文件配置创建写侧共享字符串构建器
+// 入参: tempDir 临时文件目录(空用系统默认), disableTempFiles 是否禁止写临时文件
 // 返回: *xlsxStreamWriteSST 写侧共享字符串构建器
-func xlsxNewStreamWriteSSTWithConfig(tempDir string, disableTempFiles bool, maxMemBytes int64) *xlsxStreamWriteSST {
+func xlsxNewStreamWriteSSTWithConfig(tempDir string, disableTempFiles bool) *xlsxStreamWriteSST {
 	return &xlsxStreamWriteSST{
 		index:            make(map[string]int),
 		tempDir:          tempDir,
 		disableTempFiles: disableTempFiles,
-		maxMemBytes:      maxMemBytes,
 	}
 }
 
@@ -1559,7 +1544,6 @@ func xlsxStreamScanTableID(pkg *opcPackage, raw []byte) int {
 		return 0
 	}
 	sc := newXMLStreamScanner(bytes.NewReader(raw))
-	sc.applyOPCPackageLimits(pkg)
 	for sc.next() {
 		ev := sc.event()
 		if (ev == xmlStart || ev == xmlSelfClose) && sc.isLocal("table") {
@@ -1576,16 +1560,8 @@ func xlsxStreamScanTableID(pkg *opcPackage, raw []byte) int {
 // 入参: stylesXML 模板styles.xml原始字节切片
 // 返回: int cellXfs数, int fonts数, int fills数, int borders数, int dxfs数, int numFmts数, int 最大numFmtId, error XML扫描错误
 func xlsxStreamCountStylesSectionsChecked(stylesXML []byte) (int, int, int, int, int, int, int, error) {
-	return xlsxStreamCountStylesSectionsCheckedWithPkg(stylesXML, nil)
-}
-
-// xlsxStreamCountStylesSectionsCheckedWithPkg 按OPC包安全上限统计模板styles.xml各节条目数与最大numFmtId并传播扫描错误
-// 入参: stylesXML 模板styles.xml原始字节切片, pkg 源只读OPC包(可为nil)
-// 返回: int cellXfs数, int fonts数, int fills数, int borders数, int dxfs数, int numFmts数, int 最大numFmtId, error XML扫描错误
-func xlsxStreamCountStylesSectionsCheckedWithPkg(stylesXML []byte, pkg *opcPackage) (int, int, int, int, int, int, int, error) {
 	var xfCnt, fontCnt, fillCnt, borderCnt, dxfCnt, numFmtCnt, maxNumFmtID int
 	sc := newXMLStreamScanner(bytes.NewReader(stylesXML))
-	sc.applyOPCPackageLimits(pkg)
 	inCellXfs, inFonts, inFills, inBorders, inDxfs, inNumFmts := false, false, false, false, false, false
 	depth := 0
 	for sc.next() {
@@ -2381,15 +2357,7 @@ func xlsxStreamMergeXMLSection(xmlStr, localTag string, itemsXML []byte, newCoun
 // 入参: origXML 模板styles.xml字节切片
 // 返回: int gray125填充零基索引(未找到为-1), error XML扫描错误
 func xlsxStreamFindGray125FillIndex(origXML []byte) (int, error) {
-	return xlsxStreamFindGray125FillIndexWithPkg(origXML, nil)
-}
-
-// xlsxStreamFindGray125FillIndexWithPkg 按OPC包安全上限在模板styles.xml的<fills>节中查找纯gray125图案填充零基索引并传播扫描错误
-// 入参: origXML 模板styles.xml字节切片, pkg 源只读OPC包(可为nil)
-// 返回: int gray125填充零基索引(未找到为-1), error XML扫描错误
-func xlsxStreamFindGray125FillIndexWithPkg(origXML []byte, pkg *opcPackage) (int, error) {
 	sc := newXMLStreamScanner(bytes.NewReader(origXML))
-	sc.applyOPCPackageLimits(pkg)
 	inFills := false
 	inFill := false
 	depth := 0
@@ -2443,13 +2411,6 @@ func xlsxStreamFindGray125FillIndexWithPkg(origXML []byte, pkg *opcPackage) (int
 // 入参: origXML 模板原styles.xml, sb 流式样式构建器, origXf 原cellXfs数, origFont 原fonts数, origFill 原fills数, origBorder 原borders数, origDxf 原dxfs数, origNumFmt 原numFmts数, origMaxNumFmtID 模板最大numFmtId
 // 返回: []byte 合并后的styles.xml字节切片, error 扫描错误
 func xlsxStreamMergeTemplateStylesXMLErr(origXML []byte, sb *xlsxStyleBuilder, origXf, origFont, origFill, origBorder, origDxf, origNumFmt, origMaxNumFmtID int) ([]byte, error) {
-	return xlsxStreamMergeTemplateStylesXMLErrWithPkg(origXML, sb, origXf, origFont, origFill, origBorder, origDxf, origNumFmt, origMaxNumFmtID, nil)
-}
-
-// xlsxStreamMergeTemplateStylesXMLErrWithPkg 按OPC包安全上限将流式表新增样式与dxf增量并入模板原styles.xml并传播扫描错误
-// 入参: origXML 模板原styles.xml, sb 流式样式构建器, origXf 原cellXfs数, origFont 原fonts数, origFill 原fills数, origBorder 原borders数, origDxf 原dxfs数, origNumFmt 原numFmts数, origMaxNumFmtID 模板最大numFmtId, pkg 源只读OPC包(可为nil)
-// 返回: []byte 合并后的styles.xml字节切片, error 扫描错误
-func xlsxStreamMergeTemplateStylesXMLErrWithPkg(origXML []byte, sb *xlsxStyleBuilder, origXf, origFont, origFill, origBorder, origDxf, origNumFmt, origMaxNumFmtID int, pkg *opcPackage) ([]byte, error) {
 	if sb == nil {
 		return origXML, nil
 	}
@@ -2500,7 +2461,7 @@ func xlsxStreamMergeTemplateStylesXMLErrWithPkg(origXML []byte, sb *xlsxStyleBui
 	extraFillShift := 0
 	if needGray125 {
 		var gErr error
-		gray125Mapped, gErr = xlsxStreamFindGray125FillIndexWithPkg(origXML, pkg)
+		gray125Mapped, gErr = xlsxStreamFindGray125FillIndex(origXML)
 		if gErr != nil {
 			return nil, gErr
 		}
@@ -2584,7 +2545,6 @@ func xlsxStreamLoadTemplatePlainSST(pkg *opcPackage, wbPath string) ([]string, e
 	}()
 	var out []string
 	sc := newXMLStreamScanner(rc)
-	sc.applyOPCPackageLimits(pkg)
 	for sc.next() {
 		if sc.event() == xmlStart && sc.isLocal("si") {
 			txt, _, _ := xlsxStreamScanRichStringBlock(sc, nil, nil)
@@ -3608,16 +3568,13 @@ func xlsxStreamReplaceTemplateString(s string, vars map[string]any) (string, any
 	return sb.String(), nil, false, true
 }
 
-// xlsxStreamReadBytesUntilLimit 从缓冲读取器读取字节直至遇到目标分隔字节delim（含delim），仅在maxBytes>0且超限时返回ErrLimitExceeded
-// 入参: br 缓冲读取器, delim 终止分隔字节, maxBytes 允许读取的最大字节预算(<=0表示不设限)
-// 返回: []byte 读入的字节切片, error 读取或超限错误
-func xlsxStreamReadBytesUntilLimit(br *bufio.Reader, delim byte, maxBytes int64) ([]byte, error) {
+// xlsxStreamReadBytesUntil 从缓冲读取器读取字节直至遇到目标分隔字节delim（含delim）
+// 入参: br 缓冲读取器, delim 终止分隔字节
+// 返回: []byte 读入的字节切片, error 读取错误
+func xlsxStreamReadBytesUntil(br *bufio.Reader, delim byte) ([]byte, error) {
 	var out []byte
 	for {
 		frag, err := br.ReadSlice(delim)
-		if maxBytes > 0 && int64(len(out))+int64(len(frag)) > maxBytes {
-			return nil, fmt.Errorf("%w: stream xml buffer exceeds %d bytes", ErrLimitExceeded, maxBytes)
-		}
 		out = append(out, frag...)
 		if err == nil {
 			return out, nil
@@ -3629,34 +3586,18 @@ func xlsxStreamReadBytesUntilLimit(br *bufio.Reader, delim byte, maxBytes int64)
 	}
 }
 
-// xlsxStreamReadUntilSheetDataLimit 流式读取模板工作表头部直至<sheetData>开始标签或<sheetData/>自闭合标签（maxBytes<=0表示不设限）
-// 入参: br 源工作表缓冲读取器, maxBytes 允许缓冲的最大字节上限(<=0表示不设限)
-// 返回: []byte <sheetData>之前的头部字节, []byte <sheetData...>起始标签字节, bool 是否为自闭合<sheetData/>, error 读取、超限或格式错误
-func xlsxStreamReadUntilSheetDataLimit(br *bufio.Reader, maxBytes int64) ([]byte, []byte, bool, error) {
+// xlsxStreamReadUntilSheetData 流式读取模板工作表头部直至<sheetData>开始标签或<sheetData/>自闭合标签
+// 入参: br 源工作表缓冲读取器
+// 返回: []byte <sheetData>之前的头部字节, []byte <sheetData...>起始标签字节, bool 是否为自闭合<sheetData/>, error 读取或格式错误
+func xlsxStreamReadUntilSheetData(br *bufio.Reader) ([]byte, []byte, bool, error) {
 	var head []byte
 	for {
-		var chunkLim int64
-		if maxBytes > 0 {
-			rem := maxBytes - int64(len(head))
-			if rem <= 0 {
-				return nil, nil, false, fmt.Errorf("%w: worksheet header exceeds %d bytes", ErrLimitExceeded, maxBytes)
-			}
-			chunkLim = rem + 1
-		}
-		chunk, err := xlsxStreamReadBytesUntilLimit(br, '<', chunkLim)
+		chunk, err := xlsxStreamReadBytesUntil(br, '<')
 		if err != nil {
 			return head, nil, false, err
 		}
 		head = append(head, chunk[:len(chunk)-1]...)
-		var tagLim int64
-		if maxBytes > 0 {
-			rem := maxBytes - int64(len(head))
-			if rem <= 0 {
-				return nil, nil, false, fmt.Errorf("%w: worksheet header exceeds %d bytes", ErrLimitExceeded, maxBytes)
-			}
-			tagLim = rem
-		}
-		tag, err := xlsxStreamReadTagRestLimit(br, tagLim)
+		tag, err := xlsxStreamReadTagRest(br)
 		if err != nil {
 			return head, nil, false, err
 		}
@@ -3672,13 +3613,6 @@ func xlsxStreamReadUntilSheetDataLimit(br *bufio.Reader, maxBytes int64) ([]byte
 // 入参: br 缓冲读取器
 // 返回: []byte 完整标签、注释或CDATA字节, error 读取错误
 func xlsxStreamReadTagRest(br *bufio.Reader) ([]byte, error) {
-	return xlsxStreamReadTagRestLimit(br, 0)
-}
-
-// xlsxStreamReadTagRestLimit 在已读入起始'<'后读取完整XML标签、注释或CDATA并返回完整字节切片（maxBytes<=0表示不设限）
-// 入参: br 缓冲读取器, maxBytes 允许读取的最大字节上限(<=0表示不设限)
-// 返回: []byte 完整标签、注释或CDATA字节, error 读取或超限错误
-func xlsxStreamReadTagRestLimit(br *bufio.Reader, maxBytes int64) ([]byte, error) {
 	tag := []byte{'<'}
 	var quote byte
 	inComment := false
@@ -3687,9 +3621,6 @@ func xlsxStreamReadTagRestLimit(br *bufio.Reader, maxBytes int64) ([]byte, error
 		b, err := br.ReadByte()
 		if err != nil {
 			return nil, err
-		}
-		if maxBytes > 0 && int64(len(tag))+1 > maxBytes {
-			return nil, fmt.Errorf("%w: xml tag exceeds %d bytes", ErrLimitExceeded, maxBytes)
 		}
 		tag = append(tag, b)
 		if inComment {
@@ -3868,15 +3799,15 @@ func xlsxStreamPrefixXMLTags(xmlBytes []byte, tagPfx string) []byte {
 	return out
 }
 
-// xlsxStreamReadNextRowFromSheetDataLimit 在<sheetData>内部流式读取下一条完整<row>XML切片直至遇到</sheetData>（maxBytes<=0表示不设限）
-// 入参: br 缓冲读取器, maxBytes 允许单行缓冲的最大字节上限(<=0表示不设限)
-// 返回: []byte 完整<row>XML切片, int 0基行号(未带r属性时返回-1), bool 是否到达</sheetData>, error 读取或超限错误
-func xlsxStreamReadNextRowFromSheetDataLimit(br *bufio.Reader, maxBytes int64) ([]byte, int, bool, error) {
+// xlsxStreamReadNextRowFromSheetData 在<sheetData>内部流式读取下一条完整<row>XML切片直至遇到</sheetData>
+// 入参: br 缓冲读取器
+// 返回: []byte 完整<row>XML切片, int 0基行号(未带r属性时返回-1), bool 是否到达</sheetData>, error 读取错误
+func xlsxStreamReadNextRowFromSheetData(br *bufio.Reader) ([]byte, int, bool, error) {
 	for {
-		if _, err := xlsxStreamReadBytesUntilLimit(br, '<', maxBytes); err != nil {
+		if _, err := xlsxStreamReadBytesUntil(br, '<'); err != nil {
 			return nil, -1, true, err
 		}
-		tag, err := xlsxStreamReadTagRestLimit(br, maxBytes)
+		tag, err := xlsxStreamReadTagRest(br)
 		if err != nil {
 			return nil, -1, true, err
 		}
@@ -3899,28 +3830,12 @@ func xlsxStreamReadNextRowFromSheetDataLimit(br *bufio.Reader, maxBytes int64) (
 			}
 			rowBuf := append([]byte(nil), tag...)
 			for {
-				var chunkLim int64
-				if maxBytes > 0 {
-					rem := maxBytes - int64(len(rowBuf))
-					if rem <= 0 {
-						return nil, -1, true, fmt.Errorf("%w: worksheet row exceeds %d bytes", ErrLimitExceeded, maxBytes)
-					}
-					chunkLim = rem + 1
-				}
-				textChunk, rerr := xlsxStreamReadBytesUntilLimit(br, '<', chunkLim)
+				textChunk, rerr := xlsxStreamReadBytesUntil(br, '<')
 				if rerr != nil {
 					return nil, -1, true, rerr
 				}
 				rowBuf = append(rowBuf, textChunk[:len(textChunk)-1]...)
-				var tagLim int64
-				if maxBytes > 0 {
-					rem := maxBytes - int64(len(rowBuf))
-					if rem <= 0 {
-						return nil, -1, true, fmt.Errorf("%w: worksheet row exceeds %d bytes", ErrLimitExceeded, maxBytes)
-					}
-					tagLim = rem
-				}
-				innerTag, rerr := xlsxStreamReadTagRestLimit(br, tagLim)
+				innerTag, rerr := xlsxStreamReadTagRest(br)
 				if rerr != nil {
 					return nil, -1, true, rerr
 				}
@@ -5075,15 +4990,14 @@ func xlsxFastFindTagEnd(b []byte, start int) int {
 	return -1
 }
 
-// xlsxStreamParseHyperlinksFromReaderWithPkg 使用标准流式XML扫描器无损提取工作表<hyperlinks>映射与大范围超链接切片（完整支持命名空间前缀、自闭合sheetData、CDATA/注释与任意大尾部）
-// 入参: r 工作表XML输入流, rels 工作表关系映射表, pkg 源只读OPC包(可为nil)
+// xlsxStreamParseHyperlinksFromReader 使用标准流式XML扫描器无损提取工作表<hyperlinks>映射与大范围超链接切片（完整支持命名空间前缀、自闭合sheetData、CDATA/注释与任意大尾部）
+// 入参: r 工作表XML输入流, rels 工作表关系映射表
 // 返回: map[xlsxMergeKey]xlsxStreamHyperlink 单格与小范围超链接映射, []xlsxSheetHyperlink 大范围超链接切片, error XML扫描错误
-func xlsxStreamParseHyperlinksFromReaderWithPkg(r io.Reader, rels map[string]opcRel, pkg *opcPackage) (map[xlsxMergeKey]xlsxStreamHyperlink, []xlsxSheetHyperlink, error) {
+func xlsxStreamParseHyperlinksFromReader(r io.Reader, rels map[string]opcRel) (map[xlsxMergeKey]xlsxStreamHyperlink, []xlsxSheetHyperlink, error) {
 	if r == nil {
 		return nil, nil, nil
 	}
 	sc := newXMLStreamScanner(r)
-	sc.applyOPCPackageLimits(pkg)
 	var out map[xlsxMergeKey]xlsxStreamHyperlink
 	var ranges []xlsxSheetHyperlink
 	inHyperlinks := false
@@ -5186,17 +5100,10 @@ func xlsxStreamParseHyperlinksFromReaderWithPkg(r io.Reader, rels map[string]opc
 // 入参: raw 完整工作表XML字节或<hyperlinks>片段, rels 工作表关系映射表
 // 返回: map[xlsxMergeKey]xlsxStreamHyperlink 单格与小范围超链接映射, []xlsxSheetHyperlink 大范围超链接切片, error XML扫描错误
 func xlsxStreamParseHyperlinksBytes(raw []byte, rels map[string]opcRel) (map[xlsxMergeKey]xlsxStreamHyperlink, []xlsxSheetHyperlink, error) {
-	return xlsxStreamParseHyperlinksBytesWithPkg(raw, rels, nil)
-}
-
-// xlsxStreamParseHyperlinksBytesWithPkg 按OPC包安全上限流式解析工作表XML字节中的<hyperlinks>并返回单格映射与大范围切片
-// 入参: raw 完整工作表XML字节或<hyperlinks>片段, rels 工作表关系映射表, pkg 源只读OPC包(可为nil)
-// 返回: map[xlsxMergeKey]xlsxStreamHyperlink 单格与小范围超链接映射, []xlsxSheetHyperlink 大范围超链接切片, error XML扫描错误
-func xlsxStreamParseHyperlinksBytesWithPkg(raw []byte, rels map[string]opcRel, pkg *opcPackage) (map[xlsxMergeKey]xlsxStreamHyperlink, []xlsxSheetHyperlink, error) {
 	if len(raw) == 0 {
 		return nil, nil, nil
 	}
-	return xlsxStreamParseHyperlinksFromReaderWithPkg(bytes.NewReader(raw), rels, pkg)
+	return xlsxStreamParseHyperlinksFromReader(bytes.NewReader(raw), rels)
 }
 
 // xlsxEncodeSSTItem 将单条共享字符串记录编码为紧凑二进制缓冲供磁盘临时索引文件存储
@@ -5961,16 +5868,14 @@ func xlsxStreamScanRichStringBlock(sc *xmlStreamScanner, theme *themeData, pal *
 	return sb.String(), runs, phonSB.String()
 }
 
-// xlsxStreamParseSharedStringsStoreWithConfigPkg 按OPC包安全上限与临时文件内存配置增量流式解析xl/sharedStrings.xml
-// 入参: r 共享字符串部件输入流, theme 主题配色数据, pal 64色索引调色板, tempDir 临时文件目录, disableTempFiles 是否禁止写临时文件, maxMemBytes 内存模式硬上限字节数, pkg 源只读OPC包(可为nil)
-// 返回: *xlsxStreamSST 共享字符串索引表, error 读取、解析、超限或刷盘错误
-func xlsxStreamParseSharedStringsStoreWithConfigPkg(r io.Reader, theme *themeData, pal *[64][3]uint8, tempDir string, disableTempFiles bool, maxMemBytes int64, pkg *opcPackage) (*xlsxStreamSST, error) {
+// xlsxStreamParseSharedStringsStoreWithConfig 按临时文件配置增量流式解析xl/sharedStrings.xml
+// 入参: r 共享字符串部件输入流, theme 主题配色数据, pal 64色索引调色板, tempDir 临时文件目录, disableTempFiles 是否禁止写临时文件
+// 返回: *xlsxStreamSST 共享字符串索引表, error 读取、解析或刷盘错误
+func xlsxStreamParseSharedStringsStoreWithConfig(r io.Reader, theme *themeData, pal *[64][3]uint8, tempDir string, disableTempFiles bool) (*xlsxStreamSST, error) {
 	sc := newXMLStreamScanner(r)
-	sc.applyOPCPackageLimits(pkg)
 	sst := &xlsxStreamSST{
 		tempDir:          tempDir,
 		disableTempFiles: disableTempFiles,
-		maxMemBytes:      maxMemBytes,
 	}
 	var encBuf []byte
 	for sc.next() {
@@ -6007,12 +5912,11 @@ func xlsxStreamParseSharedStringsStoreWithConfigPkg(r io.Reader, theme *themeDat
 	return sst, nil
 }
 
-// xlsxStreamScanMergesFromReaderWithPkg 按OPC包安全上限流式扫描工作表XML中的<mergeCells>区域集合
-// 入参: r 工作表XML输入流, pkg 源只读OPC包(可为nil)
+// xlsxStreamScanMergesFromReader 流式扫描工作表XML中的<mergeCells>区域集合
+// 入参: r 工作表XML输入流
 // 返回: []CellRange 合并单元格区域切片, error 扫描或读取错误
-func xlsxStreamScanMergesFromReaderWithPkg(r io.Reader, pkg *opcPackage) ([]CellRange, error) {
+func xlsxStreamScanMergesFromReader(r io.Reader) ([]CellRange, error) {
 	sc := newXMLStreamScanner(r)
-	sc.applyOPCPackageLimits(pkg)
 	var merges []CellRange
 	for sc.next() {
 		ev := sc.event()
@@ -6415,11 +6319,7 @@ func xlsxStreamScanXMLFirstAttr(raw []byte, elemLocal, attrName string) string {
 func (s *xlsxStreamSST) appendItem(encBuf []byte, it xlsxSharedStringItem) ([]byte, error) {
 	if !s.diskMode {
 		est := xlsxEstimateSSTItemBytes(it)
-		spillThresh := xlsxStreamSSMemLimitBytes
-		if s.maxMemBytes > 0 && s.maxMemBytes < spillThresh {
-			spillThresh = s.maxMemBytes
-		}
-		if !s.disableTempFiles && !s.spillFail && (s.memBytes+est > spillThresh || len(s.items) >= xlsxStreamSSMemLimitItems) {
+		if !s.disableTempFiles && !s.spillFail && (s.memBytes+est > xlsxStreamSSMemLimitBytes || len(s.items) >= xlsxStreamSSMemLimitItems) {
 			var err error
 			encBuf, err = s.spillToDisk(encBuf)
 			if err != nil {
@@ -6427,18 +6327,6 @@ func (s *xlsxStreamSST) appendItem(encBuf []byte, it xlsxSharedStringItem) ([]by
 			}
 		}
 		if !s.diskMode {
-			if s.maxMemBytes >= 0 {
-				hardLimit := s.maxMemBytes
-				if hardLimit == 0 {
-					hardLimit = xlsxStreamSSMemLimitBytes * 2
-					if hardLimit <= 0 {
-						hardLimit = 128 * 1024 * 1024
-					}
-				}
-				if s.memBytes+est > hardLimit {
-					return encBuf, fmt.Errorf("%w: sharedStrings memory limit exceeded", ErrLimitExceeded)
-				}
-			}
 			s.items = append(s.items, it)
 			s.memBytes += est
 			return encBuf, nil
@@ -6683,29 +6571,10 @@ func (b *xlsxStreamWriteSST) addWithPhonetic(s, phonetic string) int {
 			return b.baseOffset + idx
 		}
 		est := int64(len(s)+len(phonetic))*2 + 64
-		spillThresh := xlsxStreamWriteSSMemLimitBytes
-		if b.maxMemBytes > 0 && b.maxMemBytes < spillThresh {
-			spillThresh = b.maxMemBytes
-		}
-		if !b.disableTempFiles && !b.spillFail && (b.uniqueCnt >= xlsxStreamWriteSSMemLimitItems || b.memBytes+est >= spillThresh) {
+		if !b.disableTempFiles && !b.spillFail && (b.uniqueCnt >= xlsxStreamWriteSSMemLimitItems || b.memBytes+est >= xlsxStreamWriteSSMemLimitBytes) {
 			b.spillToDisk()
 		}
 		if !b.diskMode {
-			if b.maxMemBytes >= 0 {
-				hardLimit := b.maxMemBytes
-				if hardLimit == 0 {
-					hardLimit = xlsxStreamWriteSSMemLimitBytes * 4
-					if hardLimit <= 0 {
-						hardLimit = 64 * 1024 * 1024
-					}
-				}
-				if b.memBytes+est > hardLimit {
-					if b.err == nil {
-						b.err = fmt.Errorf("%w: stream sharedStrings memory limit exceeded", ErrLimitExceeded)
-					}
-					return b.baseOffset
-				}
-			}
 			idx := b.uniqueCnt
 			b.uniqueCnt++
 			b.items = append(b.items, xlsxSSItem{plain: s, phonetic: phonetic})
@@ -6792,29 +6661,10 @@ func (b *xlsxStreamWriteSST) addRichWithPhonetic(runs []CellRichRun, phonetic st
 			return b.baseOffset + idx
 		}
 		est := int64(len(key))*2 + 128
-		spillThresh := xlsxStreamWriteSSMemLimitBytes
-		if b.maxMemBytes > 0 && b.maxMemBytes < spillThresh {
-			spillThresh = b.maxMemBytes
-		}
-		if !b.disableTempFiles && !b.spillFail && (b.uniqueCnt >= xlsxStreamWriteSSMemLimitItems || b.memBytes+est >= spillThresh) {
+		if !b.disableTempFiles && !b.spillFail && (b.uniqueCnt >= xlsxStreamWriteSSMemLimitItems || b.memBytes+est >= xlsxStreamWriteSSMemLimitBytes) {
 			b.spillToDisk()
 		}
 		if !b.diskMode {
-			if b.maxMemBytes >= 0 {
-				hardLimit := b.maxMemBytes
-				if hardLimit == 0 {
-					hardLimit = xlsxStreamWriteSSMemLimitBytes * 4
-					if hardLimit <= 0 {
-						hardLimit = 64 * 1024 * 1024
-					}
-				}
-				if b.memBytes+est > hardLimit {
-					if b.err == nil {
-						b.err = fmt.Errorf("%w: stream sharedStrings memory limit exceeded", ErrLimitExceeded)
-					}
-					return b.baseOffset
-				}
-			}
 			idx := b.uniqueCnt
 			b.uniqueCnt++
 			b.items = append(b.items, xlsxSSItem{runs: xlsxCloneRichRuns(runs), phonetic: phonetic})
@@ -7174,9 +7024,6 @@ func (s *xlsxStreamPartSnapshot) Write(p []byte) (int, error) {
 	if s.err != nil {
 		return 0, s.err
 	}
-	if s.overflow {
-		return len(p), nil
-	}
 	if s.diskFile != nil {
 		n, err := s.diskFile.Write(p)
 		s.size += int64(n)
@@ -7191,59 +7038,44 @@ func (s *xlsxStreamPartSnapshot) Write(p []byte) (int, error) {
 	need := int64(len(p))
 	overPart := int64(len(s.mem))+need > xlsxStreamSnapPartMemLimit
 	overTotal := s.wb != nil && s.wb.writtenPartMemBytes+need > xlsxStreamSnapTotalMemLimit
-	if overPart || overTotal {
-		if s.wb != nil && s.wb.cfg.disableTempFiles {
-			if s.wb != nil && len(s.mem) > 0 {
-				s.wb.writtenPartMemBytes -= int64(len(s.mem))
-			}
-			s.mem = nil
-			s.overflow = true
-			return len(p), nil
-		}
+	if (overPart || overTotal) && !s.spillErr && (s.wb == nil || !s.wb.cfg.disableTempFiles) {
 		tmpDir := ""
 		if s.wb != nil {
 			tmpDir = s.wb.cfg.tempDir
 		}
 		f, err := createTempFile(tmpDir, "ooxgo-sheet-snap-*")
 		if err != nil {
-			if s.wb != nil {
-				emitStreamWarning(s.wb.cfg.warning, "disklessFallback", fmt.Sprintf("temp file unavailable for sheet snapshot, falling back to overflow mode: %v", err))
-				if len(s.mem) > 0 {
-					s.wb.writtenPartMemBytes -= int64(len(s.mem))
-					if s.wb.writtenPartMemBytes < 0 {
-						s.wb.writtenPartMemBytes = 0
+			s.spillErr = true
+			if s.wb != nil && s.wb.cfg.warning != nil {
+				s.wb.cfg.warning(Diagnostic{Code: "disklessFallback", Message: err.Error()})
+			}
+		} else {
+			if len(s.mem) > 0 {
+				if wn, werr := f.Write(s.mem); werr != nil || wn != len(s.mem) {
+					_ = f.Close()
+					_ = os.Remove(f.Name())
+					if werr == nil {
+						werr = io.ErrShortWrite
 					}
+					return 0, s.fail(werr)
 				}
-			}
-			s.mem = nil
-			s.overflow = true
-			return len(p), nil
-		}
-		if len(s.mem) > 0 {
-			if wn, werr := f.Write(s.mem); werr != nil || wn != len(s.mem) {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-				if werr == nil {
-					werr = io.ErrShortWrite
+				if s.wb != nil {
+					s.wb.writtenPartMemBytes -= int64(len(s.mem))
 				}
-				return 0, s.fail(werr)
+				s.mem = nil
 			}
-			if s.wb != nil {
-				s.wb.writtenPartMemBytes -= int64(len(s.mem))
+			s.diskFile = f
+			s.diskPath = f.Name()
+			n, werr := f.Write(p)
+			s.size += int64(n)
+			if werr != nil {
+				return n, s.fail(werr)
 			}
-			s.mem = nil
+			if n != len(p) {
+				return n, s.fail(io.ErrShortWrite)
+			}
+			return n, nil
 		}
-		s.diskFile = f
-		s.diskPath = f.Name()
-		n, werr := f.Write(p)
-		s.size += int64(n)
-		if werr != nil {
-			return n, s.fail(werr)
-		}
-		if n != len(p) {
-			return n, s.fail(io.ErrShortWrite)
-		}
-		return n, nil
 	}
 	s.mem = append(s.mem, p...)
 	s.size += need
@@ -7254,16 +7086,13 @@ func (s *xlsxStreamPartSnapshot) Write(p []byte) (int, error) {
 }
 
 // bytes 读取当前快照完整字节内容（支持内存与溢盘临时文件重复读取）
-// 返回: []byte 完整快照字节切片, error 溢盘超限或磁盘读取错误
+// 返回: []byte 完整快照字节切片, error 磁盘读取错误
 func (s *xlsxStreamPartSnapshot) bytes() ([]byte, error) {
 	if s == nil {
 		return nil, ErrPartNotFound
 	}
 	if s.err != nil {
 		return nil, s.err
-	}
-	if s.overflow {
-		return nil, fmt.Errorf("%w: stream sheet snapshot exceeds diskless memory limit", ErrLimitExceeded)
 	}
 	if s.diskFile != nil {
 		if _, err := s.diskFile.Seek(0, io.SeekStart); err != nil {
@@ -7943,15 +7772,6 @@ func (w *WorkbookStreamWriter) ensurePerson(author, pid string) string {
 	return newID
 }
 
-// patchBufLimit 返回模板流式修补单行与头部扫描允许的最大字节预算（<=0表示不设限）
-// 返回: int64 最大字节预算
-func (w *WorkbookStreamWriter) patchBufLimit() int64 {
-	if w != nil && w.cfg.maxMemoryBytes > 0 {
-		return w.cfg.maxMemoryBytes
-	}
-	return 0
-}
-
 // registerCellImage 分配单元格内嵌图片媒体路径与Office 365 richData或WPS cellimages索引（支持按ID与摘要去重防冲突），并将媒体字节交由Flush延后写入ZIP
 // 入参: ci 单元格内嵌图片指针
 // 返回: int Office365的1基vm索引(非WPS时>0), string WPS模式的ID字符串(WPS模式时非空), xlsxStreamPendingCellImage 待写出媒体条目
@@ -8279,7 +8099,7 @@ func (w *WorkbookStreamWriter) ensureDateStyleID(styleID int, withTime bool) int
 // 返回: *xlsxStreamWriteSST 写侧共享字符串构建器
 func (w *WorkbookStreamWriter) ensureWriteSST() *xlsxStreamWriteSST {
 	if w.ss == nil {
-		w.ss = xlsxNewStreamWriteSSTWithConfig(w.cfg.tempDir, w.cfg.disableTempFiles, w.cfg.maxMemoryBytes)
+		w.ss = xlsxNewStreamWriteSSTWithConfig(w.cfg.tempDir, w.cfg.disableTempFiles)
 		if w.tplMode && w.tplOrigSSTUnique > 0 {
 			w.ss.baseOffset = w.tplOrigSSTUnique
 		}
@@ -9152,33 +8972,33 @@ func (w *WorkbookStreamWriter) WriteSheet(sheet *Sheet) error {
 			for _, c := range srcColKeys {
 				cell := srcCols[c]
 				sc := SheetStreamCell{
-					Formula:            cell.Formula,
-					FormulaType:        cell.FormulaType,
-					FormulaRef:         cell.FormulaRef,
-					FormulaSharedIndex: cell.FormulaSharedIndex,
-					DataTable2D:        cell.DataTable2D,
-					DataTableRow:       cell.DataTableRow,
-					DataTableR1:        cell.DataTableR1,
-					DataTableR2:        cell.DataTableR2,
-					DataTableDel1:      cell.DataTableDel1,
-					DataTableDel2:      cell.DataTableDel2,
+					Formula:            cell.formula(),
+					FormulaType:        cell.formulaType(),
+					FormulaRef:         cell.formulaRef(),
+					FormulaSharedIndex: cell.formulaSharedIndex(),
+					DataTable2D:        cell.dataTable2D(),
+					DataTableRow:       cell.dataTableRow(),
+					DataTableR1:        cell.dataTableR1(),
+					DataTableR2:        cell.dataTableR2(),
+					DataTableDel1:      cell.dataTableDel1(),
+					DataTableDel2:      cell.dataTableDel2(),
 					DynamicArray:       cell.DynamicArray,
 					StyleID:            regStyle(cell.Style),
-					RichText:           xlsxCloneRichRuns(cell.RichText),
-					Phonetic:           cell.Phonetic,
+					RichText:           xlsxCloneRichRuns(cell.richText()),
+					Phonetic:           cell.phonetic(),
 					IsCheckbox:         cell.IsCheckbox,
-					LinkURI:            cell.LinkURI,
-					LinkLocation:       cell.LinkLocation,
-					LinkTooltip:        cell.LinkTooltip,
+					LinkURI:            cell.linkURI(),
+					LinkLocation:       cell.linkLocation(),
+					LinkTooltip:        cell.linkTooltip(),
 				}
-				if cell.Image != nil {
-					imgCopy := *cell.Image
-					imgCopy.Data = bytes.Clone(cell.Image.Data)
+				if cImg := cell.image(); cImg != nil {
+					imgCopy := *cImg
+					imgCopy.Data = bytes.Clone(cImg.Data)
 					sc.Image = &imgCopy
 				}
 				switch cell.Type {
 				case CellString:
-					if len(cell.RichText) == 0 {
+					if len(cell.richText()) == 0 {
 						if cell.Raw != "" {
 							sc.Value = cell.Raw
 						} else {
@@ -9925,10 +9745,6 @@ func (p *SheetStreamPatcher) materializeSnapshot() error {
 		snap.close()
 		return err
 	}
-	if snap.overflow {
-		snap.close()
-		return fmt.Errorf("%w: stream sheet snapshot exceeds diskless memory limit", ErrLimitExceeded)
-	}
 	p.materializedSnap = snap
 	p.materializedRels = rels
 	return nil
@@ -10044,7 +9860,6 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 	if len(overrideKeys) > 0 || len(p.appends) > 0 {
 		p.wb.tplDataModified = true
 	}
-	bufLimit := p.wb.patchBufLimit()
 	preScannedMaxOrigRow := -1
 	needPreScan := len(p.appends) > 0 || len(overrideKeys) > 0 || (p.cfg.hasInheritRow && (len(overrideKeys) > 0 || len(p.appends) > 0))
 	if needPreScan {
@@ -10054,7 +9869,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 			return nil, serr
 		}
 		scanBR := bufio.NewReaderSize(scanRC, xlsxStreamBufSize)
-		_, _, scanSelfClose, shErr := xlsxStreamReadUntilSheetDataLimit(scanBR, bufLimit)
+		_, _, scanSelfClose, shErr := xlsxStreamReadUntilSheetData(scanBR)
 		if shErr != nil && !errors.Is(shErr, io.EOF) {
 			_ = scanRC.Close()
 			p.err = shErr
@@ -10062,7 +9877,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 		}
 		if shErr == nil && !scanSelfClose {
 			for {
-				rowXML, origRow, done, rerr := xlsxStreamReadNextRowFromSheetDataLimit(scanBR, bufLimit)
+				rowXML, origRow, done, rerr := xlsxStreamReadNextRowFromSheetData(scanBR)
 				if rerr != nil {
 					_ = scanRC.Close()
 					p.err = rerr
@@ -10131,7 +9946,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 	}()
 	bw := bufio.NewWriterSize(dst, xlsxStreamBufSize)
 	br := bufio.NewReaderSize(rc, xlsxStreamBufSize)
-	headXML, sdTag, sdSelfClose, err := xlsxStreamReadUntilSheetDataLimit(br, bufLimit)
+	headXML, sdTag, sdSelfClose, err := xlsxStreamReadUntilSheetData(br)
 	if err != nil {
 		p.err = err
 		return nil, err
@@ -10211,7 +10026,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 		maxOrigRow := -1
 		var orphanedShared map[int]xlsxStreamOrphanShared
 		for {
-			rowXML, origRow, done, rerr := xlsxStreamReadNextRowFromSheetDataLimit(br, bufLimit)
+			rowXML, origRow, done, rerr := xlsxStreamReadNextRowFromSheetData(br)
 			if rerr != nil {
 				p.err = rerr
 				return nil, rerr
@@ -10971,7 +10786,7 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 		if err := w.opc.AddPart(wbPath, finalWBCT, finalWBXML); err != nil {
 			return abort(err)
 		}
-		finalStyles, stErr := xlsxStreamMergeTemplateStylesXMLErrWithPkg(w.tplOrigStylesXML, w.sb, w.tplOrigXfCount, w.tplOrigFontCount, w.tplOrigFillCount, w.tplOrigBorderCount, w.tplOrigDXFCount, w.tplOrigNumFmtCount, w.tplOrigMaxNumFmtID, w.tplPkg)
+		finalStyles, stErr := xlsxStreamMergeTemplateStylesXMLErr(w.tplOrigStylesXML, w.sb, w.tplOrigXfCount, w.tplOrigFontCount, w.tplOrigFillCount, w.tplOrigBorderCount, w.tplOrigDXFCount, w.tplOrigNumFmtCount, w.tplOrigMaxNumFmtID)
 		if stErr != nil {
 			return abort(stErr)
 		}
@@ -11066,7 +10881,7 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 			}
 			if sIdx, isKeptSheet := keptSheetIdxByPart[low]; isKeptSheet && needFixTabSel {
 				sbr := bufio.NewReaderSize(rc, xlsxStreamBufSize)
-				headXML, sdTag, _, herr := xlsxStreamReadUntilSheetDataLimit(sbr, w.patchBufLimit())
+				headXML, sdTag, _, herr := xlsxStreamReadUntilSheetData(sbr)
 				if herr != nil && !errors.Is(herr, io.EOF) {
 					_ = rc.Close()
 					return abort(herr)
@@ -13896,13 +13711,7 @@ func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowOption) (*Sheet
 			xlsxPutStreamSheetBuf(bp)
 		} else {
 			raw := *bp
-			var processed []byte
-			var merr error
-			if xp.pkg != nil && xp.pkg.maxDepth != 0 {
-				processed, merr = preprocessMCEXML(raw, mceWithMaxDepth(xp.pkg.maxDepth))
-			} else {
-				processed, merr = preprocessMCEXML(raw)
-			}
+			processed, merr := preprocessMCEXMLOwned(raw)
 			if merr != nil {
 				xlsxPutStreamSheetBuf(bp)
 				return nil, merr
@@ -13917,24 +13726,18 @@ func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowOption) (*Sheet
 				}
 			}
 			var hlErr error
-			hyperlinks, rangeHyperlinks, hlErr = xlsxStreamParseHyperlinksBytesWithPkg(processed, relMap, xp.pkg)
+			hyperlinks, rangeHyperlinks, hlErr = xlsxStreamParseHyperlinksBytes(processed, relMap)
 			if hlErr != nil {
 				xlsxPutStreamSheetBuf(bp)
 				return nil, hlErr
 			}
 			sc = &xmlStreamScanner{
-				buf:         processed,
-				end:         len(processed),
-				eof:         true,
-				maxTokenBuf: xmlStreamMaxTokenBufSize,
-				maxElemText: xmlStreamMaxElemTextSize,
-				maxCapture:  xmlStreamMaxCaptureSize,
-				maxDepth:    xmlStreamMaxDepth,
-				maxNSStack:  xmlStreamMaxNSStack,
+				buf: processed,
+				end: len(processed),
+				eof: true,
 			}
 			sc.attrs = sc.attrScratch[:0]
 			sc.nsStack = sc.nsScratch[:0]
-			sc.applyOPCPackageLimits(xp.pkg)
 			preloaded = true
 		}
 	}
@@ -13949,7 +13752,6 @@ func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowOption) (*Sheet
 			return nil, err
 		}
 		sc = newXMLStreamScanner(rc)
-		sc.applyOPCPackageLimits(xp.pkg)
 	}
 	var styles *xlsxStyles
 	var pal *[64][3]uint8
@@ -14024,7 +13826,7 @@ func (sr *SheetRowReader) ensureSharedStrings() error {
 	defer func() {
 		_ = rc.Close()
 	}()
-	sst, perr := xlsxStreamParseSharedStringsStoreWithConfigPkg(rc, sr.xp.theme, sr.pal, sr.xp.tempDir, sr.xp.disableTempFiles, sr.xp.maxSSTMemBytes, sr.xp.pkg)
+	sst, perr := xlsxStreamParseSharedStringsStoreWithConfig(rc, sr.xp.theme, sr.pal, sr.xp.tempDir, sr.xp.disableTempFiles)
 	if perr != nil {
 		return perr
 	}
@@ -14354,17 +14156,22 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					st, numFmtID = sr.styles.styleAt(styleIdx)
 				}
 				var cell Cell
-				cell.Formula = formula
-				cell.FormulaType = fType
-				cell.FormulaRef = fRef
-				cell.FormulaSharedIndex = fSI
-				cell.DataTable2D = fDT2D
-				cell.DataTableRow = fDTR
-				cell.DataTableR1 = fR1
-				cell.DataTableR2 = fR2
-				cell.DataTableDel1 = fDel1
-				cell.DataTableDel2 = fDel2
-				cell.hasCachedValue = hasCachedVal
+				if hasFormulaTag || formula != "" || fType != "" || fRef != "" || fSI >= 0 || fDT2D || fDTR || fR1 != "" || fR2 != "" || fDel1 || fDel2 {
+					ext := cell.ensureExtra()
+					ext.Formula = formula
+					ext.FormulaType = fType
+					ext.FormulaRef = fRef
+					ext.FormulaSharedIndex = fSI
+					ext.DataTable2D = fDT2D
+					ext.DataTableRow = fDTR
+					ext.DataTableR1 = fR1
+					ext.DataTableR2 = fR2
+					ext.DataTableDel1 = fDel1
+					ext.DataTableDel2 = fDel2
+				}
+				if hasCachedVal {
+					cell.setFlag(cellFlagHasCachedValue, true)
+				}
 				if cmIdx > 0 {
 					if !sr.metaLoaded && sr.xp != nil {
 						sr.metaLoaded = true
@@ -14373,15 +14180,15 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					if sr.metaInfo != nil {
 						if daProp, okDA := sr.metaInfo.dynamicArrayCM[cmIdx]; okDA {
 							cell.DynamicArray = true
-							cell.daHasProps = true
-							cell.daDynamic = daProp.fDynamic
-							cell.daCollapsed = daProp.fCollapsed
+							cell.setFlag(cellFlagDAHasProps, true)
+							cell.setFlag(cellFlagDADynamic, daProp.fDynamic)
+							cell.setFlag(cellFlagDACollapsed, daProp.fCollapsed)
 							if fRef != "" {
-								cell.SpillRef = fRef
+								cell.ensureExtra().SpillRef = fRef
 							}
 						}
 						if sr.metaInfo.pythonCM[cmIdx] {
-							cell.isPython = true
+							cell.setFlag(cellFlagIsPython, true)
 						}
 					}
 				}
@@ -14403,12 +14210,12 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 							if ci, cok := sr.richImages[rvIdx]; cok {
 								cp := ci
 								cp.Data = append([]byte(nil), ci.Data...)
-								cell.Image = &cp
+								cell.ensureExtra().Image = &cp
 							}
 						}
 					}
 				}
-				if sr.hasWPSImages && cell.Image == nil && formula != "" && wantImages {
+				if sr.hasWPSImages && cell.image() == nil && formula != "" && wantImages {
 					if dispID, ok := xlsxExtractDispImgID(formula); ok {
 						if !sr.wpsLoaded && sr.xp != nil {
 							sr.wpsLoaded = true
@@ -14417,7 +14224,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						if ci, cok := sr.wpsImages[dispID]; cok {
 							cp := ci
 							cp.Data = append([]byte(nil), ci.Data...)
-							cell.Image = &cp
+							cell.ensureExtra().Image = &cp
 						}
 					}
 				}
@@ -14426,18 +14233,20 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				}
 				if sr.hyperlinks != nil {
 					if hl, ok := sr.hyperlinks[xlsxMergeKey{row: cellRow, col: cellCol}]; ok {
-						cell.LinkURI = hl.uri
-						cell.LinkLocation = hl.location
-						cell.LinkTooltip = hl.tooltip
+						ext := cell.ensureExtra()
+						ext.LinkURI = hl.uri
+						ext.LinkLocation = hl.location
+						ext.LinkTooltip = hl.tooltip
 					}
 				}
-				if cell.LinkURI == "" && cell.LinkLocation == "" && len(sr.rangeHyperlinks) > 0 {
+				if cell.linkURI() == "" && cell.linkLocation() == "" && len(sr.rangeHyperlinks) > 0 {
 					for i := len(sr.rangeHyperlinks) - 1; i >= 0; i-- {
 						rhl := sr.rangeHyperlinks[i]
 						if cellRow >= rhl.rng.StartRow && cellRow <= rhl.rng.EndRow && cellCol >= rhl.rng.StartCol && cellCol <= rhl.rng.EndCol {
-							cell.LinkURI = rhl.uri
-							cell.LinkLocation = rhl.location
-							cell.LinkTooltip = rhl.tooltip
+							ext := cell.ensureExtra()
+							ext.LinkURI = rhl.uri
+							ext.LinkLocation = rhl.location
+							ext.LinkTooltip = rhl.tooltip
 							break
 						}
 					}
@@ -14468,14 +14277,18 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 							if item, ok := sr.sst.get(si); ok {
 								cell.Raw = item.text
 								cell.Text = item.text
-								cell.Phonetic = item.phonetic
+								if item.phonetic != "" {
+									cell.ensureExtra().Phonetic = item.phonetic
+								}
 								if !sr.cfg.rawMode {
 									if len(item.runs) > 0 {
-										cell.RichText = xlsxCloneRichRuns(item.runs)
+										cell.ensureExtra().RichText = xlsxCloneRichRuns(item.runs)
 									} else if numFmtCode != "" {
 										fv := xlsxFormatTextValue(item.text, numFmtCode, sr.pal)
 										cell.Text = fv.text
-										cell.NumColor = fv.color
+										if fv.color != nil {
+											cell.ensureExtra().NumColor = fv.color
+										}
 									}
 								}
 							}
@@ -14485,14 +14298,18 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					cell.Type = CellString
 					cell.Raw = inlineStr
 					cell.Text = inlineStr
-					cell.Phonetic = inlinePhonetic
+					if inlinePhonetic != "" {
+						cell.ensureExtra().Phonetic = inlinePhonetic
+					}
 					if !sr.cfg.rawMode {
 						if len(inlineRuns) > 0 {
-							cell.RichText = inlineRuns
+							cell.ensureExtra().RichText = inlineRuns
 						} else if numFmtCode != "" {
 							fv := xlsxFormatTextValue(inlineStr, numFmtCode, sr.pal)
 							cell.Text = fv.text
-							cell.NumColor = fv.color
+							if fv.color != nil {
+								cell.ensureExtra().NumColor = fv.color
+							}
 						}
 					}
 				case 1:
@@ -14502,7 +14319,9 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					if !sr.cfg.rawMode && numFmtCode != "" {
 						fv := xlsxFormatTextValue(decoded, numFmtCode, sr.pal)
 						cell.Text = fv.text
-						cell.NumColor = fv.color
+						if fv.color != nil {
+							cell.ensureExtra().NumColor = fv.color
+						}
 					} else {
 						cell.Text = decoded
 					}
@@ -14520,7 +14339,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					cell.Text = rawVal
 				case 'd':
 					cell.Type = CellDate
-					cell.origDateISO = true
+					cell.setFlag(cellFlagOrigDateISO, true)
 					if sr.cfg.rawMode {
 						cell.Raw = rawVal
 						cell.Text = rawVal
@@ -14538,7 +14357,9 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						}
 						fv := xlsxFormatNumberFull(ser, useID, useFmt, sr.xp.date1904, sr.pal)
 						cell.Text = fv.text
-						cell.NumColor = fv.color
+						if fv.color != nil {
+							cell.ensureExtra().NumColor = fv.color
+						}
 					} else {
 						cell.Raw = rawVal
 						cell.Text = rawVal
@@ -14569,7 +14390,9 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 								}
 								res := xlsxFormatNumberFull(fv, numFmtID, numFmtCode, sr.xp.date1904, sr.pal)
 								cell.Text = res.text
-								cell.NumColor = res.color
+								if res.color != nil {
+									cell.ensureExtra().NumColor = res.color
+								}
 							}
 						} else {
 							decoded := decodeXString(rawVal)
@@ -14580,14 +14403,18 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						cell.Type = CellString
 						cell.Raw = inlineStr
 						cell.Text = inlineStr
-						cell.Phonetic = inlinePhonetic
+						if inlinePhonetic != "" {
+							cell.ensureExtra().Phonetic = inlinePhonetic
+						}
 						if !sr.cfg.rawMode {
 							if len(inlineRuns) > 0 {
-								cell.RichText = inlineRuns
+								cell.ensureExtra().RichText = inlineRuns
 							} else if numFmtCode != "" {
 								fv := xlsxFormatTextValue(inlineStr, numFmtCode, sr.pal)
 								cell.Text = fv.text
-								cell.NumColor = fv.color
+								if fv.color != nil {
+									cell.ensureExtra().NumColor = fv.color
+								}
 							}
 						}
 					}
@@ -14615,7 +14442,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					}
 					if pos >= 0 && pos < len(sr.curSparse) && sr.curSparse[pos].col == cellCol {
 						prev := sr.curSparse[pos].cell
-						if !(cell.Type == CellEmpty && cell.Formula == "" && cell.Style == nil && !hasFormulaTag && (prev.Type != CellEmpty || prev.Formula != "" || prev.FormulaType != "")) {
+						if !(cell.Type == CellEmpty && cell.formula() == "" && cell.Style == nil && !hasFormulaTag && (prev.Type != CellEmpty || prev.formula() != "" || prev.formulaType() != "")) {
 							sr.curSparse[pos].cell = cell
 						}
 					}
@@ -14637,9 +14464,9 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 			return sr.curSparse[i].col >= col
 		})
 		if idx < len(sr.curSparse) && sr.curSparse[idx].col == col {
-			fSI := sr.curSparse[idx].cell.FormulaSharedIndex
+			fSI := sr.curSparse[idx].cell.formulaSharedIndex()
 			if master, ok := sr.sharedMasters[fSI]; ok {
-				sr.curSparse[idx].cell.Formula = xlsxShiftFormula(master.formula, rowIdx-master.row, col-master.col)
+				sr.curSparse[idx].cell.ensureExtra().Formula = xlsxShiftFormula(master.formula, rowIdx-master.row, col-master.col)
 			}
 		}
 	}
@@ -14821,11 +14648,8 @@ func (sr *SheetRowReader) fastEnsureSheetBytes(minNeed int) bool {
 		if newCap < 65536 {
 			newCap = 65536
 		}
-		if sc.maxTokenBuf > 0 && newCap > sc.maxTokenBuf {
-			if len(sc.buf) >= sc.maxTokenBuf {
-				return false
-			}
-			newCap = sc.maxTokenBuf
+		if newCap <= len(sc.buf) {
+			return false
 		}
 		nb := make([]byte, newCap)
 		copy(nb, sc.buf[:sc.end])
@@ -14860,9 +14684,6 @@ func (sr *SheetRowReader) fastEnsureSheetBytes(minNeed int) bool {
 func (sr *SheetRowReader) nextFastRowContext(ctx context.Context) (bool, bool) {
 	sc := sr.sc
 	if sc == nil || sc.readErr != nil || sc.capture != nil {
-		return false, false
-	}
-	if sc.maxDepth > 0 && sc.depth+2 >= sc.maxDepth {
 		return false, false
 	}
 	clear(sr.curSparse)
@@ -15701,17 +15522,22 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 		}
 		sf := sr.styleFastAt(styleIdx)
 		var cell Cell
-		cell.Formula = formula
-		cell.FormulaType = fType
-		cell.FormulaRef = fRef
-		cell.FormulaSharedIndex = fSI
-		cell.DataTable2D = fDT2D
-		cell.DataTableRow = fDTR
-		cell.DataTableR1 = fR1
-		cell.DataTableR2 = fR2
-		cell.DataTableDel1 = fDel1
-		cell.DataTableDel2 = fDel2
-		cell.hasCachedValue = hasCachedVal
+		if hasFormulaTag || formula != "" || fType != "" || fRef != "" || fSI >= 0 || fDT2D || fDTR || fR1 != "" || fR2 != "" || fDel1 || fDel2 {
+			ext := cell.ensureExtra()
+			ext.Formula = formula
+			ext.FormulaType = fType
+			ext.FormulaRef = fRef
+			ext.FormulaSharedIndex = fSI
+			ext.DataTable2D = fDT2D
+			ext.DataTableRow = fDTR
+			ext.DataTableR1 = fR1
+			ext.DataTableR2 = fR2
+			ext.DataTableDel1 = fDel1
+			ext.DataTableDel2 = fDel2
+		}
+		if hasCachedVal {
+			cell.setFlag(cellFlagHasCachedValue, true)
+		}
 		if cmIdx > 0 {
 			if !sr.metaLoaded && sr.xp != nil {
 				sr.metaLoaded = true
@@ -15720,15 +15546,15 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 			if sr.metaInfo != nil {
 				if daProp, okDA := sr.metaInfo.dynamicArrayCM[cmIdx]; okDA {
 					cell.DynamicArray = true
-					cell.daHasProps = true
-					cell.daDynamic = daProp.fDynamic
-					cell.daCollapsed = daProp.fCollapsed
+					cell.setFlag(cellFlagDAHasProps, true)
+					cell.setFlag(cellFlagDADynamic, daProp.fDynamic)
+					cell.setFlag(cellFlagDACollapsed, daProp.fCollapsed)
 					if fRef != "" {
-						cell.SpillRef = fRef
+						cell.ensureExtra().SpillRef = fRef
 					}
 				}
 				if sr.metaInfo.pythonCM[cmIdx] {
-					cell.isPython = true
+					cell.setFlag(cellFlagIsPython, true)
 				}
 			}
 		}
@@ -15750,12 +15576,12 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 					if ci, cok := sr.richImages[rvIdx]; cok {
 						cp := ci
 						cp.Data = append([]byte(nil), ci.Data...)
-						cell.Image = &cp
+						cell.ensureExtra().Image = &cp
 					}
 				}
 			}
 		}
-		if sr.hasWPSImages && cell.Image == nil && formula != "" && wantImages {
+		if sr.hasWPSImages && cell.image() == nil && formula != "" && wantImages {
 			if dispID, ok := xlsxExtractDispImgID(formula); ok {
 				if !sr.wpsLoaded && sr.xp != nil {
 					sr.wpsLoaded = true
@@ -15764,7 +15590,7 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 				if ci, cok := sr.wpsImages[dispID]; cok {
 					cp := ci
 					cp.Data = append([]byte(nil), ci.Data...)
-					cell.Image = &cp
+					cell.ensureExtra().Image = &cp
 				}
 			}
 		}
@@ -15773,18 +15599,20 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 		}
 		if sr.hyperlinks != nil {
 			if hl, ok := sr.hyperlinks[xlsxMergeKey{row: cellRow, col: cellCol}]; ok {
-				cell.LinkURI = hl.uri
-				cell.LinkLocation = hl.location
-				cell.LinkTooltip = hl.tooltip
+				ext := cell.ensureExtra()
+				ext.LinkURI = hl.uri
+				ext.LinkLocation = hl.location
+				ext.LinkTooltip = hl.tooltip
 			}
 		}
-		if cell.LinkURI == "" && cell.LinkLocation == "" && len(sr.rangeHyperlinks) > 0 {
+		if cell.linkURI() == "" && cell.linkLocation() == "" && len(sr.rangeHyperlinks) > 0 {
 			for i := len(sr.rangeHyperlinks) - 1; i >= 0; i-- {
 				rhl := sr.rangeHyperlinks[i]
 				if cellRow >= rhl.rng.StartRow && cellRow <= rhl.rng.EndRow && cellCol >= rhl.rng.StartCol && cellCol <= rhl.rng.EndCol {
-					cell.LinkURI = rhl.uri
-					cell.LinkLocation = rhl.location
-					cell.LinkTooltip = rhl.tooltip
+					ext := cell.ensureExtra()
+					ext.LinkURI = rhl.uri
+					ext.LinkLocation = rhl.location
+					ext.LinkTooltip = rhl.tooltip
 					break
 				}
 			}
@@ -15811,14 +15639,18 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 					if item, ok := sr.sst.get(si); ok {
 						cell.Raw = item.text
 						cell.Text = item.text
-						cell.Phonetic = item.phonetic
+						if item.phonetic != "" {
+							cell.ensureExtra().Phonetic = item.phonetic
+						}
 						if !sr.cfg.rawMode {
 							if len(item.runs) > 0 {
-								cell.RichText = xlsxCloneRichRuns(item.runs)
+								cell.ensureExtra().RichText = xlsxCloneRichRuns(item.runs)
 							} else if sf.numFmtCode != "" {
 								fv := xlsxFormatTextValue(item.text, sf.numFmtCode, sr.pal)
 								cell.Text = fv.text
-								cell.NumColor = fv.color
+								if fv.color != nil {
+									cell.ensureExtra().NumColor = fv.color
+								}
 							}
 						}
 					}
@@ -15831,7 +15663,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 			if !sr.cfg.rawMode && sf.numFmtCode != "" {
 				fv := xlsxFormatTextValue(inlineStr, sf.numFmtCode, sr.pal)
 				cell.Text = fv.text
-				cell.NumColor = fv.color
+				if fv.color != nil {
+					cell.ensureExtra().NumColor = fv.color
+				}
 			}
 		case 1:
 			decoded := decodeXString(rawVal)
@@ -15840,7 +15674,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 			if !sr.cfg.rawMode && sf.numFmtCode != "" {
 				fv := xlsxFormatTextValue(decoded, sf.numFmtCode, sr.pal)
 				cell.Text = fv.text
-				cell.NumColor = fv.color
+				if fv.color != nil {
+					cell.ensureExtra().NumColor = fv.color
+				}
 			} else {
 				cell.Text = decoded
 			}
@@ -15858,7 +15694,7 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 			cell.Text = rawVal
 		case 'd':
 			cell.Type = CellDate
-			cell.origDateISO = true
+			cell.setFlag(cellFlagOrigDateISO, true)
 			if sr.cfg.rawMode {
 				cell.Raw = rawVal
 				cell.Text = rawVal
@@ -15876,7 +15712,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 				}
 				fv := xlsxFormatNumberFull(ser, useID, useFmt, sr.xp.date1904, sr.pal)
 				cell.Text = fv.text
-				cell.NumColor = fv.color
+				if fv.color != nil {
+					cell.ensureExtra().NumColor = fv.color
+				}
 			} else {
 				cell.Raw = rawVal
 				cell.Text = rawVal
@@ -15920,7 +15758,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 						cell.Type = CellNumber
 						res := xlsxFormatNumberFull(fv, sf.numFmtID, sf.numFmtCode, sr.xp.date1904, sr.pal)
 						cell.Text = res.text
-						cell.NumColor = res.color
+						if res.color != nil {
+							cell.ensureExtra().NumColor = res.color
+						}
 					} else {
 						rawVal = string(rawBytes)
 						rawBytes = nil
@@ -15941,7 +15781,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 							}
 							res := xlsxFormatNumberFull(fv, sf.numFmtID, sf.numFmtCode, sr.xp.date1904, sr.pal)
 							cell.Text = res.text
-							cell.NumColor = res.color
+							if res.color != nil {
+								cell.ensureExtra().NumColor = res.color
+							}
 						}
 					} else {
 						rawVal = string(rawBytes)
@@ -15972,7 +15814,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 							}
 							res := xlsxFormatNumberFull(fv, sf.numFmtID, sf.numFmtCode, sr.xp.date1904, sr.pal)
 							cell.Text = res.text
-							cell.NumColor = res.color
+							if res.color != nil {
+								cell.ensureExtra().NumColor = res.color
+							}
 						}
 					} else {
 						cell.Type = CellString
@@ -15986,7 +15830,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 				if !sr.cfg.rawMode && sf.numFmtCode != "" {
 					fv := xlsxFormatTextValue(inlineStr, sf.numFmtCode, sr.pal)
 					cell.Text = fv.text
-					cell.NumColor = fv.color
+					if fv.color != nil {
+						cell.ensureExtra().NumColor = fv.color
+					}
 				}
 			}
 		}
@@ -16012,7 +15858,7 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 		}
 		if posIdx >= 0 && posIdx < len(sr.curSparse) && sr.curSparse[posIdx].col == cellCol {
 			prev := sr.curSparse[posIdx].cell
-			if !(cell.Type == CellEmpty && cell.Formula == "" && len(formulaBytes) == 0 && cell.Style == nil && !hasFormulaTag && (prev.Type != CellEmpty || prev.Formula != "" || len(sr.curSparse[posIdx].formulaBytes) > 0 || prev.FormulaType != "")) {
+			if !(cell.Type == CellEmpty && cell.formula() == "" && len(formulaBytes) == 0 && cell.Style == nil && !hasFormulaTag && (prev.Type != CellEmpty || prev.formula() != "" || len(sr.curSparse[posIdx].formulaBytes) > 0 || prev.formulaType() != "")) {
 				sr.curSparse[posIdx].cell = cell
 				sr.curSparse[posIdx].rawBytes = rawBytes
 				sr.curSparse[posIdx].formulaBytes = formulaBytes
@@ -16027,9 +15873,9 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 			return sr.curSparse[i].col >= col
 		})
 		if idx < len(sr.curSparse) && sr.curSparse[idx].col == col {
-			fSI := sr.curSparse[idx].cell.FormulaSharedIndex
+			fSI := sr.curSparse[idx].cell.formulaSharedIndex()
 			if master, ok := sr.sharedMasters[fSI]; ok {
-				sr.curSparse[idx].cell.Formula = xlsxShiftFormula(master.formula, rowIdx-master.row, col-master.col)
+				sr.curSparse[idx].cell.ensureExtra().Formula = xlsxShiftFormula(master.formula, rowIdx-master.row, col-master.col)
 			}
 		}
 	}
@@ -16256,7 +16102,7 @@ func (sr *SheetRowReader) MergedCells() ([]CellRange, error) {
 			if err != nil {
 				return nil, err
 			}
-			merges, perr := xlsxStreamScanMergesFromReaderWithPkg(rc, sr.xp.pkg)
+			merges, perr := xlsxStreamScanMergesFromReader(rc)
 			_ = rc.Close()
 			if perr != nil {
 				return nil, perr
@@ -16291,7 +16137,6 @@ func (sr *SheetRowReader) Columns() ([]SheetColumnMeta, error) {
 				return nil, err
 			}
 			sc := newXMLStreamScanner(rc)
-			sc.applyOPCPackageLimits(sr.xp.pkg)
 			for sc.next() {
 				ev := sc.event()
 				if ev == xmlEnd && sc.isLocal("cols") {
@@ -16480,7 +16325,7 @@ func (sr *SheetRowReader) ensureHyperlinks() {
 			relMap[rel.ID] = rel
 		}
 	}
-	hl, rhl, hlErr := xlsxStreamParseHyperlinksFromReaderWithPkg(hrc, relMap, sr.xp.pkg)
+	hl, rhl, hlErr := xlsxStreamParseHyperlinksFromReader(hrc, relMap)
 	_ = hrc.Close()
 	if hlErr != nil {
 		if sr.err == nil {
@@ -16495,23 +16340,25 @@ func (sr *SheetRowReader) ensureHyperlinks() {
 	}
 	for i := range sr.curSparse {
 		it := &sr.curSparse[i]
-		if it.cell.LinkURI != "" || it.cell.LinkLocation != "" {
+		if it.cell.linkURI() != "" || it.cell.linkLocation() != "" {
 			continue
 		}
 		if hl != nil {
 			if h, ok := hl[xlsxMergeKey{row: sr.curRowIdx, col: it.col}]; ok {
-				it.cell.LinkURI = h.uri
-				it.cell.LinkLocation = h.location
-				it.cell.LinkTooltip = h.tooltip
+				ext := it.cell.ensureExtra()
+				ext.LinkURI = h.uri
+				ext.LinkLocation = h.location
+				ext.LinkTooltip = h.tooltip
 				continue
 			}
 		}
 		for ri := len(rhl) - 1; ri >= 0; ri-- {
 			rh := rhl[ri]
 			if sr.curRowIdx >= rh.rng.StartRow && sr.curRowIdx <= rh.rng.EndRow && it.col >= rh.rng.StartCol && it.col <= rh.rng.EndCol {
-				it.cell.LinkURI = rh.uri
-				it.cell.LinkLocation = rh.location
-				it.cell.LinkTooltip = rh.tooltip
+				ext := it.cell.ensureExtra()
+				ext.LinkURI = rh.uri
+				ext.LinkLocation = rh.location
+				ext.LinkTooltip = rh.tooltip
 				break
 			}
 		}
@@ -16528,16 +16375,18 @@ func (sr *SheetRowReader) materializeCell(it *xlsxStreamSparseCell) Cell {
 		it.cell.Raw = c.Raw
 		it.rawBytes = nil
 	}
-	if c.Formula == "" && len(it.formulaBytes) > 0 {
+	if c.formula() == "" && len(it.formulaBytes) > 0 {
 		fb := it.formulaBytes
+		var f string
 		if bytes.IndexByte(fb, '&') >= 0 {
-			c.Formula = decodeXString(decodeXMLText(fb))
+			f = decodeXString(decodeXMLText(fb))
 		} else if bytes.Contains(fb, xlsxFastXEsc) {
-			c.Formula = decodeXString(string(fb))
+			f = decodeXString(string(fb))
 		} else {
-			c.Formula = string(fb)
+			f = string(fb)
 		}
-		it.cell.Formula = c.Formula
+		it.cell.ensureExtra().Formula = f
+		c = it.cell
 		it.formulaBytes = nil
 	}
 	return c
@@ -16556,7 +16405,7 @@ func (sr *SheetRowReader) SparseCells() map[int]Cell {
 	for i := range sr.curSparse {
 		it := &sr.curSparse[i]
 		cell := sr.materializeCell(it)
-		if cell.Type != CellEmpty || cell.Formula != "" || cell.Style != nil || cell.Raw != "" || cell.Text != "" || cell.Image != nil || cell.IsCheckbox || cell.LinkURI != "" || cell.LinkLocation != "" {
+		if cell.Type != CellEmpty || cell.formula() != "" || cell.Style != nil || cell.Raw != "" || cell.Text != "" || cell.image() != nil || cell.IsCheckbox || cell.linkURI() != "" || cell.linkLocation() != "" {
 			out[it.col] = xlsxCloneCell(cell)
 		}
 	}
@@ -16608,21 +16457,6 @@ func (sr *SheetRowReader) RowStyle() *CellStyle {
 	return sr.curRowStyle.Clone()
 }
 
-// denseColCap 返回当前流式行读取器在Cells与Values中允许稠密展开的最大列索引（-1表示不限）
-// 返回: int 最大稠密0基列号（-1表示不限）
-func (sr *SheetRowReader) denseColCap() int {
-	if sr.cfg.maxDenseCols < 0 {
-		return -1
-	}
-	if sr.cfg.maxDenseCols > 0 {
-		return sr.cfg.maxDenseCols - 1
-	}
-	if sr.xp != nil && sr.xp.pkg != nil && sr.xp.pkg.rawMaxPartBytes < 0 {
-		return -1
-	}
-	return xlsxStreamMaxSafeCol
-}
-
 // Cells 返回当前行按0基列号对齐的单元格深拷贝切片（行内共享只读样式按指针去重克隆）
 // 返回: []Cell 按0基列号对齐的单元格深拷贝切片
 func (sr *SheetRowReader) Cells() []Cell {
@@ -16632,18 +16466,14 @@ func (sr *SheetRowReader) Cells() []Cell {
 	if sr.hlPending {
 		sr.ensureHyperlinks()
 	}
-	capCol := sr.denseColCap()
 	maxCol := -1
 	for _, it := range sr.curSparse {
-		if it.col >= 0 && (capCol < 0 || it.col <= capCol) && it.col > maxCol {
+		if it.col >= 0 && it.col > maxCol {
 			maxCol = it.col
 		}
 	}
 	if maxCol < 0 {
 		return nil
-	}
-	if capCol >= 0 && maxCol > capCol {
-		maxCol = capCol
 	}
 	out := make([]Cell, maxCol+1)
 	var styleClones map[*CellStyle]*CellStyle
@@ -16664,27 +16494,8 @@ func (sr *SheetRowReader) Cells() []Cell {
 					cp.Style = cs
 				}
 			}
-			if len(c.RichText) > 0 {
-				cp.RichText = xlsxCloneRichRuns(c.RichText)
-			}
-			if len(c.PhoneticRuns) > 0 {
-				cp.PhoneticRuns = append([]CellPhoneticRun(nil), c.PhoneticRuns...)
-			}
-			if c.PhoneticProperties != nil {
-				pp := *c.PhoneticProperties
-				cp.PhoneticProperties = &pp
-			}
-			if c.Image != nil {
-				im := *c.Image
-				im.Data = bytes.Clone(c.Image.Data)
-				cp.Image = &im
-			}
-			if c.NumColor != nil {
-				nc := *c.NumColor
-				cp.NumColor = &nc
-			}
-			if c.RichValue != nil {
-				cp.RichValue = xlsxCloneCellRichValue(c.RichValue)
+			if c.Extra != nil {
+				cp.Extra = xlsxCloneCellExtra(c.Extra)
 			}
 			out[it.col] = cp
 		}
@@ -16698,18 +16509,14 @@ func (sr *SheetRowReader) Values() []string {
 	if sr == nil || sr.closed || len(sr.curSparse) == 0 {
 		return nil
 	}
-	capCol := sr.denseColCap()
 	maxCol := -1
 	for _, it := range sr.curSparse {
-		if it.col >= 0 && (capCol < 0 || it.col <= capCol) && it.col > maxCol {
+		if it.col >= 0 && it.col > maxCol {
 			maxCol = it.col
 		}
 	}
 	if maxCol < 0 {
 		return nil
-	}
-	if capCol >= 0 && maxCol > capCol {
-		maxCol = capCol
 	}
 	out := make([]string, maxCol+1)
 	for _, it := range sr.curSparse {

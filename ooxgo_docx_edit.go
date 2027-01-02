@@ -988,9 +988,9 @@ func docxDocHasSpecialMailMergeFields(d *WordDocument) bool {
 		return false
 	}
 	found := false
-	var checkInstr func(instr string, depth int) bool
-	checkInstr = func(instr string, depth int) bool {
-		if depth > 16 || strings.TrimSpace(instr) == "" {
+	var checkInstr func(instr string) bool
+	checkInstr = func(instr string) bool {
+		if strings.TrimSpace(instr) == "" {
 			return false
 		}
 		fp := docxParseFieldInstruction(strings.TrimSpace(instr))
@@ -1013,7 +1013,7 @@ func docxDocHasSpecialMailMergeFields(d *WordDocument) bool {
 			if end < 0 {
 				break
 			}
-			if checkInstr(instr[idx+1:end], depth+1) {
+			if checkInstr(instr[idx+1 : end]) {
 				return true
 			}
 			pos = end + 1
@@ -1022,7 +1022,7 @@ func docxDocHasSpecialMailMergeFields(d *WordDocument) bool {
 	}
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "run" && node.Run != nil && strings.TrimSpace(node.Run.FieldInstr) != "" {
-			if checkInstr(node.Run.FieldInstr, 0) {
+			if checkInstr(node.Run.FieldInstr) {
 				found = true
 				return false
 			}
@@ -2345,7 +2345,19 @@ func docxPaintPtrEqual(a, b *ScenePaint) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData)
+	if a.Kind != b.Kind || a.Color != b.Color {
+		return false
+	}
+	var bgA, bgB gfxgo.Color
+	var patA, patB string
+	var imgA, imgB []byte
+	if a.Extra != nil {
+		bgA, patA, imgA = a.Extra.BackgroundColor, a.Extra.Pattern, a.Extra.ImageData
+	}
+	if b.Extra != nil {
+		bgB, patB, imgB = b.Extra.BackgroundColor, b.Extra.Pattern, b.Extra.ImageData
+	}
+	return bgA == bgB && patA == patB && bytes.Equal(imgA, imgB)
 }
 
 // docxStrokePtrEqual 判断两个SceneStroke边框描边指针是否一致
@@ -2355,14 +2367,15 @@ func docxStrokePtrEqual(a, b *SceneStroke) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if math.Abs(a.Width-b.Width) > 0.01 || a.Cap != b.Cap || a.Join != b.Join || a.Compound != b.Compound || a.Align != b.Align || len(a.Dash) != len(b.Dash) {
+	dashA, dashB := a.dash(), b.dash()
+	if math.Abs(a.Width-b.Width) > 0.01 || a.Cap != b.Cap || a.Join != b.Join || a.compound() != b.compound() || a.align() != b.align() || len(dashA) != len(dashB) {
 		return false
 	}
 	if !docxPaintPtrEqual(&a.Paint, &b.Paint) {
 		return false
 	}
-	for i := range a.Dash {
-		if math.Abs(a.Dash[i]-b.Dash[i]) > 0.01 {
+	for i := range dashA {
+		if math.Abs(dashA[i]-dashB[i]) > 0.01 {
 			return false
 		}
 	}
@@ -13271,9 +13284,9 @@ func (d *WordDocument) MailMergeFieldNames() []string {
 			out = append(out, n)
 		}
 	}
-	var inspectInstr func(instr string, depth int)
-	inspectInstr = func(instr string, depth int) {
-		if depth > 16 || strings.TrimSpace(instr) == "" {
+	var inspectInstr func(instr string)
+	inspectInstr = func(instr string) {
+		if strings.TrimSpace(instr) == "" {
 			return
 		}
 		fp := docxParseFieldInstruction(strings.TrimSpace(instr))
@@ -13306,18 +13319,18 @@ func (d *WordDocument) MailMergeFieldNames() []string {
 			if end < 0 {
 				break
 			}
-			inspectInstr(instr[idx+1:end], depth+1)
+			inspectInstr(instr[idx+1 : end])
 			pos = end + 1
 		}
 	}
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "run" && node.Run != nil && strings.TrimSpace(node.Run.FieldInstr) != "" {
-			inspectInstr(node.Run.FieldInstr, 0)
+			inspectInstr(node.Run.FieldInstr)
 			for _, tr := range node.Run.IfTrueRuns {
-				inspectInstr(tr.FieldInstr, 0)
+				inspectInstr(tr.FieldInstr)
 			}
 			for _, fr := range node.Run.IfFalseRuns {
-				inspectInstr(fr.FieldInstr, 0)
+				inspectInstr(fr.FieldInstr)
 			}
 		}
 		return true

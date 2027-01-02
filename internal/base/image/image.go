@@ -19,7 +19,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	stdimg "image"
 	"image/color"
@@ -32,25 +31,9 @@ import (
 	"math/bits"
 	"strings"
 
-	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/gfxgo/svg"
 	"github.com/xiaoqidun/jxrgo"
 )
-
-// 解码像素、内部缓冲与压缩放大防护边界常量
-const (
-	maxDecodePixels             = uint64(1) << (25 + (^uint(0)>>63)*3)
-	maxDecodeAllocBytes         = uint64(1) << (27 + (^uint(0)>>63)*3)
-	maxUncheckedAmplifyPixels   = uint64(4) << 20
-	maxUncheckedAllocBytes      = uint64(4) << 20
-	maxAmplifyPixelsPerByte     = uint64(4096)
-	maxVP8LPackedPixelsPerByte  = uint64(8192)
-	maxVP8LAmplifyPixelsPerByte = maxVP8LPackedPixelsPerByte * 8
-	maxGzipMetafileBytes        = 64 << 20
-)
-
-// ErrLimitExceeded 表示图像尺寸、像素缓冲或解压体量超出当前生效资源上限
-var ErrLimitExceeded = errors.New("image decode limit exceeded")
 
 // Info 保存图像格式、像素尺寸与物理DPI分辨率信息
 type Info struct {
@@ -61,28 +44,10 @@ type Info struct {
 	DPIY   float64
 }
 
-// resolvedLimits 保存规范化后的像素、内存与压缩元文件解压上限状态
-type resolvedLimits struct {
-	isDefault    bool
-	checkPixels  bool
-	maxPixels    uint64
-	checkMemory  bool
-	maxMemory    uint64
-	checkGzip    bool
-	maxGzipBytes int64
-}
-
 // Detect 按文件魔数与头结构识别常见光栅与矢量图像格式
 // 入参: data 图像原始字节切片
 // 返回: string 识别到的图像格式名，无法识别返回空串
 func Detect(data []byte) string {
-	return DetectWithLimits(data, 0)
-}
-
-// DetectWithLimits 按文件魔数与头结构识别图像格式并按maxMemoryBytes控制EMZ/WMZ解压上限（0采用默认64MiB，负值不限）
-// 入参: data 图像原始字节切片, maxMemoryBytes 可选压缩元文件解压内存上限
-// 返回: string 识别到的图像格式名，无法识别返回空串
-func DetectWithLimits(data []byte, maxMemoryBytes int64) string {
 	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
 		return "png"
 	}
@@ -108,12 +73,7 @@ func DetectWithLimits(data []byte, maxMemoryBytes int64) string {
 		return mf
 	}
 	if isGzipData(data) {
-		checkGzip := maxMemoryBytes >= 0
-		maxGzip := int64(maxGzipMetafileBytes)
-		if maxMemoryBytes > 0 {
-			maxGzip = maxMemoryBytes
-		}
-		if _, mf, err := gunzipMetafileHeaderWithLimit(context.Background(), data, checkGzip, maxGzip); err == nil {
+		if _, mf, err := gunzipMetafileHeader(context.Background(), data); err == nil {
 			return mf
 		}
 	}
@@ -142,22 +102,21 @@ func DecodeConfig(data []byte) (stdimg.Config, string, error) {
 // 入参: data 图像原始字节切片
 // 返回: Info 图像格式、尺寸与分辨率信息, error 探测或格式错误
 func Probe(data []byte) (Info, error) {
-	return ProbeWithLimits(context.Background(), data, 0, 0)
+	return ProbeContext(context.Background(), data)
 }
 
-// ProbeWithLimits 携带上下文与像素/内存限额探测图像格式、尺寸与物理DPI（0采用默认上限，负值关闭限额）
-// 入参: ctx 取消上下文, data 图像原始字节切片, maxPixels 像素上限, maxMemoryBytes 内存与解压上限
-// 返回: Info 图像格式、尺寸与分辨率信息, error 探测、限额、取消或格式错误
-func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes int64) (Info, error) {
+// ProbeContext 携带上下文探测图像格式、尺寸与物理DPI
+// 入参: ctx 取消上下文, data 图像原始字节切片
+// 返回: Info 图像格式、尺寸与分辨率信息, error 探测、取消或格式错误
+func ProbeContext(ctx context.Context, data []byte) (Info, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return Info{}, err
 	}
-	lim := resolveDecodeLimits(maxPixels, maxMemoryBytes)
 	if isGzipData(data) {
-		hdr, format, err := gunzipMetafileHeaderWithLimit(ctx, data, lim.checkGzip, lim.maxGzipBytes)
+		hdr, format, err := gunzipMetafileHeader(ctx, data)
 		if err != nil {
 			return Info{}, err
 		}
@@ -166,11 +125,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 		}
 		return probeWMF(hdr), nil
 	}
-	detectMem := int64(-1)
-	if lim.checkGzip {
-		detectMem = lim.maxGzipBytes
-	}
-	format := DetectWithLimits(data, detectMem)
+	format := Detect(data)
 	switch format {
 	case "png":
 		cfg, err := png.DecodeConfig(bytes.NewReader(data))
@@ -196,7 +151,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 		if err != nil {
 			return Info{}, err
 		}
-		w, h, _, _, _, err := scanGIFFrameBoundsWithLimits(ctx, data, cfg.Width, cfg.Height, lim, false)
+		w, h, _, _, _, err := scanGIFFrameBounds(ctx, data, cfg.Width, cfg.Height)
 		if err != nil {
 			return Info{}, err
 		}
@@ -212,31 +167,21 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 	case "webp":
 		return probeWebP(data)
 	case "jxr":
-		dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsForLimits(len(data), resolvedLimits{}))
+		dec, err := jxrgo.NewDecoderBytes(ctx, data, nil)
 		if err != nil {
-			return Info{}, wrapJXRError(err)
+			return Info{}, err
 		}
 		defer dec.Close()
 		ji := dec.Info()
 		return Info{Format: "jxr", Width: ji.Bounds.Dx(), Height: ji.Bounds.Dy(), DPIX: ji.Resolution.X, DPIY: ji.Resolution.Y}, nil
 	case "svg":
-		var svgLim gfxgo.Limits
-		if maxPixels > 0 {
-			svgLim.MaxPixels = maxPixels
-		}
-		if maxMemoryBytes > 0 {
-			svgLim.MaxMemoryBytes = maxMemoryBytes
-		}
-		doc, err := svg.Parse(ctx, bytes.NewReader(data), svg.DecodeOptions{Limits: svgLim})
+		doc, err := svg.Parse(ctx, bytes.NewReader(data), svg.DecodeOptions{})
 		if err != nil {
-			if errors.Is(err, gfxgo.ErrLimit) {
-				return Info{}, fmt.Errorf("%w: %w", ErrLimitExceeded, err)
-			}
 			return Info{}, err
 		}
 		w, h := doc.Width(), doc.Height()
 		if math.IsInf(w, 1) || math.IsInf(h, 1) {
-			return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
+			return Info{}, fmt.Errorf("svg dimensions overflow")
 		}
 		if math.IsNaN(w) || math.IsInf(w, -1) || w <= 0 {
 			w = 0
@@ -249,7 +194,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 				if w == 0 {
 					vbW := vb.Max.X - vb.Min.X
 					if math.IsInf(vbW, 1) {
-						return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
+						return Info{}, fmt.Errorf("svg dimensions overflow")
 					}
 					if !math.IsNaN(vbW) && !math.IsInf(vbW, -1) && vbW > 0 {
 						w = vbW
@@ -258,7 +203,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 				if h == 0 {
 					vbH := vb.Max.Y - vb.Min.Y
 					if math.IsInf(vbH, 1) {
-						return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
+						return Info{}, fmt.Errorf("svg dimensions overflow")
 					}
 					if !math.IsNaN(vbH) && !math.IsInf(vbH, -1) && vbH > 0 {
 						h = vbH
@@ -269,7 +214,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 		iw, okW := roundSVGDim(w)
 		ih, okH := roundSVGDim(h)
 		if !okW || !okH {
-			return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
+			return Info{}, fmt.Errorf("svg dimensions overflow")
 		}
 		return Info{Format: "svg", Width: iw, Height: ih}, nil
 	case "emf":
@@ -285,42 +230,36 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 // 入参: data 图像原始字节切片
 // 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码或不支持的格式错误
 func Decode(data []byte) (*stdimg.RGBA, Info, error) {
-	return DecodeWithLimits(context.Background(), data, 0, 0)
+	return DecodeContext(context.Background(), data)
 }
 
-// DecodeWithLimits 携带上下文与像素/内存上限将PNG/JPEG/GIF/BMP/TIFF/WebP/JXR图像解码为预乘*image.RGBA（0采用默认，负值不限）
-// 入参: ctx 取消上下文, data 图像原始字节切片, maxPixels 像素上限, maxMemoryBytes 内存上限
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码、限额、取消或不支持的格式错误
-func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes int64) (*stdimg.RGBA, Info, error) {
+// DecodeContext 携带上下文将PNG/JPEG/GIF/BMP/TIFF/WebP/JXR图像解码为预乘*image.RGBA
+// 入参: ctx 取消上下文, data 图像原始字节切片
+// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码、取消或不支持的格式错误
+func DecodeContext(ctx context.Context, data []byte) (*stdimg.RGBA, Info, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, Info{}, err
 	}
-	lim := resolveDecodeLimits(maxPixels, maxMemoryBytes)
-	info, err := ProbeWithLimits(ctx, data, maxPixels, maxMemoryBytes)
+	info, err := ProbeContext(ctx, data)
 	if err != nil {
 		return nil, Info{}, err
 	}
 	switch info.Format {
 	case "png", "jpeg", "bmp", "tiff", "webp":
-		if derr := checkRasterStreamSizeWithLimits(info.Format, info.Width, info.Height, len(data), lim); derr != nil {
+		if derr := checkDecodeDimensions(info.Width, info.Height); derr != nil {
 			return nil, Info{}, derr
 		}
 	case "jxr":
 	case "gif":
-		if derr := checkDecodeDimensionsWithLimits(info.Width, info.Height, lim); derr != nil {
+		if derr := checkDecodeDimensions(info.Width, info.Height); derr != nil {
 			return nil, Info{}, derr
 		}
-		_, _, firstW, firstH, hasFrame, ferr := scanGIFFrameBoundsWithLimits(ctx, data, info.Width, info.Height, lim, true)
+		_, _, _, _, _, ferr := scanGIFFrameBounds(ctx, data, info.Width, info.Height)
 		if ferr != nil {
 			return nil, Info{}, ferr
-		}
-		if hasFrame {
-			if derr := checkRasterStreamSizeWithLimits("gif", firstW, firstH, len(data), lim); derr != nil {
-				return nil, Info{}, derr
-			}
 		}
 	default:
 		return nil, Info{}, fmt.Errorf("cannot raster decode format %q", info.Format)
@@ -341,7 +280,7 @@ func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryByte
 			return nil, Info{}, cerr
 		}
 		b := src.Bounds()
-		if derr := checkDecodeDimensionsWithLimits(b.Dx(), b.Dy(), lim); derr != nil {
+		if derr := checkDecodeDimensions(b.Dx(), b.Dy()); derr != nil {
 			return nil, Info{}, derr
 		}
 		rgba := toRGBA(src)
@@ -359,25 +298,22 @@ func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryByte
 	case "gif":
 		src, err = gif.Decode(bytes.NewReader(data))
 	case "bmp":
-		rgba, berr := decodeBMPWithLimits(ctx, data, lim)
+		rgba, berr := decodeBMP(ctx, data)
 		if berr != nil {
 			return nil, Info{}, berr
 		}
 		return rgba, info, nil
 	case "tiff":
-		return decodeTIFFWithLimits(ctx, data, lim)
+		return decodeTIFF(ctx, data)
 	case "webp":
-		return decodeWebPWithLimits(ctx, data, lim)
+		return decodeWebP(ctx, data)
 	case "jxr":
-		dec, derr := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsForLimits(len(data), lim))
+		dec, derr := jxrgo.NewDecoderBytes(ctx, data, nil)
 		if derr != nil {
-			return nil, Info{}, wrapJXRError(derr)
+			return nil, Info{}, derr
 		}
 		defer dec.Close()
 		src, err = dec.DecodeDisplay(ctx)
-		if err != nil {
-			err = wrapJXRError(err)
-		}
 	}
 	if err != nil {
 		return nil, Info{}, err
@@ -386,7 +322,7 @@ func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryByte
 		return nil, Info{}, cerr
 	}
 	b := src.Bounds()
-	if derr := checkDecodeDimensionsWithLimits(b.Dx(), b.Dy(), lim); derr != nil {
+	if derr := checkDecodeDimensions(b.Dx(), b.Dy()); derr != nil {
 		return nil, Info{}, derr
 	}
 	rgba := toRGBA(src)
@@ -438,74 +374,10 @@ func detectRawMetafile(data []byte) string {
 	return ""
 }
 
-// resolveDecodeLimits 将调用方像素与内存限额参数规范化为生效上限结构（全0采用默认，单侧设置或负值不启用另一侧默认上限）
-// 入参: maxPixels 像素上限, maxMemoryBytes 内存上限
-// 返回: resolvedLimits 规范化后的资源上限
-func resolveDecodeLimits(maxPixels, maxMemoryBytes int64) resolvedLimits {
-	if maxPixels == 0 && maxMemoryBytes == 0 {
-		return resolvedLimits{
-			isDefault:    true,
-			checkPixels:  true,
-			maxPixels:    maxDecodePixels,
-			checkMemory:  true,
-			maxMemory:    maxDecodeAllocBytes,
-			checkGzip:    true,
-			maxGzipBytes: maxGzipMetafileBytes,
-		}
-	}
-	var lim resolvedLimits
-	if maxPixels > 0 {
-		lim.checkPixels = true
-		lim.maxPixels = uint64(maxPixels)
-	}
-	if maxMemoryBytes > 0 {
-		lim.checkMemory = true
-		lim.maxMemory = uint64(maxMemoryBytes)
-		lim.checkGzip = true
-		lim.maxGzipBytes = maxMemoryBytes
-	}
-	return lim
-}
-
-// jxrDecodeOptionsForLimits 将规范化资源上限转换为jxrgo解码选项并使默认像素上限对齐全库256MP
-// 入参: dataLen 输入字节长度, lim 规范化后的资源上限
-// 返回: *jxrgo.DecodeOptions 对应的jxrgo解码选项
-func jxrDecodeOptionsForLimits(dataLen int, lim resolvedLimits) *jxrgo.DecodeOptions {
-	jl := jxrgo.DefaultLimits()
-	if lim.checkPixels {
-		jl.MaxPixels = lim.maxPixels
-	} else {
-		jl.MaxPixels = uint64(math.MaxInt) / 4
-	}
-	if lim.checkMemory {
-		jl.MaxMemoryBytes = lim.maxMemory
-	} else {
-		jl.MaxMemoryBytes = uint64(math.MaxInt) / 2
-	}
-	if uint64(dataLen) > jl.MaxInputBytes && (!lim.checkMemory || uint64(dataLen) <= lim.maxMemory) {
-		jl.MaxInputBytes = uint64(dataLen)
-	}
-	return &jxrgo.DecodeOptions{Limits: jl}
-}
-
-// wrapJXRError 将jxrgo资源限额错误统一包装为ErrLimitExceeded以保持全格式限额错误契约一致
-// 入参: err 底层jxrgo返回错误
-// 返回: error 包装后的错误（非限额错误原样返回）
-func wrapJXRError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var limErr *jxrgo.LimitError
-	if errors.Is(err, jxrgo.ErrLimit) || errors.As(err, &limErr) {
-		return fmt.Errorf("%w: %w", ErrLimitExceeded, err)
-	}
-	return err
-}
-
-// gunzipMetafileHeaderWithLimit 携带取消上下文按指定解压上限探测Gzip压缩元文件头部并保留取消与超限错误类型
-// 入参: ctx 取消上下文, data Gzip压缩字节切片, checkLimit 是否校验解压总字节上限, maxBytes 允许的最大解压字节数
-// 返回: []byte 解压后的元文件头部探头字节, string 识别到的格式名("emf"或"wmf"), error 取消、超限或格式错误
-func gunzipMetafileHeaderWithLimit(ctx context.Context, data []byte, checkLimit bool, maxBytes int64) ([]byte, string, error) {
+// gunzipMetafileHeader 携带取消上下文探测Gzip压缩元文件头部
+// 入参: ctx 取消上下文, data Gzip压缩字节切片
+// 返回: []byte 解压后的元文件头部探头字节, string 识别到的格式名("emf"或"wmf"), error 取消或格式错误
+func gunzipMetafileHeader(ctx context.Context, data []byte) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -529,33 +401,6 @@ func gunzipMetafileHeaderWithLimit(ctx context.Context, data []byte, checkLimit 
 	format := detectRawMetafile(hdr[:n])
 	if format == "" {
 		return nil, "", fmt.Errorf("unsupported image format")
-	}
-	if checkLimit {
-		if int64(n) > maxBytes {
-			return nil, "", fmt.Errorf("%w: compressed metafile exceeds limit %d", ErrLimitExceeded, maxBytes)
-		}
-		if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-			var buf [32 << 10]byte
-			total := int64(n)
-			for {
-				if err := ctx.Err(); err != nil {
-					return nil, "", err
-				}
-				nr, cerr := zr.Read(buf[:])
-				if nr > 0 {
-					total += int64(nr)
-					if total > maxBytes {
-						return nil, "", fmt.Errorf("%w: compressed metafile exceeds limit %d", ErrLimitExceeded, maxBytes)
-					}
-				}
-				if cerr == io.EOF {
-					break
-				}
-				if cerr != nil {
-					return nil, "", cerr
-				}
-			}
-		}
 	}
 	return hdr[:n], format, nil
 }
@@ -599,10 +444,10 @@ func roundSVGDim(v float64) (int, bool) {
 	return int(r), true
 }
 
-// scanGIFFrameBoundsWithLimits 按上下文与可选资源上限扫描GIF图像描述符并返回有效画布及首帧尺寸
-// 入参: ctx 取消上下文, data GIF原始字节切片, screenW 逻辑屏幕宽度, screenH 逻辑屏幕高度, lim 规范化后的资源上限, checkLimits 是否校验单帧像素与内存上限
-// 返回: int 有效画布宽度, int 有效画布高度, int 首帧宽度, int 首帧高度, bool 是否存在图像帧, error 截断、限额、取消或帧越界错误
-func scanGIFFrameBoundsWithLimits(ctx context.Context, data []byte, screenW, screenH int, lim resolvedLimits, checkLimits bool) (int, int, int, int, bool, error) {
+// scanGIFFrameBounds 按上下文扫描GIF图像描述符并返回有效画布及首帧尺寸
+// 入参: ctx 取消上下文, data GIF原始字节切片, screenW 逻辑屏幕宽度, screenH 逻辑屏幕高度
+// 返回: int 有效画布宽度, int 有效画布高度, int 首帧宽度, int 首帧高度, bool 是否存在图像帧, error 截断、取消或帧越界错误
+func scanGIFFrameBounds(ctx context.Context, data []byte, screenW, screenH int) (int, int, int, int, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, 0, 0, false, err
 	}
@@ -669,16 +514,6 @@ func scanGIFFrameBoundsWithLimits(ctx context.Context, data []byte, screenW, scr
 			if !okMul || framePx > uint64(math.MaxInt)/4 {
 				return 0, 0, 0, 0, false, fmt.Errorf("invalid gif frame dimensions")
 			}
-			if lim.isDefault && framePx > maxUncheckedAmplifyPixels {
-				if maxStreamPx, okStream := mulUint64(uint64(len(data)), 4096); okStream && framePx > maxStreamPx {
-					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image data")
-				}
-			}
-			if checkLimits {
-				if err := checkDecodeDimensionsWithLimits(fw, fh, lim); err != nil {
-					return 0, 0, 0, 0, false, err
-				}
-			}
 			right := left + fw
 			bottom := top + fh
 			if (screenW > 0 && right > screenW) || (screenH > 0 && bottom > screenH) {
@@ -733,91 +568,24 @@ func mulUint64(a, b uint64) (uint64, bool) {
 	return lo, hi == 0
 }
 
-// checkDecodeDimensionsWithLimits 按生效像素与内存上限校验光栅图像尺寸与平台地址空间溢出
-// 入参: w 图像像素宽度, h 图像像素高度, lim 规范化后的资源上限
-// 返回: error 尺寸非法或超限错误
-func checkDecodeDimensionsWithLimits(w, h int, lim resolvedLimits) error {
+// checkDecodeDimensions 校验光栅图像尺寸合法性与平台地址空间溢出
+// 入参: w 图像像素宽度, h 图像像素高度
+// 返回: error 尺寸非法或溢出错误
+func checkDecodeDimensions(w, h int) error {
 	if w <= 0 || h <= 0 {
 		return fmt.Errorf("invalid image dimensions")
 	}
 	pixels, ok := mulUint64(uint64(w), uint64(h))
 	if !ok || pixels > uint64(math.MaxInt)/4 {
-		return fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrLimitExceeded, w, h)
-	}
-	if lim.checkPixels && pixels > lim.maxPixels {
-		return fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrLimitExceeded, w, h)
-	}
-	if lim.checkMemory && pixels*4 > lim.maxMemory {
-		return fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrLimitExceeded, w, h)
+		return fmt.Errorf("image dimensions %dx%d overflow", w, h)
 	}
 	return nil
 }
 
-// checkDecodeAmplificationWithLimits 在生效资源限额内防御极端压缩放大OOM，显式放开或关闭限额时不以默认倍率误杀合法大图
-// 入参: w 图像像素宽度, h 图像像素高度, inputLen 压缩载荷字节长度, maxPixelsPerByte 每输入字节允许的最大像素数, lim 规范化后的资源上限
-// 返回: error 极端放大、限额或截断错误
-func checkDecodeAmplificationWithLimits(w, h, inputLen int, maxPixelsPerByte uint64, lim resolvedLimits) error {
-	if err := checkDecodeDimensionsWithLimits(w, h, lim); err != nil {
-		return err
-	}
-	if !lim.isDefault {
-		return nil
-	}
-	pixels := uint64(w) * uint64(h)
-	if pixels <= maxUncheckedAmplifyPixels {
-		return nil
-	}
-	if inputLen <= 0 {
-		return fmt.Errorf("truncated image data")
-	}
-	maxPx, ok := mulUint64(uint64(inputLen), maxPixelsPerByte)
-	if ok && pixels > maxPx {
-		return fmt.Errorf("image data too small for %dx%d", w, h)
-	}
-	return nil
-}
-
-// checkRasterStreamSizeWithLimits 按生效资源限额校验光栅图像尺寸与默认模式下的理论最小流字节下界
-// 入参: format 图像格式名, w 图像像素宽度, h 图像像素高度, dataLen 输入字节长度, lim 规范化后的资源上限
-// 返回: error 截断或超限错误
-func checkRasterStreamSizeWithLimits(format string, w, h, dataLen int, lim resolvedLimits) error {
-	if err := checkDecodeDimensionsWithLimits(w, h, lim); err != nil {
-		return err
-	}
-	if !lim.isDefault {
-		return nil
-	}
-	pixels := uint64(w) * uint64(h)
-	if pixels <= maxUncheckedAmplifyPixels {
-		return nil
-	}
-	n := uint64(dataLen)
-	switch format {
-	case "png":
-		minRow := (uint64(w)+7)/8 + 1
-		minRaw, ok := mulUint64(minRow, uint64(h))
-		maxOut, ok2 := mulUint64(n, 1032)
-		if !ok || (ok2 && minRaw > maxOut) {
-			return fmt.Errorf("truncated png image data")
-		}
-	case "jpeg":
-		maxPx, ok := mulUint64(n, 512)
-		if ok && pixels > maxPx {
-			return fmt.Errorf("truncated jpeg image data")
-		}
-	case "gif":
-		maxPx, ok := mulUint64(n, 4096)
-		if ok && pixels > maxPx {
-			return fmt.Errorf("truncated gif image data")
-		}
-	}
-	return nil
-}
-
-// decodeBMPWithLimits 携带上下文与生效资源上限解码BMP图像为预乘*image.RGBA
-// 入参: ctx 取消上下文, data BMP原始字节切片, lim 规范化后的资源上限
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 格式、限额、取消或解码错误
-func decodeBMPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (*stdimg.RGBA, error) {
+// decodeBMP 携带上下文解码BMP图像为预乘*image.RGBA
+// 入参: ctx 取消上下文, data BMP原始字节切片
+// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 格式、取消或解码错误
+func decodeBMP(ctx context.Context, data []byte) (*stdimg.RGBA, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -825,7 +593,7 @@ func decodeBMPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (
 	if err != nil {
 		return nil, err
 	}
-	if err := checkDecodeDimensionsWithLimits(hdr.width, hdr.height, lim); err != nil {
+	if err := checkDecodeDimensions(hdr.width, hdr.height); err != nil {
 		return nil, err
 	}
 	if hdr.pixelOffset > uint64(len(data)) {
@@ -837,24 +605,16 @@ func decodeBMPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (
 		if hdr.bpp != 8 {
 			return nil, fmt.Errorf("invalid bmp rle8 bit depth %d", hdr.bpp)
 		}
-		srcLen := len(data) - pixelOffset
-		if srcLen < 2 {
+		if len(data)-pixelOffset < 2 {
 			return nil, fmt.Errorf("truncated bmp rle data")
-		}
-		if err := checkDecodeAmplificationWithLimits(hdr.width, hdr.height, srcLen, maxAmplifyPixelsPerByte, lim); err != nil {
-			return nil, err
 		}
 		return decodeBMPRLE8(data[pixelOffset:], hdr, parseBMPPalette(data, hdr))
 	case bmpCompressionRLE4:
 		if hdr.bpp != 4 {
 			return nil, fmt.Errorf("invalid bmp rle4 bit depth %d", hdr.bpp)
 		}
-		srcLen := len(data) - pixelOffset
-		if srcLen < 2 {
+		if len(data)-pixelOffset < 2 {
 			return nil, fmt.Errorf("truncated bmp rle data")
-		}
-		if err := checkDecodeAmplificationWithLimits(hdr.width, hdr.height, srcLen, maxAmplifyPixelsPerByte, lim); err != nil {
-			return nil, err
 		}
 		return decodeBMPRLE4(data[pixelOffset:], hdr, parseBMPPalette(data, hdr))
 	case bmpCompressionRGB:
@@ -993,10 +753,10 @@ func decodeBMPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (
 	return dst, nil
 }
 
-// decodeTIFFWithLimits 携带上下文与生效资源上限将Classic TIFF与BigTIFF解码为预乘*image.RGBA
-// 入参: ctx 取消上下文, data TIFF原始字节切片, lim 规范化后的资源上限
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解析、限额、取消或解码错误
-func decodeTIFFWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (*stdimg.RGBA, Info, error) {
+// decodeTIFF 携带上下文将Classic TIFF与BigTIFF解码为预乘*image.RGBA
+// 入参: ctx 取消上下文, data TIFF原始字节切片
+// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解析、取消或解码错误
+func decodeTIFF(ctx context.Context, data []byte) (*stdimg.RGBA, Info, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, Info{}, err
 	}
@@ -1004,7 +764,7 @@ func decodeTIFFWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	if err != nil {
 		return nil, Info{}, err
 	}
-	if err := checkDecodeDimensionsWithLimits(dir.width, dir.height, lim); err != nil {
+	if err := checkDecodeDimensions(dir.width, dir.height); err != nil {
 		return nil, Info{}, err
 	}
 	if (dir.tileWidth > 0) != (dir.tileLength > 0) {
@@ -1012,9 +772,6 @@ func decodeTIFFWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	}
 	if dir.samplesPerPix <= 0 {
 		dir.samplesPerPix = 1
-	}
-	if dir.samplesPerPix > maxTIFFSamplesPerPix {
-		return nil, Info{}, fmt.Errorf("tiff samples per pixel exceeds limit")
 	}
 	bps := 1
 	if len(dir.bitsPerSample) > 0 {
@@ -1038,9 +795,9 @@ func decodeTIFFWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	}
 	var rawPlanes [][]byte
 	if dir.tileWidth > 0 && dir.tileLength > 0 {
-		rawPlanes, err = decodeTIFFTilesWithLimits(ctx, data, dir, bps, lim)
+		rawPlanes, err = decodeTIFFTiles(ctx, data, dir, bps)
 	} else {
-		rawPlanes, err = decodeTIFFStripsWithLimits(ctx, data, dir, bps, lim)
+		rawPlanes, err = decodeTIFFStrips(ctx, data, dir, bps)
 	}
 	if err != nil {
 		return nil, Info{}, err
@@ -1073,10 +830,10 @@ func decodeTIFFWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	return rgba, info, nil
 }
 
-// decodeTIFFStripsWithLimits 携带上下文与生效资源上限解码Strip布局的TIFF图像到像素平面缓冲
-// 入参: ctx 取消上下文, data TIFF原始字节切片, dir 已解析的图像目录, bps 单通道位深, lim 规范化后的资源上限
-// 返回: [][]byte 解压并还原后的像素平面列表, error 解码、限额、取消或越界错误
-func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, bps int, lim resolvedLimits) ([][]byte, error) {
+// decodeTIFFStrips 携带上下文解码Strip布局的TIFF图像到像素平面缓冲
+// 入参: ctx 取消上下文, data TIFF原始字节切片, dir 已解析的图像目录, bps 单通道位深
+// 返回: [][]byte 解压并还原后的像素平面列表, error 解码、取消或越界错误
+func decodeTIFFStrips(ctx context.Context, data []byte, dir *tiffDir, bps int) ([][]byte, error) {
 	if len(dir.stripOffsets) == 0 {
 		return nil, fmt.Errorf("missing tiff strip offsets")
 	}
@@ -1096,26 +853,19 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 		return nil, fmt.Errorf("tiff row bytes overflow")
 	}
 	planeBytes64, ok := mulUint64(rowBytes64, uint64(dir.height))
-	if !ok || planeBytes64 > uint64(math.MaxInt) || (lim.checkMemory && planeBytes64 > lim.maxMemory) {
-		return nil, fmt.Errorf("%w: tiff plane size exceeds limit", ErrLimitExceeded)
+	if !ok || planeBytes64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("tiff plane size overflow")
 	}
 	maxIdx := uint64(len(dir.stripOffsets))
 	if totalStrips64 < maxIdx {
 		maxIdx = totalStrips64
 	}
 	usedPlanes := int((maxIdx + stripsPerPlane64 - 1) / stripsPerPlane64)
-	totalPlaneBytes64, ok := mulUint64(planeBytes64, uint64(usedPlanes))
-	if !ok || (lim.checkMemory && totalPlaneBytes64 > lim.maxMemory) {
-		return nil, fmt.Errorf("%w: tiff buffer size exceeds limit", ErrLimitExceeded)
+	if _, ok := mulUint64(planeBytes64, uint64(usedPlanes)); !ok {
+		return nil, fmt.Errorf("tiff buffer size overflow")
 	}
-	if lim.isDefault {
-		needCapBytes := totalPlaneBytes64
-		if subNeed, ok := tiffSubsampledYCbCrStripNeedBytes(dir, samplesPerPlane, bps, usedPlanes, planeBytes64); ok {
-			needCapBytes = subNeed
-		}
-		if err := checkTIFFChunksCapacity(data, dir.compression, dir.stripOffsets, dir.stripCounts, maxIdx, needCapBytes); err != nil {
-			return nil, err
-		}
+	if err := checkTIFFChunksOffsets(data, dir.stripOffsets, dir.stripCounts, maxIdx); err != nil {
+		return nil, err
 	}
 	rowBytes := int(rowBytes64)
 	planeBytes := int(planeBytes64)
@@ -1144,7 +894,7 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 		if idx64 < uint64(len(dir.stripCounts)) && dir.stripCounts[idx64] < count {
 			count = dir.stripCounts[idx64]
 		}
-		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.width, rowsInStrip, samplesPerPlane, bps, p, expected, lim)
+		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.width, rowsInStrip, samplesPerPlane, bps, p, expected)
 		if err != nil {
 			return nil, err
 		}
@@ -1161,10 +911,10 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 	return planes, nil
 }
 
-// decodeTIFFTilesWithLimits 携带上下文与生效资源上限解码Tile瓦片布局的TIFF图像到像素平面缓冲
-// 入参: ctx 取消上下文, data TIFF原始字节切片, dir 已解析的图像目录, bps 单通道位深, lim 规范化后的资源上限
-// 返回: [][]byte 解压并拼合后的像素平面列表, error 解码、限额、取消或越界错误
-func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, bps int, lim resolvedLimits) ([][]byte, error) {
+// decodeTIFFTiles 携带上下文解码Tile瓦片布局的TIFF图像到像素平面缓冲
+// 入参: ctx 取消上下文, data TIFF原始字节切片, dir 已解析的图像目录, bps 单通道位深
+// 返回: [][]byte 解压并拼合后的像素平面列表, error 解码、取消或越界错误
+func decodeTIFFTiles(ctx context.Context, data []byte, dir *tiffDir, bps int) ([][]byte, error) {
 	if len(dir.tileOffsets) == 0 {
 		return nil, fmt.Errorf("missing tiff tile offsets")
 	}
@@ -1184,9 +934,8 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 	if !ok {
 		return nil, fmt.Errorf("tiff tile grid overflow")
 	}
-	tilePixels64, ok := mulUint64(uint64(dir.tileWidth), uint64(dir.tileLength))
-	if !ok || (lim.isDefault && tilePixels64 > maxTIFFTilePixels) || (lim.checkPixels && tilePixels64 > lim.maxPixels) {
-		return nil, fmt.Errorf("%w: tiff tile dimensions exceed limit", ErrLimitExceeded)
+	if _, ok := mulUint64(uint64(dir.tileWidth), uint64(dir.tileLength)); !ok {
+		return nil, fmt.Errorf("tiff tile dimensions overflow")
 	}
 	fullRowBytes64, ok := tiffCalcRowBytes(dir.width, samplesPerPlane, bps)
 	if !ok {
@@ -1197,37 +946,23 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 		return nil, fmt.Errorf("tiff tile row bytes overflow")
 	}
 	tileBytes64, ok := mulUint64(uint64(dir.tileLength), tileRowBytes64)
-	if !ok || tileBytes64 > uint64(math.MaxInt) || (lim.isDefault && tileBytes64 > maxTIFFTileBytes) || (lim.checkMemory && tileBytes64 > lim.maxMemory) {
-		return nil, fmt.Errorf("%w: tiff tile size exceeds limit", ErrLimitExceeded)
+	if !ok || tileBytes64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("tiff tile size overflow")
 	}
 	planeBytes64, ok := mulUint64(fullRowBytes64, uint64(dir.height))
-	if !ok || planeBytes64 > uint64(math.MaxInt) || (lim.checkMemory && planeBytes64 > lim.maxMemory) {
-		return nil, fmt.Errorf("%w: tiff plane size exceeds limit", ErrLimitExceeded)
+	if !ok || planeBytes64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("tiff plane size overflow")
 	}
 	maxIdx := uint64(len(dir.tileOffsets))
 	if totalTiles64 < maxIdx {
 		maxIdx = totalTiles64
 	}
 	usedPlanes := int((maxIdx + tilesPerPlane64 - 1) / tilesPerPlane64)
-	totalPlaneBytes64, ok := mulUint64(planeBytes64, uint64(usedPlanes))
-	if !ok || (lim.checkMemory && totalPlaneBytes64 > lim.maxMemory) {
-		return nil, fmt.Errorf("%w: tiff buffer size exceeds limit", ErrLimitExceeded)
+	if _, ok := mulUint64(planeBytes64, uint64(usedPlanes)); !ok {
+		return nil, fmt.Errorf("tiff buffer size overflow")
 	}
-	totalWorkBytes64, ok := mulUint64(tileBytes64, maxIdx)
-	if !ok || (lim.checkMemory && totalWorkBytes64 > lim.maxMemory) {
-		return nil, fmt.Errorf("%w: tiff tile decode workload exceeds limit", ErrLimitExceeded)
-	}
-	if lim.isDefault {
-		needCapBytes := totalPlaneBytes64
-		if totalWorkBytes64 > needCapBytes {
-			needCapBytes = totalWorkBytes64
-		}
-		if subNeed, ok := tiffSubsampledYCbCrTileNeedBytes(dir, samplesPerPlane, bps, usedPlanes, tilesPerPlane64, tileBytes64); ok {
-			needCapBytes = subNeed
-		}
-		if err := checkTIFFChunksCapacity(data, dir.compression, dir.tileOffsets, dir.tileCounts, maxIdx, needCapBytes); err != nil {
-			return nil, err
-		}
+	if err := checkTIFFChunksOffsets(data, dir.tileOffsets, dir.tileCounts, maxIdx); err != nil {
+		return nil, err
 	}
 	fullRowBytes := int(fullRowBytes64)
 	tileRowBytes := int(tileRowBytes64)
@@ -1254,14 +989,7 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 		if idx64 < uint64(len(dir.tileCounts)) && dir.tileCounts[idx64] < count {
 			count = dir.tileCounts[idx64]
 		}
-		needTileBytes := tileBytes64
-		if rawTile, ok := tiffSubsampledYCbCrChunkBytes(dir, dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p); ok {
-			needTileBytes = rawTile
-		}
-		if lim.isDefault && tileBytes64 > maxUncheckedAllocBytes && tiffMaxExpandedBytes(dir.compression, count) < needTileBytes {
-			return nil, fmt.Errorf("truncated tiff tile data")
-		}
-		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p, expected, lim)
+		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p, expected)
 		if err != nil {
 			return nil, err
 		}

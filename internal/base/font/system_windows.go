@@ -28,16 +28,14 @@ import (
 
 // Windows注册表字体查询所需常量
 const (
-	winRegSZ           = 1
-	winRegExpandSZ     = 2
-	winKeyRead         = 0x20019
-	winErrNoMore       = 259
-	winErrMoreData     = 234
-	winMaxRegNameChars = 16384
-	winMaxRegDataBytes = 64 << 10
-	winHKCU            = syscall.Handle(0x80000001)
-	winHKLM            = syscall.Handle(0x80000002)
-	winFontsSubKey     = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`
+	winRegSZ       = 1
+	winRegExpandSZ = 2
+	winKeyRead     = 0x20019
+	winErrNoMore   = 259
+	winErrMoreData = 234
+	winHKCU        = syscall.Handle(0x80000001)
+	winHKLM        = syscall.Handle(0x80000002)
+	winFontsSubKey = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`
 )
 
 // Windows系统DLL、注册表及可重置系统字体索引缓存变量
@@ -150,24 +148,18 @@ func appendWindowsRegFontsWith(
 			}
 			grew := false
 			if needData := int(dataLen) + 2; needData > len(dataBuf) {
-				if needData > winMaxRegDataBytes {
-					break
-				}
 				newCap := len(dataBuf) * 2
 				if newCap < needData {
 					newCap = needData
-				}
-				if newCap > winMaxRegDataBytes {
-					newCap = winMaxRegDataBytes
 				}
 				dataBuf = make([]byte, newCap)
 				grew = true
 			}
 			if !grew || int(nameLen)+1 >= len(nameBuf) {
-				if len(nameBuf) < winMaxRegNameChars {
+				if len(nameBuf) < int(math.MaxInt)/4 {
 					newCap := len(nameBuf) * 2
-					if newCap > winMaxRegNameChars {
-						newCap = winMaxRegNameChars
+					if int(nameLen)+2 > newCap {
+						newCap = int(nameLen) + 2
 					}
 					nameBuf = make([]uint16, newCap)
 					grew = true

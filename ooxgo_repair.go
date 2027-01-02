@@ -95,7 +95,7 @@ var (
 	}
 )
 
-// RepairOptions 配置OOXML轻量安全结构修复开关、容器限额与校验选项（零值启用全部安全结构修复）
+// RepairOptions 配置OOXML轻量安全结构修复开关与校验选项（零值启用全部安全结构修复）
 type RepairOptions struct {
 	SkipContentTypes  bool
 	SkipRelationships bool
@@ -103,7 +103,6 @@ type RepairOptions struct {
 	SkipDuplicateIDs  bool
 	SkipCalcChain     bool
 	SkipZipNormalize  bool
-	Limits            ContainerLimits
 	ValidateOptions   ValidateOptions
 }
 
@@ -195,7 +194,7 @@ func RepairBytesContext(ctx context.Context, data []byte, opts ...RepairOptions)
 		return nil, nil, ErrUnsupportedFormat
 	}
 	opt := repairResolveOptions(opts)
-	pkg, err := openOPCPackageBytesContextWithLimits(ctx, data, opt.Limits)
+	pkg, err := OpenOPCPackageBytesContext(ctx, data)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -256,7 +255,7 @@ func RepairFileContext(ctx context.Context, srcPath, dstPath string, opts ...Rep
 		return nil, ErrInvalidArgument
 	}
 	opt := repairResolveOptions(opts)
-	pkg, err := openOPCPackageContextWithLimits(ctx, f, srcInfo.Size(), opt.Limits)
+	pkg, err := OpenOPCPackageContext(ctx, f, srcInfo.Size())
 	if err != nil {
 		return nil, err
 	}
@@ -563,42 +562,26 @@ func repairReadRawRelsLocked(p *OPCPackage, rs *opcEditableRels) ([]byte, bool, 
 	}
 	norm := normalizeOPCPartName(opcRelsPathFor(rs.sourcePart))
 	if rs.rawZip != nil && rs.rawIdx >= 0 {
+		var uncompOverride uint64
 		if p.srcPkg != nil {
-			partLimit := p.srcPkg.maxPartBytes
-			if p.srcPkg.maxRelsBytes > 0 && (partLimit <= 0 || p.srcPkg.maxRelsBytes < partLimit) {
-				partLimit = p.srcPkg.maxRelsBytes
-			}
-			ov := p.srcPkg.overlapTrackerForFast(norm, rs.rawZip, rs.rawIdx)
-			lazyDet, lazyTr := p.srcPkg.lazyOverlapFor(ov)
-			data, err := rs.rawZip.readEntryBytesBounded(rs.rawIdx, p.srcPkg.fastUncompOverride(norm, rs.rawIdx), norm, partLimit, &p.srcPkg.totalTracker, &p.srcPkg.relsTracker, ov, lazyDet, lazyTr)
-			return data, true, err
+			uncompOverride = p.srcPkg.fastUncompOverride(norm, rs.rawIdx)
 		}
-		data, err := rs.rawZip.readEntryBytesBounded(rs.rawIdx, 0, norm, opcMaxPartBytes, nil, nil, nil, nil, nil)
+		data, err := rs.rawZip.readEntryBytes(rs.rawIdx, uncompOverride)
 		return data, true, err
 	}
 	if rs.rawFile != nil {
-		if p.srcPkg != nil {
-			partLimit := p.srcPkg.maxPartBytes
-			if p.srcPkg.maxRelsBytes > 0 && (partLimit <= 0 || p.srcPkg.maxRelsBytes < partLimit) {
-				partLimit = p.srcPkg.maxRelsBytes
-			}
-			ov := p.srcPkg.overlapTrackerFor(norm, rs.rawFile)
-			lazyDet, lazyTr := p.srcPkg.lazyOverlapFor(ov)
-			data, err := readOPCZipFileBoundedLazy(rs.rawFile, norm, partLimit, &p.srcPkg.totalTracker, &p.srcPkg.relsTracker, ov, lazyDet, lazyTr)
-			return data, true, err
-		}
-		data, err := readOPCZipFileBounded(rs.rawFile, norm, opcMaxPartBytes, nil, nil)
+		data, err := readOPCZipFile(rs.rawFile)
 		return data, true, err
 	}
 	return nil, false, nil
 }
 
 // repairParseRawRelsXML 直接从原始.rels字节扫描全部Relationship条目而不去重或覆盖重复Id
-// 入参: data 原始.rels字节, maxDepth 最大XML嵌套深度
+// 入参: data 原始.rels字节
 // 返回: []opcRel 原始关系条目列表, bool XML语法或根节点是否合法
-func repairParseRawRelsXML(data []byte, maxDepth int) ([]opcRel, bool) {
-	wellFormed := validateStrictXMLBytes(data, maxDepth) == nil
-	sc := acquireXMLScannerWithDepth(data, maxDepth)
+func repairParseRawRelsXML(data []byte) ([]opcRel, bool) {
+	wellFormed := validateStrictXMLBytes(data) == nil
+	sc := acquireXMLScanner(data)
 	defer releaseXMLScanner(sc)
 	const relsNS = "http://schemas.openxmlformats.org/package/2006/relationships"
 	hasValidRoot := false
@@ -770,7 +753,6 @@ func repairRelsLocked(ctx context.Context, p *OPCPackage, state *opcRepairSrcSta
 		}
 	}
 	partSet := repairBuildPartSetLocked(p)
-	maxDepth := p.maxDepthLocked()
 	for _, k := range relKeys {
 		if err := ctx.Err(); err != nil {
 			return modified, err
@@ -785,7 +767,7 @@ func repairRelsLocked(ctx context.Context, p *OPCPackage, state *opcRepairSrcSta
 		rawData, hasRaw, rerr := repairReadRawRelsLocked(p, rs)
 		validXML := true
 		if hasRaw && rerr == nil {
-			rawRels, validXML = repairParseRawRelsXML(rawData, maxDepth)
+			rawRels, validXML = repairParseRawRelsXML(rawData)
 			if !validXML {
 				relsChanged = true
 			}
@@ -959,7 +941,7 @@ func repairFindMainPartLocked(p *OPCPackage) (string, string) {
 	}
 	if format == "" {
 		if raw, err := p.readPartLocked(mainPart); err == nil {
-			sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+			sc := acquireXMLScanner(raw)
 			for sc.next() {
 				if sc.kind == xmlStart || sc.kind == xmlSelfClose {
 					switch string(sc.localName()) {
@@ -1134,7 +1116,7 @@ func repairWorkbookSheetIDsLocked(p *OPCPackage, wbPart string, actions *[]Repai
 	if err != nil || len(raw) == 0 {
 		return false
 	}
-	sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+	sc := acquireXMLScanner(raw)
 	defer releaseXMLScanner(sc)
 	var refs []opcRepairSheetRef
 	inSheets := false
@@ -1239,7 +1221,7 @@ func repairPresentationSlideIDsLocked(p *OPCPackage, presPart string, actions *[
 	if err != nil || len(raw) == 0 {
 		return false
 	}
-	sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+	sc := acquireXMLScanner(raw)
 	defer releaseXMLScanner(sc)
 	var refs []opcRepairSlideRef
 	inSldLst := false
@@ -1442,7 +1424,7 @@ func repairCollectWorkbookSheetsLocked(p *OPCPackage, wbPart string) map[int]str
 			}
 		}
 	}
-	sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+	sc := acquireXMLScanner(raw)
 	defer releaseXMLScanner(sc)
 	for sc.next() {
 		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("sheet") {
@@ -1507,13 +1489,6 @@ func repairCheckWorksheetFormulasLocked(ctx context.Context, p *OPCPackage, shee
 		}
 	}()
 	ssc := newXMLStreamScanner(rc)
-	maxDepth := p.maxDepthLocked()
-	if maxDepth < 0 {
-		ssc.maxDepth = -1
-		ssc.maxNSStack = -1
-	} else if maxDepth > 0 {
-		ssc.maxDepth = maxDepth
-	}
 	matched := make(map[opcRepairCellCoord]bool, len(needed))
 	inRow := false
 	curRow := -1
@@ -1647,13 +1622,13 @@ func repairCalcChainLocked(ctx context.Context, p *OPCPackage, actions *[]Repair
 	ccData, rerr := p.readPartLocked(ccPath)
 	if rerr != nil || len(bytes.TrimSpace(ccData)) == 0 {
 		brokenReason = "计算链内容不可读或为空"
-	} else if werr := validateStrictXMLBytes(ccData, p.maxDepthLocked()); werr != nil {
+	} else if werr := validateStrictXMLBytes(ccData); werr != nil {
 		brokenReason = fmt.Sprintf("XML语法损坏: %v", werr)
 	}
 	sheetMap := repairCollectWorkbookSheetsLocked(p, wbPart)
 	refsBySheet := make(map[int]map[opcRepairCellCoord]bool)
 	if brokenReason == "" {
-		sc := acquireXMLScannerWithDepth(ccData, p.maxDepthLocked())
+		sc := acquireXMLScanner(ccData)
 		hasRoot := false
 		cCount := 0
 		lastSheetID := 0
@@ -1804,7 +1779,7 @@ func repairIsModernPPTCommentsLocked(p *OPCPackage, partName string) bool {
 		}
 	}
 	if raw, err := p.readPartLocked(partName); err == nil {
-		sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+		sc := acquireXMLScanner(raw)
 		defer releaseXMLScanner(sc)
 		for sc.next() {
 			if sc.kind == xmlStart || sc.kind == xmlSelfClose {
@@ -2127,7 +2102,7 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 	needAuditCT := p.srcPkg != nil && !state.ctAudited
 	if needAuditCT {
 		rawCT, rerr := p.srcPkg.readPart("[Content_Types].xml")
-		if rerr != nil || validateStrictXMLBytes(rawCT, p.maxDepthLocked()) != nil {
+		if rerr != nil || validateStrictXMLBytes(rawCT) != nil {
 			*actions = append(*actions, RepairAction{
 				Code:    repairCodeAddedContentType,
 				Part:    "[Content_Types].xml",
@@ -2135,7 +2110,7 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 			})
 			modified = true
 		} else {
-			sc := acquireXMLScannerWithDepth(rawCT, p.maxDepthLocked())
+			sc := acquireXMLScanner(rawCT)
 			const ctNS = "http://schemas.openxmlformats.org/package/2006/content-types"
 			hasRoot := false
 			hasMalformedEntry := false
@@ -2315,7 +2290,7 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 // 返回: bool 是否为Strict OOXML工作簿
 func repairIsStrictWorkbookLocked(p *OPCPackage, mainPart string) bool {
 	if raw, err := p.readPartLocked(mainPart); err == nil && len(raw) > 0 {
-		sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+		sc := acquireXMLScanner(raw)
 		for sc.next() {
 			if sc.kind == xmlStart || sc.kind == xmlSelfClose {
 				if strings.EqualFold(sc.attrValue("conformance"), "strict") || strings.Contains(strings.ToLower(sc.namespaceURI()), "purl.oclc.org/ooxml/") {

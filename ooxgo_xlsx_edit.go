@@ -278,7 +278,7 @@ func NewCellErrorRichValue(errorCode, message, subType string) *CellRichValue {
 // 入参: c 目标单元格
 // 返回: bool 是否为空单元格
 func xlsxRangeIsCellEmpty(c Cell) bool {
-	return c.Type == CellEmpty && c.Text == "" && c.Raw == "" && c.Formula == "" && len(c.RichText) == 0 && c.Image == nil && c.RichValue == nil
+	return c.Type == CellEmpty && c.Text == "" && c.Raw == "" && c.formula() == "" && len(c.richText()) == 0 && c.image() == nil && c.richValue() == nil
 }
 
 // xlsxRangeCellToGoVal 将单元格语义值转换为对应的Go原生值（nil/float64/bool/string）
@@ -436,11 +436,10 @@ func xlsxAdvanceDateByUnit(t time.Time, unit SheetFillDateUnit, step int) time.T
 				deltaDays = -((total/5)*7 + total%5 - revIdx)
 			}
 		}
-		const maxSafeDays = 100000000
-		if deltaDays > maxSafeDays {
-			deltaDays = maxSafeDays
-		} else if deltaDays < -maxSafeDays {
-			deltaDays = -maxSafeDays
+		if deltaDays > int64(math.MaxInt) {
+			deltaDays = int64(math.MaxInt)
+		} else if deltaDays < int64(math.MinInt) {
+			deltaDays = int64(math.MinInt)
 		}
 		return t.AddDate(0, 0, int(deltaDays))
 	case SheetFillDateMonth:
@@ -509,12 +508,14 @@ func xlsxResetClonedFormulaMeta(c *Cell) {
 	if c == nil {
 		return
 	}
-	c.FormulaType = ""
-	c.FormulaRef = ""
-	c.FormulaSharedIndex = -1
-	c.sharedShiftedFormula = ""
+	if c.Extra != nil {
+		c.Extra.FormulaType = ""
+		c.Extra.FormulaRef = ""
+		c.Extra.FormulaSharedIndex = -1
+		c.Extra.sharedShiftedFormula = ""
+		c.Extra.SpillRef = ""
+	}
 	c.DynamicArray = false
-	c.SpillRef = ""
 	c.IsSpill = false
 }
 
@@ -1514,10 +1515,10 @@ func xlsxRewriteWorkbookFormulasWithFn(s *Sheet, defaultRow int, rewriteFn func(
 		sameSheet := sh == s
 		for r, cols := range sh.Rows {
 			for c, cell := range cols {
-				if cell.Formula != "" {
-					nf := rewriteFn(cell.Formula, sameSheet, r, false)
-					if nf != cell.Formula {
-						cell.Formula = nf
+				if f := cell.formula(); f != "" {
+					nf := rewriteFn(f, sameSheet, r, false)
+					if nf != f {
+						cell.ensureExtra().Formula = nf
 						cols[c] = cell
 						if s.wb != nil {
 							s.wb.markCellDirty(sh, r, c, true)
@@ -2221,9 +2222,9 @@ func (r *CellRange) SpecialCells(kind CellSpecialType) []*CellRange {
 				match := false
 				switch kind {
 				case CellSpecialConstants:
-					match = !xlsxRangeIsCellEmpty(cell) && cell.Formula == ""
+					match = !xlsxRangeIsCellEmpty(cell) && cell.formula() == ""
 				case CellSpecialFormulas:
-					match = cell.Formula != ""
+					match = cell.formula() != ""
 				case CellSpecialErrors:
 					match = cell.Type == CellError
 				}
@@ -2653,7 +2654,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			}
 			c0 := xlsxCloneCell(rawCell)
 			if resolved, wasShared := xlsxResolveSharedCellFormula(masters, row, col, c0); resolved != "" && wasShared {
-				c0.Formula = resolved
+				c0.ensureExtra().Formula = resolved
 			}
 			rp := relPos{r: row - r.StartRow, c: col - r.StartCol}
 			snapMap[rp] = c0
@@ -2685,10 +2686,14 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 				}
 				res := xlsxFormatNumberFull(fv, numFmtID, numFmt, dstSheet.isDate1904(), pal)
 				cell.Text = res.text
-				cell.NumColor = res.color
+				if res.color != nil {
+					cell.ensureExtra().NumColor = res.color
+				} else if cell.Extra != nil {
+					cell.Extra.NumColor = nil
+				}
 			}
 		case CellString:
-			if len(cell.RichText) == 0 {
+			if len(cell.richText()) == 0 {
 				rawTxt := cell.Raw
 				if rawTxt == "" {
 					rawTxt = cell.Text
@@ -2700,10 +2705,16 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 				if effFmt != "" {
 					res := xlsxFormatTextValue(rawTxt, effFmt, pal)
 					cell.Text = res.text
-					cell.NumColor = res.color
+					if res.color != nil {
+						cell.ensureExtra().NumColor = res.color
+					} else if cell.Extra != nil {
+						cell.Extra.NumColor = nil
+					}
 				} else {
 					cell.Text = rawTxt
-					cell.NumColor = nil
+					if cell.Extra != nil {
+						cell.Extra.NumColor = nil
+					}
 				}
 			}
 		}
@@ -2724,14 +2735,16 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			var next Cell
 			if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 				if errCode != "" {
-					next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1}
+					next = Cell{Type: CellError, Raw: errCode, Text: errCode}
 				} else {
 					raw := strconv.FormatFloat(res, 'g', 15, 64)
-					next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIndex: -1}
+					next = Cell{Type: CellNumber, Raw: raw, Text: raw}
 				}
 			} else {
 				next = xlsxCloneCell(sc)
-				next.Formula = ""
+				if next.Extra != nil {
+					next.Extra.Formula = ""
+				}
 				xlsxResetClonedFormulaMeta(&next)
 			}
 			if dc.Style != nil {
@@ -2750,13 +2763,13 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			dstSheet.SetCell(tr, tc, next)
 		case SheetPasteFormulas, SheetPasteFormulasAndNumberFormats:
 			var next Cell
-			if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
+			if opts.Operation != SheetPasteOpNone && sc.formula() == "" {
 				if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 					if errCode != "" {
-						next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1}
+						next = Cell{Type: CellError, Raw: errCode, Text: errCode}
 					} else {
 						raw := strconv.FormatFloat(res, 'g', 15, 64)
-						next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIndex: -1}
+						next = Cell{Type: CellNumber, Raw: raw, Text: raw}
 					}
 				} else {
 					next = xlsxCloneCell(sc)
@@ -2765,10 +2778,10 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			} else {
 				next = xlsxCloneCell(sc)
 				xlsxResetClonedFormulaMeta(&next)
-				if next.Formula != "" {
+				if f := next.formula(); f != "" {
 					dr := tr - (r.StartRow + si)
 					dcOff := tc - (r.StartCol + sj)
-					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
+					next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
 				}
 			}
 			if dc.Style != nil {
@@ -2787,13 +2800,13 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			dstSheet.SetCell(tr, tc, next)
 		default:
 			var next Cell
-			if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
+			if opts.Operation != SheetPasteOpNone && sc.formula() == "" {
 				if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 					if errCode != "" {
-						next = Cell{Type: CellError, Raw: errCode, Text: errCode, Style: sc.Style.Clone(), FormulaSharedIndex: -1}
+						next = Cell{Type: CellError, Raw: errCode, Text: errCode, Style: sc.Style.Clone()}
 					} else {
 						raw := strconv.FormatFloat(res, 'g', 15, 64)
-						next = Cell{Type: CellNumber, Raw: raw, Text: raw, Style: sc.Style.Clone(), FormulaSharedIndex: -1}
+						next = Cell{Type: CellNumber, Raw: raw, Text: raw, Style: sc.Style.Clone()}
 					}
 				} else {
 					next = xlsxCloneCell(sc)
@@ -2802,10 +2815,10 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			} else {
 				next = xlsxCloneCell(sc)
 				xlsxResetClonedFormulaMeta(&next)
-				if next.Formula != "" {
+				if f := next.formula(); f != "" {
 					dr := tr - (r.StartRow + si)
 					dcOff := tc - (r.StartCol + sj)
-					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
+					next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
 				}
 			}
 			reformatPastedCell(tr, tc, &next)
@@ -2838,7 +2851,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 			}
 			return clearTargets[i].c < clearTargets[j].c
 		})
-		emptyCell := Cell{Type: CellEmpty, FormulaSharedIndex: -1}
+		emptyCell := Cell{Type: CellEmpty}
 		for _, t := range clearTargets {
 			di, dj := t.r-dst.StartRow, t.c-dst.StartCol
 			si, sj := di, dj
@@ -3595,13 +3608,13 @@ func (s *Sheet) FillDown(rng CellRange) error {
 	for c := rng.StartCol; c <= rng.EndCol; c++ {
 		src := xlsxCloneCell(s.Cell(rng.StartRow, c))
 		if resolved, wasShared := xlsxResolveSharedCellFormula(masters, rng.StartRow, c, src); resolved != "" && wasShared {
-			src.Formula = resolved
+			src.ensureExtra().Formula = resolved
 		}
 		for r := rng.StartRow + 1; r <= rng.EndRow; r++ {
 			next := xlsxCloneCell(src)
 			xlsxResetClonedFormulaMeta(&next)
-			if next.Formula != "" {
-				next.Formula = xlsxShiftFormulaWithCtx(next.Formula, r-rng.StartRow, 0, rctx)
+			if f := next.formula(); f != "" {
+				next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, r-rng.StartRow, 0, rctx)
 			}
 			s.SetCell(r, c, next)
 		}
@@ -3624,13 +3637,13 @@ func (s *Sheet) FillRight(rng CellRange) error {
 	for r := rng.StartRow; r <= rng.EndRow; r++ {
 		src := xlsxCloneCell(s.Cell(r, rng.StartCol))
 		if resolved, wasShared := xlsxResolveSharedCellFormula(masters, r, rng.StartCol, src); resolved != "" && wasShared {
-			src.Formula = resolved
+			src.ensureExtra().Formula = resolved
 		}
 		for c := rng.StartCol + 1; c <= rng.EndCol; c++ {
 			next := xlsxCloneCell(src)
 			xlsxResetClonedFormulaMeta(&next)
-			if next.Formula != "" {
-				next.Formula = xlsxShiftFormulaWithCtx(next.Formula, 0, c-rng.StartCol, rctx)
+			if f := next.formula(); f != "" {
+				next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, 0, c-rng.StartCol, rctx)
 			}
 			s.SetCell(r, c, next)
 		}
@@ -3667,7 +3680,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 		}
 		allFormula := true
 		for _, sc := range seeds {
-			if sc.Formula == "" {
+			if sc.formula() == "" {
 				allFormula = false
 				break
 			}
@@ -3677,11 +3690,11 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				srcIdx := idx % nSeed
 				next := xlsxCloneCell(seeds[srcIdx])
 				xlsxResetClonedFormulaMeta(&next)
-				if next.Formula != "" {
+				if f := next.formula(); f != "" {
 					if isRowDir {
-						next.Formula = xlsxShiftFormulaWithCtx(next.Formula, 0, idx-srcIdx, autoFillCtx)
+						next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, 0, idx-srcIdx, autoFillCtx)
 					} else {
-						next.Formula = xlsxShiftFormulaWithCtx(next.Formula, idx-srcIdx, 0, autoFillCtx)
+						next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, idx-srcIdx, 0, autoFillCtx)
 					}
 				}
 				if isRowDir {
@@ -3742,7 +3755,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 					st.NumberFormat = "yyyy-mm-dd"
 				}
 				txt := xlsxFormatNumberFull(serial, st.NumberFormatID, st.NumberFormat, date1904, nil).text
-				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
+				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st}
 				if isRowDir {
 					s.SetCell(baseR, baseC+idx, cell)
 				} else {
@@ -3786,7 +3799,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				if st != nil && (st.NumberFormat != "" || st.NumberFormatID > 0) {
 					txt = xlsxFormatNumberFull(v, st.NumberFormatID, st.NumberFormat, date1904, nil).text
 				}
-				cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
+				cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st}
 				if isRowDir {
 					s.SetCell(baseR, baseC+idx, cell)
 				} else {
@@ -3809,7 +3822,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 			baseStyle := seeds[nSeed-1].Style
 			for idx := nSeed; idx < totalLen; idx++ {
 				txt := lst[(startPos+idx*step)%n]
-				cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone(), FormulaSharedIndex: -1}
+				cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone()}
 				if isRowDir {
 					s.SetCell(baseR, baseC+idx, cell)
 				} else {
@@ -3842,7 +3855,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				baseStyle := seeds[nSeed-1].Style
 				for idx := nSeed; idx < totalLen; idx++ {
 					txt := xlsxFormatTextSequence(pref0, seqNums[0]+idx*step, w0, suf0)
-					cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone(), FormulaSharedIndex: -1}
+					cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone()}
 					if isRowDir {
 						s.SetCell(baseR, baseC+idx, cell)
 					} else {
@@ -3856,11 +3869,11 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 			srcIdx := idx % nSeed
 			next := xlsxCloneCell(seeds[srcIdx])
 			xlsxResetClonedFormulaMeta(&next)
-			if next.Formula != "" {
+			if f := next.formula(); f != "" {
 				if isRowDir {
-					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, 0, idx-srcIdx, autoFillCtx)
+					next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, 0, idx-srcIdx, autoFillCtx)
 				} else {
-					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, idx-srcIdx, 0, autoFillCtx)
+					next.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, idx-srcIdx, 0, autoFillCtx)
 				}
 			}
 			if isRowDir {
@@ -3879,7 +3892,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 			for i := 0; i < nSeed; i++ {
 				sc := xlsxCloneCell(s.Cell(src.StartRow+i, c))
 				if resolved, wasShared := xlsxResolveSharedCellFormula(masters, src.StartRow+i, c, sc); resolved != "" && wasShared {
-					sc.Formula = resolved
+					sc.ensureExtra().Formula = resolved
 				}
 				seeds[i] = sc
 			}
@@ -3895,7 +3908,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 			for j := 0; j < nSeed; j++ {
 				sc := xlsxCloneCell(s.Cell(r, src.StartCol+j))
 				if resolved, wasShared := xlsxResolveSharedCellFormula(masters, r, src.StartCol+j, sc); resolved != "" && wasShared {
-					sc.Formula = resolved
+					sc.ensureExtra().Formula = resolved
 				}
 				seeds[j] = sc
 			}
@@ -4039,7 +4052,7 @@ func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 				} else if st != nil && (st.NumberFormat != "" || st.NumberFormatID > 0) {
 					txt = xlsxFormatNumberFull(v, st.NumberFormatID, st.NumberFormat, date1904, nil).text
 				}
-				s.SetCell(tr, tc, Cell{Type: ct, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1})
+				s.SetCell(tr, tc, Cell{Type: ct, Raw: raw, Text: txt, Style: st})
 			}
 			return
 		}
@@ -4056,10 +4069,9 @@ func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 			if stepRound == 0 {
 				stepRound = 1
 			}
-			const maxDateStep = 100000000
 			for i := 1; i < length; i++ {
 				totF := stepRound * float64(i)
-				if math.IsNaN(totF) || math.IsInf(totF, 0) || totF > maxDateStep || totF < -maxDateStep {
+				if math.IsNaN(totF) || math.IsInf(totF, 0) || totF > float64(math.MaxInt/2) || totF < float64(math.MinInt/2) {
 					break
 				}
 				tNext := xlsxAdvanceDateByUnit(startTime, dateUnit, int(totF))
@@ -4075,7 +4087,7 @@ func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 					st.NumberFormat = "yyyy-mm-dd"
 				}
 				txt := xlsxFormatNumberFull(ser, st.NumberFormatID, st.NumberFormat, date1904, nil).text
-				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
+				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st}
 				if byRow {
 					s.SetCell(baseR, baseC+i, cell)
 				} else {
@@ -4114,7 +4126,7 @@ func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 			if st != nil && (st.NumberFormat != "" || st.NumberFormatID > 0) {
 				txt = xlsxFormatNumberFull(cur, st.NumberFormatID, st.NumberFormat, date1904, nil).text
 			}
-			cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
+			cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st}
 			if byRow {
 				s.SetCell(baseR, baseC+i, cell)
 			} else {
@@ -4201,7 +4213,7 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndices []int, hasHeader bool
 		for c := 0; c < nCols; c++ {
 			cp := xlsxCloneCell(s.Cell(r, rng.StartCol+c))
 			if resolved, wasShared := xlsxResolveSharedCellFormula(masters, r, rng.StartCol+c, cp); resolved != "" && wasShared {
-				cp.Formula = resolved
+				cp.ensureExtra().Formula = resolved
 			}
 			xlsxResetClonedFormulaMeta(&cp)
 			rowCells[c] = cp
@@ -4216,8 +4228,8 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndices []int, hasHeader bool
 		tr := dataStart + i
 		dr := tr - rec.origRow
 		for c, cell := range rec.cells {
-			if dr != 0 && cell.Formula != "" {
-				cell.Formula = xlsxShiftFormulaWithCtx(cell.Formula, dr, 0, rctx)
+			if dr != 0 && cell.formula() != "" {
+				cell.ensureExtra().Formula = xlsxShiftFormulaWithCtx(cell.formula(), dr, 0, rctx)
 			}
 			s.SetCell(tr, rng.StartCol+c, cell)
 		}
@@ -4791,17 +4803,17 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 		for r, cols := range sh.Rows {
 			for c, cell := range cols {
 				changed := false
-				if cell.Formula != "" {
-					nf := xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cell.Formula, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
-					if nf != cell.Formula {
-						cell.Formula = nf
+				if f := cell.formula(); f != "" {
+					nf := xlsxRewriteFormulaForRangeShiftWithSheetsCtx(f, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
+					if nf != f {
+						cell.ensureExtra().Formula = nf
 						changed = true
 					}
 				}
-				if cell.LinkLocation != "" {
-					nl := xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cell.LinkLocation, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
-					if nl != cell.LinkLocation {
-						cell.LinkLocation = nl
+				if loc := cell.linkLocation(); loc != "" {
+					nl := xlsxRewriteFormulaForRangeShiftWithSheetsCtx(loc, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
+					if nl != loc {
+						cell.ensureExtra().LinkLocation = nl
 						changed = true
 					}
 				}
@@ -4882,7 +4894,7 @@ func (s *Sheet) Subtotal(rng CellRange, groupByCol int, aggFunc SheetSubtotalFun
 		for r := origEndR; r > rng.StartRow; r-- {
 			isSubRow := false
 			for c := rng.StartCol; c <= rng.EndCol; c++ {
-				f := strings.ToUpper(strings.TrimSpace(s.Cell(r, c).Formula))
+				f := strings.ToUpper(strings.TrimSpace(s.Cell(r, c).formula()))
 				if strings.HasPrefix(f, "SUBTOTAL(") || strings.HasPrefix(f, "=SUBTOTAL(") {
 					isSubRow = true
 					break
@@ -5210,14 +5222,14 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 		cloneFilterCell := func(srcR, srcC, dstR, dstC int) Cell {
 			cp := xlsxCloneCell(s.Cell(srcR, srcC))
 			if resolved, wasShared := xlsxResolveSharedCellFormula(masters, srcR, srcC, cp); resolved != "" && wasShared {
-				cp.Formula = resolved
+				cp.ensureExtra().Formula = resolved
 			}
 			xlsxResetClonedFormulaMeta(&cp)
-			if cp.Formula != "" {
+			if f := cp.formula(); f != "" {
 				if dstSheet == s {
-					cp.Formula = xlsxShiftFormulaWithCtx(cp.Formula, dstR-srcR, dstC-srcC, filterCtx)
-				} else {
-					cp.Formula = ""
+					cp.ensureExtra().Formula = xlsxShiftFormulaWithCtx(f, dstR-srcR, dstC-srcC, filterCtx)
+				} else if cp.Extra != nil {
+					cp.Extra.Formula = ""
 				}
 			}
 			return cp
@@ -6394,7 +6406,9 @@ func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, 
 	detailSheet := s.wb.AddSheet(targetName)
 	cloneDetailCell := func(src Cell) Cell {
 		cp := xlsxCloneCell(src)
-		cp.Formula = ""
+		if cp.Extra != nil {
+			cp.Extra.Formula = ""
+		}
 		xlsxResetClonedFormulaMeta(&cp)
 		return cp
 	}
@@ -7066,12 +7080,14 @@ func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 		}
 	}
 	cell := Cell{
-		Type:               cellType,
-		Raw:                disp,
-		Text:               disp,
-		Style:              existing.Style.Clone(),
-		RichValue:          cp,
-		FormulaSharedIndex: -1,
+		Type:  cellType,
+		Raw:   disp,
+		Text:  disp,
+		Style: existing.Style.Clone(),
+		Extra: &CellExtra{
+			RichValue:          cp,
+			FormulaSharedIndex: -1,
+		},
 	}
 	s.SetCell(row, col, cell)
 	return nil

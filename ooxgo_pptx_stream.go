@@ -364,7 +364,7 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			defaultLayout = relTgt
 		}
 		if mp := pptxFindRelBySuffix(prov.pkg, lp, pptxRelTypeSlideMaster, "/slideMaster"); mp != "" {
-			m, merr := prov.pptxLoadMaster(mp)
+			m, merr := prov.pptxLoadMaster(context.Background(), mp)
 			if merr != nil && pptxIsFatalPartErr(merr, prov.strict) {
 				sink.Abort()
 				return nil, merr
@@ -802,7 +802,7 @@ func pptxStreamScanXMLPartRunes(data []byte, isChart bool, used map[rune]bool) {
 
 // pptxStreamCollectTemplateRunes 从模板保留的幻灯片、母版、版式、备注、图表、SmartArt与批注部件提取全部用字以防止流式子集化漏字，并向上传播MCE致命错误
 // 入参: pkg 模板OPC包, presPath 演示文稿主部件路径, slots 当前逻辑幻灯片槽位列表, orphans 被排除的孤儿部件集合, used 目标用字集合
-// 返回: error MCE校验或深度超限致命错误
+// 返回: error MCE校验致命错误
 func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pptxStreamSlideSlot, orphans map[string]bool, used map[rune]bool) error {
 	if pkg == nil || used == nil {
 		return nil
@@ -859,7 +859,7 @@ func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pp
 				if err != nil {
 					if !errors.Is(err, ErrPartNotFound) {
 						pkg.warn("parse", "mcePreprocessFailed", cur, err.Error())
-						if errors.Is(err, ErrUnsupportedFormat) || errors.Is(err, ErrLimitExceeded) {
+						if errors.Is(err, ErrUnsupportedFormat) {
 							return err
 						}
 					}
@@ -969,19 +969,13 @@ func pptxStreamCollectOrphanParts(pkg *opcPackage, presPath string, liveSlots []
 }
 
 // pptxStreamParseEmbeddedFontLstChecked 经MCE预处理后解析XML片段中的<embeddedFontLst>并上报MCE错误
-// 入参: data 包含embeddedFontLst的XML字节, maxDepth 可选MCE最大嵌套深度（0默认，负值不限）
-// 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表, error MCE校验或深度超限错误
-func pptxStreamParseEmbeddedFontLstChecked(data []byte, maxDepth int) ([]pptxStreamEmbFontEntry, error) {
+// 入参: data 包含embeddedFontLst的XML字节
+// 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表, error MCE校验错误
+func pptxStreamParseEmbeddedFontLstChecked(data []byte) ([]pptxStreamEmbFontEntry, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	var processed []byte
-	var err error
-	if maxDepth != 0 {
-		processed, err = preprocessMCEXML(data, mceWithMaxDepth(maxDepth))
-	} else {
-		processed, err = preprocessMCEXML(data)
-	}
+	processed, err := preprocessMCEXMLOwned(data)
 	if err != nil {
 		return nil, err
 	}
@@ -1071,18 +1065,14 @@ func pptxStreamMergeEmbeddedFontsXML(tplPkg *opcPackage, presPart string, origPr
 	if len(newEmbFontXML) == 0 {
 		return nil, nil, nil, nil
 	}
-	maxDepth := 0
-	if tplPkg != nil {
-		maxDepth = tplPkg.maxDepth
-	}
-	origEntries, err := pptxStreamParseEmbeddedFontLstChecked(origPresXML, maxDepth)
+	origEntries, err := pptxStreamParseEmbeddedFontLstChecked(origPresXML)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if len(origEntries) == 0 {
 		return newEmbFontXML, nil, nil, nil
 	}
-	newEntries, err := pptxStreamParseEmbeddedFontLstChecked(newEmbFontXML, maxDepth)
+	newEntries, err := pptxStreamParseEmbeddedFontLstChecked(newEmbFontXML)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1267,7 +1257,7 @@ func pptxStreamExpandProtectedParts(pkg *opcPackage, reusedMedia map[string]bool
 	return out
 }
 
-// pptxStreamCopyPreservedPartsContext 携带上下文从源OPC容器增量零解压透传未受管部件并严格沿用源包安全限额
+// pptxStreamCopyPreservedPartsContext 携带上下文从源OPC容器增量零解压透传未受管部件
 // 入参: ctx 取消上下文, sw 流式OPC写出器, srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
 // 返回: error 取消、读取或透传错误
 func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWriter, srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
@@ -1336,7 +1326,7 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 				return rerr
 			}
 			if rerr == nil && len(raw) > 0 {
-				cp, cerr := parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+				cp, cerr := parseCustomPropsXMLStrict(raw)
 				if cerr != nil {
 					return cerr
 				}
@@ -1356,7 +1346,7 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 		}
 		if srcPkg.fastZip != nil {
 			if fidx, fok := srcPkg.fastZip.lookup(norm); fok {
-				if err := sw.copyFastEntryBounded(srcPkg.fastZip, fidx, part, ct, srcPkg); err != nil {
+				if err := sw.copyFastEntry(srcPkg.fastZip, fidx, part, ct); err != nil {
 					return err
 				}
 			} else {
@@ -1369,7 +1359,7 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 				}
 			}
 		} else if zf, ok := srcPkg.files[norm]; ok && zf != nil {
-			if err := sw.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
+			if err := sw.copyZipFileFromPkg(zf, part, ct, srcPkg); err != nil {
 				return err
 			}
 		} else {
@@ -1393,7 +1383,7 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 	return sw.mergePreservedPartRels(srcPkg, "", managedRootRelTypes)
 }
 
-// pptxStreamCopyPreservedPartsTransitionalContext 携带上下文在降级Strict模板至Transitional时透传未受管部件并沿用源包安全限额
+// pptxStreamCopyPreservedPartsTransitionalContext 携带上下文在降级Strict模板至Transitional时透传未受管部件
 // 入参: ctx 取消上下文, sw 流式OPC写出器, srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
 // 返回: error 读取、取消或写出错误
 func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *opcStreamWriter, srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
@@ -1462,7 +1452,7 @@ func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *op
 				return rerr
 			}
 			if rerr == nil && len(raw) > 0 {
-				cp, cerr := parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+				cp, cerr := parseCustomPropsXMLStrict(raw)
 				if cerr != nil {
 					return cerr
 				}
@@ -1495,7 +1485,7 @@ func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *op
 			}
 		} else if srcPkg.fastZip != nil {
 			if fidx, fok := srcPkg.fastZip.lookup(norm); fok {
-				if err := sw.copyFastEntryBounded(srcPkg.fastZip, fidx, part, ct, srcPkg); err != nil {
+				if err := sw.copyFastEntry(srcPkg.fastZip, fidx, part, ct); err != nil {
 					return err
 				}
 			} else {
@@ -1508,7 +1498,7 @@ func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *op
 				}
 			}
 		} else if zf, ok := srcPkg.files[norm]; ok && zf != nil {
-			if err := sw.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
+			if err := sw.copyZipFileFromPkg(zf, part, ct, srcPkg); err != nil {
 				return err
 			}
 		} else {
@@ -2551,7 +2541,7 @@ func (w *PresentationStreamWriter) DuplicateSlide(index int) error {
 		if origIdx < 0 {
 			return w.fail(fmt.Errorf("%w: original slide part %q not found", ErrNotFound, srcSlot.origPart))
 		}
-		parsed, err := prov.pptxLoadSlide(origIdx)
+		parsed, err := prov.pptxLoadSlide(context.Background(), origIdx)
 		if err != nil {
 			return w.fail(err)
 		}
@@ -2997,7 +2987,7 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 					}
 				} else if w.tplPkg.fastZip != nil {
 					if fidx, fok := w.tplPkg.fastZip.lookup(masterNorm); fok {
-						if err := w.sw.copyFastEntryBounded(w.tplPkg.fastZip, fidx, w.tplDefaultMaster, ct, w.tplPkg); err != nil {
+						if err := w.sw.copyFastEntry(w.tplPkg.fastZip, fidx, w.tplDefaultMaster, ct); err != nil {
 							return err
 						}
 					} else {
@@ -3010,7 +3000,7 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 						}
 					}
 				} else if zf, ok := w.tplPkg.files[masterNorm]; ok && zf != nil {
-					if err := w.sw.copyZipFileBounded(zf, w.tplDefaultMaster, ct, w.tplPkg); err != nil {
+					if err := w.sw.copyZipFileFromPkg(zf, w.tplDefaultMaster, ct, w.tplPkg); err != nil {
 						return err
 					}
 				} else {
@@ -3600,7 +3590,7 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 					}
 				} else if w.tplPkg.fastZip != nil {
 					if fidx, fok := w.tplPkg.fastZip.lookup(norm); fok {
-						if err := w.sw.copyFastEntryBounded(w.tplPkg.fastZip, fidx, part, ct, w.tplPkg); err != nil {
+						if err := w.sw.copyFastEntry(w.tplPkg.fastZip, fidx, part, ct); err != nil {
 							return abort(err)
 						}
 					} else {
@@ -3613,7 +3603,7 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 						}
 					}
 				} else if zf, ok := w.tplPkg.files[norm]; ok && zf != nil {
-					if err := w.sw.copyZipFileBounded(zf, part, ct, w.tplPkg); err != nil {
+					if err := w.sw.copyZipFileFromPkg(zf, part, ct, w.tplPkg); err != nil {
 						return abort(err)
 					}
 				} else {

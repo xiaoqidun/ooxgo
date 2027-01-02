@@ -717,8 +717,8 @@ func tableStyleDefFromInternal(ts *pptTableStyle, th *themeData) SlideTableStyle
 			def.BackgroundPaint = &p
 			if p.Kind == ScenePaintSolid {
 				def.Background = cloneColorPtr(&p.Color)
-			} else if len(p.Stops) > 0 {
-				def.Background = cloneColorPtr(&p.Stops[0].Color)
+			} else if p.Extra != nil && len(p.Extra.Stops) > 0 {
+				def.Background = cloneColorPtr(&p.Extra.Stops[0].Color)
 			} else if p.Kind == ScenePaintPattern {
 				def.Background = cloneColorPtr(&p.Color)
 			}
@@ -766,8 +766,8 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *SlideT
 			out.FillPaint = &p
 			if p.Kind == ScenePaintSolid {
 				out.Fill = cloneColorPtr(&p.Color)
-			} else if len(p.Stops) > 0 {
-				out.Fill = cloneColorPtr(&p.Stops[0].Color)
+			} else if p.Extra != nil && len(p.Extra.Stops) > 0 {
+				out.Fill = cloneColorPtr(&p.Extra.Stops[0].Color)
 			} else if p.Kind == ScenePaintPattern {
 				out.Fill = cloneColorPtr(&p.Color)
 			}
@@ -850,8 +850,8 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 			b.Paint = &p
 			if p.Kind == ScenePaintSolid {
 				b.Color = cloneColorPtr(&p.Color)
-			} else if len(p.Stops) > 0 {
-				b.Color = cloneColorPtr(&p.Stops[0].Color)
+			} else if p.Extra != nil && len(p.Extra.Stops) > 0 {
+				b.Color = cloneColorPtr(&p.Extra.Stops[0].Color)
 			} else if p.Kind == ScenePaintPattern {
 				b.Color = cloneColorPtr(&p.Color)
 			}
@@ -894,11 +894,12 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 		dst = appendTableStyleColorXML(dst, p.Color)
 		return append(dst, `</a:solidFill>`...)
 	case ScenePaintLinear:
-		if len(p.Stops) == 0 {
+		if p.Extra == nil || len(p.Extra.Stops) == 0 {
 			return dst
 		}
+		pe := p.Extra
 		dst = append(dst, `<a:gradFill><a:gsLst>`...)
-		for _, st := range p.Stops {
+		for _, st := range pe.Stops {
 			pos := int64(math.Round(clamp01(st.Offset) * 100000.0))
 			dst = append(dst, `<a:gs pos="`...)
 			dst = strconv.AppendInt(dst, pos, 10)
@@ -906,7 +907,7 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 			dst = appendTableStyleColorXML(dst, st.Color)
 			dst = append(dst, `</a:gs>`...)
 		}
-		ang := math.Atan2(p.End.Y-p.Start.Y, p.End.X-p.Start.X) * 180.0 / math.Pi
+		ang := math.Atan2(pe.End.Y-pe.Start.Y, pe.End.X-pe.Start.X) * 180.0 / math.Pi
 		if ang < 0 {
 			ang += 360.0
 		}
@@ -914,11 +915,12 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 		dst = strconv.AppendInt(dst, int64(math.Round(ang*60000.0)), 10)
 		return append(dst, `" scaled="1"/></a:gradFill>`...)
 	case ScenePaintRadial, ScenePaintPathGradient:
-		if len(p.Stops) == 0 {
+		if p.Extra == nil || len(p.Extra.Stops) == 0 {
 			return dst
 		}
+		pe := p.Extra
 		dst = append(dst, `<a:gradFill><a:gsLst>`...)
-		for _, st := range p.Stops {
+		for _, st := range pe.Stops {
 			pos := int64(math.Round(clamp01(st.Offset) * 100000.0))
 			dst = append(dst, `<a:gs pos="`...)
 			dst = strconv.AppendInt(dst, pos, 10)
@@ -926,7 +928,7 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 			dst = appendTableStyleColorXML(dst, st.Color)
 			dst = append(dst, `</a:gs>`...)
 		}
-		pt := p.PathType
+		pt := pe.PathType
 		if pt == "" {
 			if p.Kind == ScenePaintRadial {
 				pt = "circle"
@@ -937,16 +939,21 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 		dst = append(dst, `</a:gsLst><a:path path="`...)
 		dst = appendXMLEscaped(dst, pt)
 		dst = append(dst, `"><a:fillToRect l="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[0])*100000.0)), 10)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(pe.FillToRect[0])*100000.0)), 10)
 		dst = append(dst, `" t="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[1])*100000.0)), 10)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(pe.FillToRect[1])*100000.0)), 10)
 		dst = append(dst, `" r="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[2])*100000.0)), 10)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(pe.FillToRect[2])*100000.0)), 10)
 		dst = append(dst, `" b="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[3])*100000.0)), 10)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(pe.FillToRect[3])*100000.0)), 10)
 		return append(dst, `"/></a:path></a:gradFill>`...)
 	case ScenePaintPattern:
-		prst := p.Pattern
+		prst := ""
+		var bg gfxgo.Color
+		if p.Extra != nil {
+			prst = p.Extra.Pattern
+			bg = p.Extra.BackgroundColor
+		}
 		if prst == "" {
 			prst = "pct20"
 		}
@@ -955,7 +962,7 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 		dst = append(dst, `"><a:fgClr>`...)
 		dst = appendTableStyleColorXML(dst, p.Color)
 		dst = append(dst, `</a:fgClr><a:bgClr>`...)
-		dst = appendTableStyleColorXML(dst, p.BackgroundColor)
+		dst = appendTableStyleColorXML(dst, bg)
 		return append(dst, `</a:bgClr></a:pattFill>`...)
 	}
 	return dst
@@ -1158,7 +1165,7 @@ func normalizeTableStyleGUID(id string) string {
 
 // parsePPTTableStylesChecked 解析ppt/tableStyles.xml并向上传播MCE预处理错误
 // 入参: data tableStyles.xml原始字节, opts 可选MCE配置项
-// 返回: map[string]*pptTableStyle 按规范化GUID索引的表格样式表, error MCE校验或深度超限错误
+// 返回: map[string]*pptTableStyle 按规范化GUID索引的表格样式表, error MCE校验错误
 func parsePPTTableStylesChecked(data []byte, opts ...mceOption) (map[string]*pptTableStyle, error) {
 	out := make(map[string]*pptTableStyle)
 	if len(data) == 0 {
@@ -1741,18 +1748,19 @@ func resolvePPTTableFillWithBlip(fill dmlFill, ref pptTableStyleRef, bounds gfxg
 			return ScenePaint{}, false
 		}
 		p := ImageScenePaint(data, format, bounds)
-		p.Crop = dmlSrcRectToCrop(f.SrcRect)
-		p.Tile = f.Tile
-		p.TileScaleX = f.TileSpec.SX
-		p.TileScaleY = f.TileSpec.SY
-		p.TileOffsetX = f.TileSpec.TX
-		p.TileOffsetY = f.TileSpec.TY
-		p.TileFlip = f.TileSpec.Flip
-		p.TileAlign = f.TileSpec.Align
-		p.ImageEffects = dmlBlipEffectsToSceneImageEffects(f, theme, clrMap, phColor)
+		pe := p.ensureExtra()
+		pe.Crop = dmlSrcRectToCrop(f.SrcRect)
+		pe.Tile = f.Tile
+		pe.TileScaleX = f.TileSpec.SX
+		pe.TileScaleY = f.TileSpec.SY
+		pe.TileOffsetX = f.TileSpec.TX
+		pe.TileOffsetY = f.TileSpec.TY
+		pe.TileFlip = f.TileSpec.Flip
+		pe.TileAlign = f.TileSpec.Align
+		pe.ImageEffects = dmlBlipEffectsToSceneImageEffects(f, theme, clrMap, phColor)
 		if f.HasRotateWithShape {
 			rw := f.RotateWithShape
-			p.RotateWithShape = &rw
+			pe.RotateWithShape = &rw
 		}
 		return p, true
 	}

@@ -281,22 +281,17 @@ func parseMathGlyphInfo(data []byte, dst *sfntMath) bool {
 }
 
 // parseMathGlyphConstruction 解析单个MathGlyphConstruction的离散变体与可选GlyphAssembly部件表
-// 入参: data MathVariants子表完整字节切片, cOff 当前构造子表偏移, asmCache 已解析GlyphAssembly共享缓存, allocBytes 累计解析字节计数器, maxAllocBytes 内存放大预算上限
-// 返回: MathGlyphConstruction 解析结果, bool 是否在内存预算内
-func parseMathGlyphConstruction(data []byte, cOff int, asmCache map[int]*MathGlyphAssembly, allocBytes *uint64, maxAllocBytes uint64) (MathGlyphConstruction, bool) {
+// 入参: data MathVariants子表完整字节切片, cOff 当前构造子表偏移, asmCache 已解析GlyphAssembly共享缓存
+// 返回: MathGlyphConstruction 解析结果
+func parseMathGlyphConstruction(data []byte, cOff int, asmCache map[int]*MathGlyphAssembly) MathGlyphConstruction {
 	var c MathGlyphConstruction
 	if cOff < 0 || cOff+4 > len(data) {
-		return c, true
+		return c
 	}
 	sub := data[cOff:]
 	asmOff := int(binary.BigEndian.Uint16(sub[0:2]))
 	varCount := int(binary.BigEndian.Uint16(sub[2:4]))
 	if varCount > 0 && 4+varCount*4 <= len(sub) {
-		need := uint64(varCount) * 4
-		if *allocBytes+need > maxAllocBytes {
-			return MathGlyphConstruction{}, false
-		}
-		*allocBytes += need
 		vars := make([]MathGlyphVariant, varCount)
 		for i := 0; i < varCount; i++ {
 			off := 4 + i*4
@@ -316,11 +311,6 @@ func parseMathGlyphConstruction(data []byte, cOff int, asmCache map[int]*MathGly
 			italCorr := int16(binary.BigEndian.Uint16(asm[0:2]))
 			partCount := int(binary.BigEndian.Uint16(asm[4:6]))
 			if partCount > 0 && 6+partCount*10 <= len(asm) {
-				need := uint64(partCount) * 10
-				if *allocBytes+need > maxAllocBytes {
-					return MathGlyphConstruction{}, false
-				}
-				*allocBytes += need
 				parts := make([]MathGlyphPart, partCount)
 				for i := 0; i < partCount; i++ {
 					off := 6 + i*10
@@ -340,7 +330,7 @@ func parseMathGlyphConstruction(data []byte, cOff int, asmCache map[int]*MathGly
 			}
 		}
 	}
-	return c, true
+	return c
 }
 
 // parseMathVariants 解析OpenType MathVariants子表的垂直与水平可拉伸字形构造表
@@ -361,21 +351,16 @@ func parseMathVariants(data []byte) *MathVariants {
 	mv := &MathVariants{MinConnectorOverlap: minOverlap}
 	constrCache := make(map[int]MathGlyphConstruction)
 	asmCache := make(map[int]*MathGlyphAssembly)
-	var allocBytes uint64
-	maxAllocBytes := uint64(len(data)) * 2
-	resolveConstr := func(cOff int) (MathGlyphConstruction, bool) {
+	resolveConstr := func(cOff int) MathGlyphConstruction {
 		if cOff <= 0 || cOff >= len(data) {
-			return MathGlyphConstruction{}, true
+			return MathGlyphConstruction{}
 		}
 		if cached, ok := constrCache[cOff]; ok {
-			return cached, true
+			return cached
 		}
-		c, ok := parseMathGlyphConstruction(data, cOff, asmCache, &allocBytes, maxAllocBytes)
-		if !ok {
-			return MathGlyphConstruction{}, false
-		}
+		c := parseMathGlyphConstruction(data, cOff, asmCache)
 		constrCache[cOff] = c
-		return c, true
+		return c
 	}
 	if vertCovOff > 0 && vertCovOff < len(data) && vertCount > 0 {
 		if cov, ok := parseCoverage(data[vertCovOff:]); ok {
@@ -383,11 +368,7 @@ func parseMathVariants(data []byte) *MathVariants {
 			mv.vertConstructions = make([]MathGlyphConstruction, vertCount)
 			for i := 0; i < vertCount; i++ {
 				cOff := int(binary.BigEndian.Uint16(data[10+i*2 : 12+i*2]))
-				c, ok := resolveConstr(cOff)
-				if !ok {
-					return nil
-				}
-				mv.vertConstructions[i] = c
+				mv.vertConstructions[i] = resolveConstr(cOff)
 			}
 		}
 	}
@@ -398,11 +379,7 @@ func parseMathVariants(data []byte) *MathVariants {
 			mv.horizConstructions = make([]MathGlyphConstruction, horizCount)
 			for i := 0; i < horizCount; i++ {
 				cOff := int(binary.BigEndian.Uint16(data[horizOffBase+i*2 : horizOffBase+2+i*2]))
-				c, ok := resolveConstr(cOff)
-				if !ok {
-					return nil
-				}
-				mv.horizConstructions[i] = c
+				mv.horizConstructions[i] = resolveConstr(cOff)
 			}
 		}
 	}

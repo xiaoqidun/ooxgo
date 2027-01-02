@@ -3059,7 +3059,12 @@ func docxScanBlockSpanEnds(blocks []WordBlock, expandComments func([]int) []int)
 // 入参: b 目标字节缓冲区, shd 纯色底纹指针, paint 图案或渐变底纹画刷指针
 func docxWriteWordShd(b *bytes.Buffer, shd *gfxgo.Color, paint *ScenePaint) {
 	if paint != nil && paint.Kind == ScenePaintPattern {
-		val := paint.Pattern
+		var val string
+		var bg gfxgo.Color
+		if paint.Extra != nil {
+			val = paint.Extra.Pattern
+			bg = paint.Extra.BackgroundColor
+		}
 		switch strings.ToLower(val) {
 		case "lthorz", "horz":
 			val = "horzStripe"
@@ -3087,8 +3092,8 @@ func docxWriteWordShd(b *bytes.Buffer, shd *gfxgo.Color, paint *ScenePaint) {
 			b.WriteString("auto")
 		}
 		b.WriteString(`" w:fill="`)
-		if paint.BackgroundColor.A > 0 {
-			b.WriteString(formatHexRGB(paint.BackgroundColor))
+		if bg.A > 0 {
+			b.WriteString(formatHexRGB(bg))
 		} else if shd != nil {
 			b.WriteString(formatHexRGB(*shd))
 		} else {
@@ -3611,14 +3616,18 @@ func docxWriteW14TextProps(b *bytes.Buffer, fill *ScenePaint, stroke *SceneStrok
 			b.WriteString(`</w14:solidFill></w14:textFill>`)
 		case ScenePaintLinear:
 			b.WriteString(`<w14:textFill><w14:gradFill><w14:gsLst>`)
-			for _, st := range fill.Stops {
-				b.WriteString(`<w14:gs w14:pos="`)
-				docxWriteInt(b, docxRoundInt64(clamp01(st.Offset)*100000.0))
-				b.WriteString(`">`)
-				docxWriteW14Color(b, st.Color)
-				b.WriteString(`</w14:gs>`)
+			var startPt, endPt gfxgo.Point
+			if fill.Extra != nil {
+				for _, st := range fill.Extra.Stops {
+					b.WriteString(`<w14:gs w14:pos="`)
+					docxWriteInt(b, docxRoundInt64(clamp01(st.Offset)*100000.0))
+					b.WriteString(`">`)
+					docxWriteW14Color(b, st.Color)
+					b.WriteString(`</w14:gs>`)
+				}
+				startPt, endPt = fill.Extra.Start, fill.Extra.End
 			}
-			ang := math.Atan2(fill.End.Y-fill.Start.Y, fill.End.X-fill.Start.X) * 180.0 / math.Pi
+			ang := math.Atan2(endPt.Y-startPt.Y, endPt.X-startPt.X) * 180.0 / math.Pi
 			if ang < 0 {
 				ang += 360.0
 			}
@@ -5813,7 +5822,7 @@ func docxWriteBorderTagEx(b *bytes.Buffer, tag string, st *SceneStroke, style st
 	val := strings.TrimSpace(style)
 	if val == "" {
 		val = "single"
-		switch st.Compound {
+		switch st.compound() {
 		case "dbl":
 			val = "double"
 		case "tri":
@@ -5823,12 +5832,13 @@ func docxWriteBorderTagEx(b *bytes.Buffer, tag string, st *SceneStroke, style st
 		case "thinThick":
 			val = "thinThickSmallGap"
 		default:
-			if len(st.Dash) >= 6 {
+			dash := st.dash()
+			if len(dash) >= 6 {
 				val = "dotDotDash"
-			} else if len(st.Dash) >= 4 {
+			} else if len(dash) >= 4 {
 				val = "dotDash"
-			} else if len(st.Dash) >= 2 {
-				if st.Dash[0] <= st.Width*1.5 {
+			} else if len(dash) >= 2 {
+				if dash[0] <= st.Width*1.5 {
 					val = "dotted"
 				} else {
 					val = "dashed"
@@ -5892,16 +5902,20 @@ func docxWriteDMLFill(b *bytes.Buffer, paint *ScenePaint) {
 		b.WriteString(`</a:solidFill>`)
 	case ScenePaintLinear:
 		b.WriteString(`<a:gradFill><a:gsLst>`)
-		for _, st := range paint.Stops {
-			pos := docxRoundInt64(clamp01(st.Offset) * 100000.0)
-			b.WriteString(`<a:gs pos="`)
-			docxWriteInt(b, pos)
-			b.WriteString(`">`)
-			docxWriteDMLColor(b, st.Color)
-			b.WriteString(`</a:gs>`)
+		var startPt, endPt gfxgo.Point
+		if paint.Extra != nil {
+			for _, st := range paint.Extra.Stops {
+				pos := docxRoundInt64(clamp01(st.Offset) * 100000.0)
+				b.WriteString(`<a:gs pos="`)
+				docxWriteInt(b, pos)
+				b.WriteString(`">`)
+				docxWriteDMLColor(b, st.Color)
+				b.WriteString(`</a:gs>`)
+			}
+			startPt, endPt = paint.Extra.Start, paint.Extra.End
 		}
 		b.WriteString(`</a:gsLst>`)
-		ang := math.Atan2(paint.End.Y-paint.Start.Y, paint.End.X-paint.Start.X) * 180.0 / math.Pi
+		ang := math.Atan2(endPt.Y-startPt.Y, endPt.X-startPt.X) * 180.0 / math.Pi
 		if ang < 0 {
 			ang += 360.0
 		}
@@ -5910,16 +5924,19 @@ func docxWriteDMLFill(b *bytes.Buffer, paint *ScenePaint) {
 		b.WriteString(`" scaled="1"/></a:gradFill>`)
 	case ScenePaintRadial, ScenePaintPathGradient:
 		b.WriteString(`<a:gradFill><a:gsLst>`)
-		for _, st := range paint.Stops {
-			pos := docxRoundInt64(clamp01(st.Offset) * 100000.0)
-			b.WriteString(`<a:gs pos="`)
-			docxWriteInt(b, pos)
-			b.WriteString(`">`)
-			docxWriteDMLColor(b, st.Color)
-			b.WriteString(`</a:gs>`)
+		pt := ""
+		if paint.Extra != nil {
+			for _, st := range paint.Extra.Stops {
+				pos := docxRoundInt64(clamp01(st.Offset) * 100000.0)
+				b.WriteString(`<a:gs pos="`)
+				docxWriteInt(b, pos)
+				b.WriteString(`">`)
+				docxWriteDMLColor(b, st.Color)
+				b.WriteString(`</a:gs>`)
+			}
+			pt = paint.Extra.PathType
 		}
 		b.WriteString(`</a:gsLst>`)
-		pt := paint.PathType
 		if pt == "" {
 			pt = "circle"
 		}
@@ -5927,7 +5944,12 @@ func docxWriteDMLFill(b *bytes.Buffer, paint *ScenePaint) {
 		writeXMLEscaped(b, pt)
 		b.WriteString(`"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill>`)
 	case ScenePaintPattern:
-		pat := paint.Pattern
+		pat := ""
+		var bg gfxgo.Color
+		if paint.Extra != nil {
+			pat = paint.Extra.Pattern
+			bg = paint.Extra.BackgroundColor
+		}
 		if pat == "" {
 			pat = "pct50"
 		}
@@ -5936,7 +5958,7 @@ func docxWriteDMLFill(b *bytes.Buffer, paint *ScenePaint) {
 		b.WriteString(`"><a:fgClr>`)
 		docxWriteDMLColor(b, paint.Color)
 		b.WriteString(`</a:fgClr><a:bgClr>`)
-		docxWriteDMLColor(b, paint.BackgroundColor)
+		docxWriteDMLColor(b, bg)
 		b.WriteString(`</a:bgClr></a:pattFill>`)
 	default:
 		b.WriteString(`<a:noFill/>`)
@@ -5960,30 +5982,30 @@ func docxWriteDMLStroke(b *bytes.Buffer, st *SceneStroke) {
 	default:
 		b.WriteString(` cap="flat"`)
 	}
-	if st.Compound != "" {
+	if cmpd := st.compound(); cmpd != "" {
 		b.WriteString(` cmpd="`)
-		writeXMLEscaped(b, st.Compound)
+		writeXMLEscaped(b, cmpd)
 		b.WriteByte('"')
 	}
-	if st.Align != "" {
+	if algn := st.align(); algn != "" {
 		b.WriteString(` algn="`)
-		writeXMLEscaped(b, st.Align)
+		writeXMLEscaped(b, algn)
 		b.WriteByte('"')
 	}
 	b.WriteString(`>`)
 	docxWriteDMLFill(b, &st.Paint)
-	if len(st.Dash) >= 2 {
-		if len(st.Dash) == 2 && st.Dash[0] <= st.Width*1.5 {
+	if dash := st.dash(); len(dash) >= 2 {
+		if len(dash) == 2 && dash[0] <= st.Width*1.5 {
 			b.WriteString(`<a:prstDash val="sysDot"/>`)
-		} else if len(st.Dash) == 2 {
+		} else if len(dash) == 2 {
 			b.WriteString(`<a:prstDash val="dash"/>`)
-		} else if len(st.Dash) == 4 {
+		} else if len(dash) == 4 {
 			b.WriteString(`<a:prstDash val="dashDot"/>`)
 		} else {
 			b.WriteString(`<a:custDash>`)
-			for i := 0; i+1 < len(st.Dash); i += 2 {
-				d := docxRoundInt64((st.Dash[i] / math.Max(st.Width, 0.25)) * 100000.0)
-				sp := docxRoundInt64((st.Dash[i+1] / math.Max(st.Width, 0.25)) * 100000.0)
+			for i := 0; i+1 < len(dash); i += 2 {
+				d := docxRoundInt64((dash[i] / math.Max(st.Width, 0.25)) * 100000.0)
+				sp := docxRoundInt64((dash[i+1] / math.Max(st.Width, 0.25)) * 100000.0)
 				b.WriteString(`<a:ds d="`)
 				docxWriteInt(b, d)
 				b.WriteString(`" sp="`)
@@ -6005,34 +6027,34 @@ func docxWriteDMLStroke(b *bytes.Buffer, st *SceneStroke) {
 			b.WriteString(`"/>`)
 		}
 	}
-	if st.HeadEnd != nil && st.HeadEnd.Type != "" && st.HeadEnd.Type != "none" {
+	if he := st.headEnd(); he != nil && he.Type != "" && he.Type != "none" {
 		b.WriteString(`<a:headEnd type="`)
-		writeXMLEscaped(b, st.HeadEnd.Type)
+		writeXMLEscaped(b, he.Type)
 		b.WriteByte('"')
-		if st.HeadEnd.Width != "" {
+		if he.Width != "" {
 			b.WriteString(` w="`)
-			writeXMLEscaped(b, st.HeadEnd.Width)
+			writeXMLEscaped(b, he.Width)
 			b.WriteByte('"')
 		}
-		if st.HeadEnd.Length != "" {
+		if he.Length != "" {
 			b.WriteString(` len="`)
-			writeXMLEscaped(b, st.HeadEnd.Length)
+			writeXMLEscaped(b, he.Length)
 			b.WriteByte('"')
 		}
 		b.WriteString(`/>`)
 	}
-	if st.TailEnd != nil && st.TailEnd.Type != "" && st.TailEnd.Type != "none" {
+	if te := st.tailEnd(); te != nil && te.Type != "" && te.Type != "none" {
 		b.WriteString(`<a:tailEnd type="`)
-		writeXMLEscaped(b, st.TailEnd.Type)
+		writeXMLEscaped(b, te.Type)
 		b.WriteByte('"')
-		if st.TailEnd.Width != "" {
+		if te.Width != "" {
 			b.WriteString(` w="`)
-			writeXMLEscaped(b, st.TailEnd.Width)
+			writeXMLEscaped(b, te.Width)
 			b.WriteByte('"')
 		}
-		if st.TailEnd.Length != "" {
+		if te.Length != "" {
 			b.WriteString(` len="`)
-			writeXMLEscaped(b, st.TailEnd.Length)
+			writeXMLEscaped(b, te.Length)
 			b.WriteByte('"')
 		}
 		b.WriteString(`/>`)
@@ -13369,9 +13391,9 @@ func (d *WordDocument) executeMailMergeWithRegionsContext(ctx context.Context, d
 		stripOneMarkerInBlocks(blks, "start", regionName, false)
 		stripOneMarkerInBlocks(blks, "end", regionName, true)
 	}
-	var resolveInlineExprDepth func(expr string, scope map[string]any, recIdx, seqIdx, depth int, escapeQuoted bool) string
-	resolveInlineExprDepth = func(expr string, scope map[string]any, recIdx, seqIdx, depth int, escapeQuoted bool) string {
-		if depth >= 16 || !strings.ContainsRune(expr, '{') {
+	var resolveInlineExprDepth func(expr string, scope map[string]any, recIdx, seqIdx int, escapeQuoted bool) string
+	resolveInlineExprDepth = func(expr string, scope map[string]any, recIdx, seqIdx int, escapeQuoted bool) string {
+		if !strings.ContainsRune(expr, '{') {
 			return expr
 		}
 		var out strings.Builder
@@ -13404,7 +13426,7 @@ func (d *WordDocument) executeMailMergeWithRegionsContext(ctx context.Context, d
 			advanceQuote(seg)
 			out.WriteString(seg)
 			inner := strings.TrimSpace(expr[idx+1 : end])
-			inner = resolveInlineExprDepth(inner, scope, recIdx, seqIdx, depth+1, true)
+			inner = resolveInlineExprDepth(inner, scope, recIdx, seqIdx, true)
 			fp := docxParseFieldInstruction(inner)
 			rep := ""
 			switch fp.cmd {
@@ -13432,7 +13454,7 @@ func (d *WordDocument) executeMailMergeWithRegionsContext(ctx context.Context, d
 		return out.String()
 	}
 	resolveInlineExpr := func(expr string, scope map[string]any, recIdx, seqIdx int) string {
-		return resolveInlineExprDepth(expr, scope, recIdx, seqIdx, 0, false)
+		return resolveInlineExprDepth(expr, scope, recIdx, seqIdx, false)
 	}
 	evalCondArgs := func(args []string, scope map[string]any, recIdx, seqIdx int) (bool, bool) {
 		if len(args) < 3 {
@@ -13666,7 +13688,7 @@ func (d *WordDocument) executeMailMergeWithRegionsContext(ctx context.Context, d
 							spanCmts = docxAppendUniqueInt(spanCmts, cid)
 						}
 					}
-					resolved := resolveInlineExprDepth(rawInstr, scope, recIdx, seqIdx, 0, true)
+					resolved := resolveInlineExprDepth(rawInstr, scope, recIdx, seqIdx, true)
 					rfp := docxParseFieldInstruction(resolved)
 					if len(rfp.args) >= 3 {
 						if lhsV, ok := lookupAny(scope, rfp.args[0]); ok {
@@ -18156,9 +18178,13 @@ func (s *docxWriterState) writePageBackground(b *bytes.Buffer, part string, bg *
 		b.WriteString(`"/>`)
 	case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient:
 		c1, c2 := gfxgo.White, gfxgo.White
-		if len(bg.Stops) > 0 {
-			c1 = bg.Stops[0].Color
-			c2 = bg.Stops[len(bg.Stops)-1].Color
+		var startPt, endPt gfxgo.Point
+		if bg.Extra != nil {
+			if len(bg.Extra.Stops) > 0 {
+				c1 = bg.Extra.Stops[0].Color
+				c2 = bg.Extra.Stops[len(bg.Extra.Stops)-1].Color
+			}
+			startPt, endPt = bg.Extra.Start, bg.Extra.End
 		}
 		h1 := formatHexRGB(c1)
 		h2 := formatHexRGB(c2)
@@ -18166,7 +18192,7 @@ func (s *docxWriterState) writePageBackground(b *bytes.Buffer, part string, bg *
 		if bg.Kind != ScenePaintLinear {
 			ft = "gradientRadial"
 		}
-		ang := docxRoundInt64(math.Atan2(bg.End.X-bg.Start.X, bg.End.Y-bg.Start.Y) * 180.0 / math.Pi)
+		ang := docxRoundInt64(math.Atan2(endPt.X-startPt.X, endPt.Y-startPt.Y) * 180.0 / math.Pi)
 		b.WriteString(`<w:background w:color="`)
 		b.WriteString(h1)
 		b.WriteString(`"><v:background id="_x0000_s1025" fillcolor="#`)
@@ -18181,12 +18207,12 @@ func (s *docxWriterState) writePageBackground(b *bytes.Buffer, part string, bg *
 		b.WriteString(ft)
 		b.WriteString(`"/></v:background></w:background>`)
 	case ScenePaintImage:
-		if len(bg.ImageData) == 0 {
+		if bg.Extra == nil || len(bg.Extra.ImageData) == 0 {
 			return
 		}
-		rid := s.registerMediaBytes(part, bg.ImageFormat, bg.ImageData)
+		rid := s.registerMediaBytes(part, bg.Extra.ImageFormat, bg.Extra.ImageData)
 		ft := "frame"
-		if bg.Tile {
+		if bg.Extra.Tile {
 			ft = "tile"
 		}
 		b.WriteString(`<w:background w:color="FFFFFF"><v:background id="_x0000_s1025" fillcolor="#FFFFFF"><v:fill r:id="`)
@@ -20651,7 +20677,7 @@ func (s *docxWriterState) writeFieldInstrWithNested(b *bytes.Buffer, instrTag, i
 		b.WriteString(instrTag)
 		b.WriteString(`></w:r>`)
 	}
-	if depth >= 16 || !strings.ContainsRune(instr, '{') {
+	if !strings.ContainsRune(instr, '{') {
 		writeLit(" " + strings.TrimSpace(instr) + " ")
 		return
 	}

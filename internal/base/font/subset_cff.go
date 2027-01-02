@@ -39,9 +39,9 @@ type cffSubsetPrivate struct {
 }
 
 // subsetCFFSFNT 对含CFF 1.0轮廓的OpenType字体执行非CID或CID-keyed紧凑真子集化并重建完整OTF表目录
-// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合, maxSVGGzipBytes SVG gzip解压上限（0按表预算动态计算，负值不限）
+// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合
 // 返回: []byte 子集化后的单face OTF字节切片, error 解析或编码错误
-func subsetCFFSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, maxSVGGzipBytes int64) ([]byte, error) {
+func subsetCFFSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool) ([]byte, error) {
 	head := tables["head"]
 	maxp := tables["maxp"]
 	hhea := tables["hhea"]
@@ -155,7 +155,7 @@ func subsetCFFSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]
 		if len(cs) == 0 {
 			cs = cffSubsetEmptyCharString
 		}
-		if _, err := vm.exec(cs, 0); err != nil || vm.usedRandom {
+		if _, err := vm.exec(cs, nil); err != nil || vm.usedRandom {
 			markAll(usedGlobal)
 			markAll(usedLocal)
 		}
@@ -221,7 +221,7 @@ func subsetCFFSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]
 		outTables["post"] = newPost
 	}
 	subsetVerticalTables(tables, oldGIDs, oldToNew, nil, nil, outTables)
-	subsetOptionalLayoutAndColorTables(tables, origNumGlyphs, oldGIDs, oldToNew, false, nil, outTables, maxSVGGzipBytes)
+	subsetOptionalLayoutAndColorTables(tables, origNumGlyphs, oldGIDs, oldToNew, false, nil, outTables)
 	if sfntTag == 0 {
 		sfntTag = 0x4F54544F
 	}
@@ -229,9 +229,9 @@ func subsetCFFSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]
 }
 
 // subsetCFF2SFNT 对含CFF2可变轮廓的OpenType字体执行动态真子集化或按指定varAxes静态烘焙
-// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合, varAxes 可变字体用户空间轴坐标（非空表示静态烘焙）, maxSVGGzipBytes SVG gzip解压上限（0按表预算动态计算，负值不限）
+// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合, varAxes 可变字体用户空间轴坐标（非空表示静态烘焙）
 // 返回: []byte 子集化或静态烘焙后的单face CFF2 OTF字节切片, error 解析或编码错误
-func subsetCFF2SFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, varAxes map[string]float64, maxSVGGzipBytes int64) ([]byte, error) {
+func subsetCFF2SFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, varAxes map[string]float64) ([]byte, error) {
 	head := tables["head"]
 	maxp := tables["maxp"]
 	hhea := tables["hhea"]
@@ -381,7 +381,7 @@ func subsetCFF2SFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune
 	if isVar && !bakeStaticVar {
 		subsetDynamicVariableTables(tables, origNumGlyphs, oldGIDs, outTables)
 	}
-	subsetOptionalLayoutAndColorTables(tables, origNumGlyphs, oldGIDs, oldToNew, bakeStaticVar, varCoords, outTables, maxSVGGzipBytes)
+	subsetOptionalLayoutAndColorTables(tables, origNumGlyphs, oldGIDs, oldToNew, bakeStaticVar, varCoords, outTables)
 	if sfntTag == 0 {
 		sfntTag = 0x4F54544F
 	}

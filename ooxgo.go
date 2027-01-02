@@ -82,13 +82,11 @@ const (
 	Slide4x3Height = 540.0
 )
 
-// OpenReader内存转临时文件阈值、分块读取缓冲尺寸与流式输入安全上限常量
+// OpenReader内存转临时文件阈值与分块读取缓冲尺寸常量
 const (
-	openReaderMemLimit             = 16 << 20
-	openReaderChunkSize            = 32 * 1024
-	openReaderMaxMemBytesDefault   = int64(256 << 20)
-	openReaderMaxTotalBytesDefault = int64(2 << 30)
-	readerSceneCacheCap            = 8
+	openReaderMemLimit  = 16 << 20
+	openReaderChunkSize = 32 * 1024
+	readerSceneCacheCap = 8
 )
 
 // 顶层预定义错误
@@ -105,15 +103,11 @@ var (
 	ErrNilArgument = errors.New("nil argument")
 	// ErrInvalidArgument 表示传入的参数取值非法
 	ErrInvalidArgument = errors.New("invalid argument")
-	// ErrLimitExceeded 表示容器条目数、解压字节数或内存缓冲超出安全上限
-	ErrLimitExceeded = errors.New("resource limit exceeded")
 )
 
-// openReaderSpillLimit 等变量定义OpenReader溢盘阈值及内存与总读取安全上限
+// openReaderSpillLimit 等变量定义OpenReader溢盘阈值与缓冲池
 var (
 	openReaderSpillLimit    int64 = openReaderMemLimit
-	openReaderMaxMemBytes   int64 = openReaderMaxMemBytesDefault
-	openReaderMaxTotalBytes int64 = openReaderMaxTotalBytesDefault
 	openReaderBufWriterPool       = sync.Pool{
 		New: func() any {
 			return bufio.NewWriterSize(io.Discard, 64*1024)
@@ -308,19 +302,6 @@ type extraOPCContentType struct {
 	contentType string
 }
 
-// ContainerLimits 配置OPC容器、嵌套深度与流式输入读取的安全上限，零值使用默认防崩溃安全值，负值表示不限
-// MaxEntries限制容器最大条目总数，MaxPartBytes/MaxTotalBytes/MaxStreamPartBytes/MaxRelsBytes分别限制单部件、整包累计、流式单部件与关系部件解压字节上限，MaxReaderMemoryBytes与MaxReaderTotalBytes限制OpenReader流式打开的内存暂存与总输入上限，MaxDepth限制XML、MCE与递归结构最大嵌套深度
-type ContainerLimits struct {
-	MaxEntries           int
-	MaxPartBytes         int64
-	MaxTotalBytes        int64
-	MaxStreamPartBytes   int64
-	MaxRelsBytes         int64
-	MaxReaderMemoryBytes int64
-	MaxReaderTotalBytes  int64
-	MaxDepth             int
-}
-
 // readerConfig 保存打开OOXML阅读器时的内部配置项
 type readerConfig struct {
 	password             []byte
@@ -343,14 +324,12 @@ type readerConfig struct {
 	sheetFilter          []string
 	revisionMode         string
 	showComments         *bool
-	limits               ContainerLimits
 	tempDir              string
 	disableTempFiles     bool
 	sceneOutlineMode     SceneOutlineMode
 	evalFormulasOnOpen   bool
 	zeroCopyReadOnly     bool
 	layoutWorkers        int
-	maxPages             int
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
@@ -382,7 +361,6 @@ type writeConfig struct {
 	deterministicModTime  time.Time
 	tempDir               string
 	disableTempFiles      bool
-	maxMemoryBytes        int64
 	sensitivityLabels     []SensitivityLabel
 	warning               WarningFunc
 }
@@ -673,15 +651,6 @@ func WithShowComments(show bool) ReaderOption {
 	}
 }
 
-// WithContainerLimits 配置打开OOXML文档时的OPC容器、嵌套深度与流式输入安全上限（零值使用默认安全值，负值表示不限）
-// 入参: limits 容器、嵌套深度与流式读取限额配置
-// 返回: ReaderOption 阅读器配置项
-func WithContainerLimits(limits ContainerLimits) ReaderOption {
-	return func(c *readerConfig) {
-		c.limits = limits
-	}
-}
-
 // WithReaderTempDir 配置流式打开OOXML文档溢盘时使用的临时文件目录
 // 入参: dir 临时文件目录路径
 // 返回: ReaderOption 阅读器配置项
@@ -723,15 +692,6 @@ func WithZeroCopyReadOnly(enable bool) ReaderOption {
 func WithLayoutWorkers(workers int) ReaderOption {
 	return func(c *readerConfig) {
 		c.layoutWorkers = workers
-	}
-}
-
-// WithMaxPages 配置分页引擎最大排布页数上限（>0时排满指定页数即提前终止）
-// 入参: maxPages 最大排布页数
-// 返回: ReaderOption 阅读器配置项
-func WithMaxPages(maxPages int) ReaderOption {
-	return func(c *readerConfig) {
-		c.maxPages = maxPages
 	}
 }
 
@@ -967,20 +927,11 @@ func WithWriteTempDir(dir string) WriteOption {
 	}
 }
 
-// WithWriteDisableTempFiles 配置写出OOXML文档期间禁止创建磁盘临时文件并启用受控内存降级与告警
+// WithWriteDisableTempFiles 配置写出OOXML文档期间禁止创建磁盘临时文件并启用内存缓冲降级与告警
 // 返回: WriteOption 写出配置项
 func WithWriteDisableTempFiles() WriteOption {
 	return func(c *writeConfig) {
 		c.disableTempFiles = true
-	}
-}
-
-// WithWriteMaxMemoryBytes 配置写出OOXML文档无盘降级时的内存缓冲安全字节上限（零值使用默认安全值，负值表示不限）
-// 入参: limit 内存缓冲字节上限
-// 返回: WriteOption 写出配置项
-func WithWriteMaxMemoryBytes(limit int64) WriteOption {
-	return func(c *writeConfig) {
-		c.maxMemoryBytes = limit
 	}
 }
 
@@ -1073,16 +1024,16 @@ func MatchSheetName(sheetName, filter string) bool {
 }
 
 // DetectFormat 探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
+// 入参: r 随机读取器, size 输入字节总长度
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM或格式错误
-func DetectFormat(r io.ReaderAt, size int64, limits ...ContainerLimits) (string, bool, error) {
-	return DetectFormatContext(context.Background(), r, size, limits...)
+func DetectFormat(r io.ReaderAt, size int64) (string, bool, error) {
+	return DetectFormatContext(context.Background(), r, size)
 }
 
 // DetectFormatContext 携带上下文探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
+// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM、取消或格式错误
-func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64, limits ...ContainerLimits) (string, bool, error) {
+func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1092,16 +1043,12 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64, limits 
 	if r == nil || size <= 0 {
 		return "", false, ErrUnsupportedFormat
 	}
-	var lim ContainerLimits
-	if len(limits) > 0 {
-		lim = limits[0]
-	}
-	enc, err := isEncryptedCFBContextWithLimits(ctx, r, size, lim)
+	enc, err := isEncryptedCFBContext(ctx, r, size)
 	if err != nil {
 		if errors.Is(err, ErrIRMProtected) {
 			return "", true, err
 		}
-		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", false, err
 		}
 		return "", false, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
@@ -1112,11 +1059,8 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64, limits 
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
-	pkg, err := openOPCWithLimits(r, size, lim)
+	pkg, err := openOPC(r, size)
 	if err != nil {
-		if errors.Is(err, ErrLimitExceeded) {
-			return "", false, err
-		}
 		return "", false, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -1130,16 +1074,16 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64, limits 
 }
 
 // DetectFormatBytes 探测字节切片是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: data 文档原始字节切片, limits 可选容器安全限额配置
+// 入参: data 文档原始字节切片
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM或格式错误
-func DetectFormatBytes(data []byte, limits ...ContainerLimits) (string, bool, error) {
-	return DetectFormatBytesContext(context.Background(), data, limits...)
+func DetectFormatBytes(data []byte) (string, bool, error) {
+	return DetectFormatBytesContext(context.Background(), data)
 }
 
 // DetectFormatBytesContext 携带上下文探测字节切片是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: ctx 取消上下文, data 文档原始字节切片, limits 可选容器安全限额配置
+// 入参: ctx 取消上下文, data 文档原始字节切片
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM、取消或格式错误
-func DetectFormatBytesContext(ctx context.Context, data []byte, limits ...ContainerLimits) (string, bool, error) {
+func DetectFormatBytesContext(ctx context.Context, data []byte) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1149,7 +1093,7 @@ func DetectFormatBytesContext(ctx context.Context, data []byte, limits ...Contai
 	if len(data) == 0 {
 		return "", false, ErrUnsupportedFormat
 	}
-	return DetectFormatContext(ctx, bytes.NewReader(data), int64(len(data)), limits...)
+	return DetectFormatContext(ctx, bytes.NewReader(data), int64(len(data)))
 }
 
 // Open 从随机读取器打开OOXML文档，自动透明处理MS-OFFCRYPTO标准与敏捷解密
@@ -1179,9 +1123,9 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		clear(cfg.password)
 		cfg.password = nil
 	}()
-	enc, err := isEncryptedCFBContextWithLimits(ctx, r, size, cfg.limits)
+	enc, err := isEncryptedCFBContext(ctx, r, size)
 	if err != nil {
-		if errors.Is(err, ErrIRMProtected) || errors.Is(err, ErrLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, ErrIRMProtected) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
@@ -1198,7 +1142,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		}
 	}
 	if enc {
-		decRA, plainSize, info, derr := decryptOOXMLWithKeyContextWithLimits(ctx, r, size, cfg.password, cfg.decryptionKey, cfg.skipIntegrity, cfg.limits)
+		decRA, plainSize, info, derr := decryptOOXMLWithKeyContext(ctx, r, size, cfg.password, cfg.decryptionKey, cfg.skipIntegrity)
 		clear(cfg.password)
 		cfg.password = nil
 		if derr != nil {
@@ -1219,12 +1163,9 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		clear(cfg.password)
 		cfg.password = nil
 	}
-	pkg, err := openOPCWithLimits(srcRA, srcSize, cfg.limits)
+	pkg, err := openOPC(srcRA, srcSize)
 	if err != nil {
 		closeDec()
-		if errors.Is(err, ErrLimitExceeded) {
-			return nil, err
-		}
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
 	pkg.warning = cfg.warning
@@ -1254,7 +1195,6 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	} else {
 		fonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
 	}
-	fonts.applyContainerLimits(cfg.limits)
 	cfg.sharedFonts = fonts
 	var provider documentProvider
 	switch format {
@@ -1381,18 +1321,10 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 	cfg := applyReaderOptions(opts)
 	clear(cfg.password)
 	cfg.password = nil
-	maxTotalBytes := resolveContainerLimit(cfg.limits.MaxReaderTotalBytes, openReaderMaxTotalBytes)
-	maxMemBytes := resolveContainerLimit(cfg.limits.MaxReaderMemoryBytes, openReaderMaxMemBytes)
 	spillLimit := openReaderSpillLimit
-	if maxMemBytes > 0 && (spillLimit <= 0 || maxMemBytes < spillLimit) {
-		spillLimit = maxMemBytes
-	}
 	if br, ok := r.(*bytes.Reader); ok && br != nil {
 		rem := int64(br.Len())
-		if maxTotalBytes > 0 && rem > maxTotalBytes {
-			return nil, fmt.Errorf("%w: reader input size exceeds limit %d", ErrLimitExceeded, maxTotalBytes)
-		}
-		if (spillLimit <= 0 || rem <= spillLimit) && (maxMemBytes <= 0 || rem <= maxMemBytes) {
+		if spillLimit <= 0 || rem <= spillLimit {
 			pos := br.Size() - rem
 			var ra io.ReaderAt = br
 			if pos > 0 {
@@ -1437,12 +1369,8 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 		if n > 0 {
 			emptyReads = 0
 			nextTotal := totalSize + int64(n)
-			if maxTotalBytes > 0 && nextTotal > maxTotalBytes {
-				cleanupTmp()
-				return nil, fmt.Errorf("%w: reader input size exceeds limit %d", ErrLimitExceeded, maxTotalBytes)
-			}
 			data := chunk[:n]
-			if tmpFile == nil && !spillFailed && nextTotal > spillLimit {
+			if tmpFile == nil && !spillFailed && spillLimit > 0 && nextTotal > spillLimit {
 				if cfg.disableTempFiles {
 					spillFailed = true
 					emitStreamWarning(cfg.warning, "disklessFallback", "temp files disabled by option, keeping OpenReader data in memory")
@@ -1472,10 +1400,6 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 					return nil, werr
 				}
 			} else {
-				if maxMemBytes > 0 && int64(memBuf.Len())+int64(n) > maxMemBytes {
-					cleanupTmp()
-					return nil, fmt.Errorf("%w: reader in-memory buffer exceeds limit %d", ErrLimitExceeded, maxMemBytes)
-				}
 				memBuf.Write(data)
 				if spillFailed && nextMemWarn > 0 && int64(memBuf.Len()) >= nextMemWarn {
 					emitStreamWarning(cfg.warning, "memorySpillThreshold", fmt.Sprintf("OpenReader in-memory buffer reached %d bytes without disk spill", memBuf.Len()))
@@ -2208,21 +2132,10 @@ func summarizeChartForStructuredBlock(ch *Chart) string {
 	return strings.TrimSpace(sb.String())
 }
 
-// extractSmartArtPartsPlainText 从SmartArtParts的DataXML或DrawingXML中按顺序提取全部节点纯文本
+// extractSmartArtPartsPlainText 从SmartArtParts的DataXML或DrawingXML中提取全部节点纯文本并传播MCE校验错误
 // 入参: parts SmartArt自包含部件包指针
-// 返回: string 提取后的节点文本（换行分隔）
-func extractSmartArtPartsPlainText(parts *SmartArtParts) string {
-	txt, err := extractSmartArtPartsPlainTextWithDepth(parts, 0)
-	if err != nil {
-		return ""
-	}
-	return txt
-}
-
-// extractSmartArtPartsPlainTextWithDepth 按指定嵌套深度上限从SmartArtParts的DataXML或DrawingXML中提取全部节点纯文本并传播MCE与XML超限错误
-// 入参: parts SmartArt自包含部件包指针, maxDepth 最大嵌套深度上限（<0不限，0采用默认值）
-// 返回: string 提取后的节点文本（换行分隔）, error MCE校验或嵌套深度超限错误
-func extractSmartArtPartsPlainTextWithDepth(parts *SmartArtParts, maxDepth int) (string, error) {
+// 返回: string 提取后的节点文本（换行分隔）, error MCE校验或语法错误
+func extractSmartArtPartsPlainText(parts *SmartArtParts) (string, error) {
 	if parts == nil {
 		return "", nil
 	}
@@ -2233,11 +2146,7 @@ func extractSmartArtPartsPlainTextWithDepth(parts *SmartArtParts, maxDepth int) 
 	if len(raw) == 0 {
 		return "", nil
 	}
-	var mceOpts []mceOption
-	if maxDepth != 0 {
-		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
-	}
-	processed, err := preprocessMCEXML(raw, mceOpts...)
+	processed, err := preprocessMCEXML(raw)
 	if err != nil {
 		return "", err
 	}
@@ -2268,7 +2177,7 @@ func extractSmartArtPartsPlainTextWithDepth(parts *SmartArtParts, maxDepth int) 
 											if nb.kind == xmlStart {
 												rawSub := nb.captureElementXML()
 												if len(rawSub) > 0 {
-													scan(newXMLScannerWithDepth(rawSub, maxDepth))
+													scan(newXMLScanner(rawSub))
 												}
 											}
 										})
@@ -2327,7 +2236,7 @@ func extractSmartArtPartsPlainTextWithDepth(parts *SmartArtParts, maxDepth int) 
 			scanErr = sc.strictErr
 		}
 	}
-	scan(newXMLScannerWithDepth(processed, maxDepth))
+	scan(newXMLScanner(processed))
 	if scanErr != nil {
 		return "", scanErr
 	}
@@ -2445,15 +2354,15 @@ func docxParagraphNonMathTextWithMode(p *WordParagraph, revMode string) (string,
 	return strings.TrimSpace(sb.String()), firstLink
 }
 
-// appendDOCXShapeStructuredBlocksWithDepth 按指定嵌套深度上限递归从WordShape及其子对象提取语义块并传播SmartArt错误
-// 入参: sh Word形状指针, revMode 修订显示模式, loc 位置标识, maxDepth XML最大嵌套深度, out 语义块输出切片指针
-// 返回: error SmartArt内MCE或深度超限错误
-func appendDOCXShapeStructuredBlocksWithDepth(sh *WordShape, revMode, loc string, maxDepth int, out *[]StructuredBlock) error {
+// appendDOCXShapeStructuredBlocks 递归从WordShape及其子对象提取语义块并传播SmartArt错误
+// 入参: sh Word形状指针, revMode 修订显示模式, loc 位置标识, out 语义块输出切片指针
+// 返回: error SmartArt内MCE校验错误
+func appendDOCXShapeStructuredBlocks(sh *WordShape, revMode, loc string, out *[]StructuredBlock) error {
 	if sh == nil {
 		return nil
 	}
 	if len(sh.Blocks) > 0 {
-		if err := appendDOCXStructuredBlocksWithDepth(sh.Blocks, revMode, loc, maxDepth, out); err != nil {
+		if err := appendDOCXStructuredBlocksErr(sh.Blocks, revMode, loc, out); err != nil {
 			return err
 		}
 	}
@@ -2470,7 +2379,7 @@ func appendDOCXShapeStructuredBlocksWithDepth(sh *WordShape, revMode, loc string
 	}
 	for _, sa := range sh.ChildSmartArts {
 		if sa != nil {
-			txt, err := extractSmartArtPartsPlainTextWithDepth(sa.Parts, maxDepth)
+			txt, err := extractSmartArtPartsPlainText(sa.Parts)
 			if err != nil {
 				return err
 			}
@@ -2490,7 +2399,7 @@ func appendDOCXShapeStructuredBlocksWithDepth(sh *WordShape, revMode, loc string
 		}
 	}
 	for _, child := range sh.Children {
-		if err := appendDOCXShapeStructuredBlocksWithDepth(child, revMode, loc, maxDepth, out); err != nil {
+		if err := appendDOCXShapeStructuredBlocks(child, revMode, loc, out); err != nil {
 			return err
 		}
 	}
@@ -2500,13 +2409,13 @@ func appendDOCXShapeStructuredBlocksWithDepth(sh *WordShape, revMode, loc string
 // appendDOCXStructuredBlocks 递归遍历WordBlock序列提取标题、段落、列表、合并格对齐表格、数学公式、图表、SmartArt与图像Alt语义块
 // 入参: blocks Word块序列, revMode 修订显示模式, loc 位置标识, out 语义块输出切片指针
 func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]StructuredBlock) {
-	_ = appendDOCXStructuredBlocksWithDepth(blocks, revMode, loc, 0, out)
+	_ = appendDOCXStructuredBlocksErr(blocks, revMode, loc, out)
 }
 
-// appendDOCXStructuredBlocksWithDepth 按指定嵌套深度上限递归遍历WordBlock序列提取统一语义块并传播SmartArt内MCE错误
-// 入参: blocks Word块序列, revMode 修订显示模式, loc 位置标识, maxDepth XML最大嵌套深度, out 语义块输出切片指针
-// 返回: error SmartArt内MCE或深度超限错误
-func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string, maxDepth int, out *[]StructuredBlock) error {
+// appendDOCXStructuredBlocksErr 递归遍历WordBlock序列提取统一语义块并传播SmartArt内MCE错误
+// 入参: blocks Word块序列, revMode 修订显示模式, loc 位置标识, out 语义块输出切片指针
+// 返回: error SmartArt内MCE校验错误
+func appendDOCXStructuredBlocksErr(blocks []WordBlock, revMode, loc string, out *[]StructuredBlock) error {
 	for _, blk := range blocks {
 		switch resolveWordBlockKind(blk) {
 		case "paragraph":
@@ -2552,7 +2461,7 @@ func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string
 						}
 					}
 					if run.SmartArt != nil {
-						txt, err := extractSmartArtPartsPlainTextWithDepth(run.SmartArt.Parts, maxDepth)
+						txt, err := extractSmartArtPartsPlainText(run.SmartArt.Parts)
 						if err != nil {
 							return err
 						}
@@ -2564,7 +2473,7 @@ func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string
 						}
 					}
 					if run.Shape != nil {
-						if err := appendDOCXShapeStructuredBlocksWithDepth(run.Shape, revMode, loc, maxDepth, out); err != nil {
+						if err := appendDOCXShapeStructuredBlocks(run.Shape, revMode, loc, out); err != nil {
 							return err
 						}
 					}
@@ -2578,7 +2487,7 @@ func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string
 						for _, k := range run.VML.textBoxOrder {
 							if blks, ok := run.VML.textBoxes[k]; ok && !seenTB[k] {
 								seenTB[k] = true
-								if err := appendDOCXStructuredBlocksWithDepth(blks, revMode, loc, maxDepth, out); err != nil {
+								if err := appendDOCXStructuredBlocksErr(blks, revMode, loc, out); err != nil {
 									return err
 								}
 							}
@@ -2592,7 +2501,7 @@ func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string
 							}
 							sort.Strings(remKeys)
 							for _, k := range remKeys {
-								if err := appendDOCXStructuredBlocksWithDepth(run.VML.textBoxes[k], revMode, loc, maxDepth, out); err != nil {
+								if err := appendDOCXStructuredBlocksErr(run.VML.textBoxes[k], revMode, loc, out); err != nil {
 									return err
 								}
 							}
@@ -2775,13 +2684,13 @@ func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string
 			*out = append(*out, tb)
 		case "sdt":
 			if blk.SDT != nil {
-				if err := appendDOCXStructuredBlocksWithDepth(blk.SDT.Blocks, revMode, loc, maxDepth, out); err != nil {
+				if err := appendDOCXStructuredBlocksErr(blk.SDT.Blocks, revMode, loc, out); err != nil {
 					return err
 				}
 			}
 		case "altChunk":
 			if blk.AltChunk != nil {
-				if err := appendDOCXStructuredBlocksWithDepth(blk.AltChunk.Blocks, revMode, loc, maxDepth, out); err != nil {
+				if err := appendDOCXStructuredBlocksErr(blk.AltChunk.Blocks, revMode, loc, out); err != nil {
 					return err
 				}
 			}
@@ -2794,14 +2703,14 @@ func appendDOCXStructuredBlocksWithDepth(blocks []WordBlock, revMode, loc string
 // 入参: doc Word文档模型
 // 返回: []StructuredBlock 统一结构化语义块列表
 func extractDOCXStructuredBlocks(doc *WordDocument) []StructuredBlock {
-	blocks, _ := extractDOCXStructuredBlocksWithDepth(doc, 0)
+	blocks, _ := extractDOCXStructuredBlocksErr(doc)
 	return blocks
 }
 
-// extractDOCXStructuredBlocksWithDepth 按指定嵌套深度上限从WordDocument提取统一结构化语义块并传播SmartArt内MCE错误
-// 入参: doc Word文档模型, maxDepth XML最大嵌套深度上限（<0不限，0采用默认值）
-// 返回: []StructuredBlock 统一结构化语义块列表, error MCE校验或深度超限错误
-func extractDOCXStructuredBlocksWithDepth(doc *WordDocument, maxDepth int) ([]StructuredBlock, error) {
+// extractDOCXStructuredBlocksErr 从WordDocument提取统一结构化语义块并传播SmartArt内MCE错误
+// 入参: doc Word文档模型
+// 返回: []StructuredBlock 统一结构化语义块列表, error MCE校验错误
+func extractDOCXStructuredBlocksErr(doc *WordDocument) ([]StructuredBlock, error) {
 	if doc == nil {
 		return nil, nil
 	}
@@ -2830,7 +2739,7 @@ func extractDOCXStructuredBlocksWithDepth(doc *WordDocument, maxDepth int) ([]St
 		emitHF("header", secLoc+"/header", sec.Header)
 		emitHF("header", secLoc+"/firstHeader", sec.FirstHeader)
 		emitHF("header", secLoc+"/evenHeader", sec.EvenHeader)
-		if err := appendDOCXStructuredBlocksWithDepth(sec.Blocks, doc.RevisionMode, secLoc, maxDepth, &out); err != nil {
+		if err := appendDOCXStructuredBlocksErr(sec.Blocks, doc.RevisionMode, secLoc, &out); err != nil {
 			return nil, err
 		}
 		emitHF("footer", secLoc+"/footer", sec.Footer)
@@ -2920,11 +2829,11 @@ func extractXLSXStructuredBlocks(wb *Workbook) []StructuredBlock {
 					if cIdx < 0 {
 						continue
 					}
-					if firstFormula == "" && strings.TrimSpace(cell.Formula) != "" {
-						firstFormula = strings.TrimSpace(cell.Formula)
+					if firstFormula == "" && strings.TrimSpace(cell.formula()) != "" {
+						firstFormula = strings.TrimSpace(cell.formula())
 					}
-					if firstLink == "" && strings.TrimSpace(cell.LinkURI) != "" {
-						firstLink = strings.TrimSpace(cell.LinkURI)
+					if firstLink == "" && strings.TrimSpace(cell.linkURI()) != "" {
+						firstLink = strings.TrimSpace(cell.linkURI())
 					}
 					if cellText(cell) != "" {
 						rowHas = true
@@ -3271,10 +3180,10 @@ func sortSlideElementsVisualOrder(elems []*SlideElement) []*SlideElement {
 	return out
 }
 
-// appendPPTXSlideStructuredBlocksWithDepth 按指定嵌套深度上限递归遍历幻灯片元素提取统一语义块并传播SmartArt内MCE错误
-// 入参: elems 幻灯片元素列表, loc 幻灯片位置标识, page 1基幻灯片页码, slideHidden 所属幻灯片是否隐藏, maxDepth XML最大嵌套深度, out 语义块输出切片指针
-// 返回: error SmartArt内MCE或深度超限错误
-func appendPPTXSlideStructuredBlocksWithDepth(elems []*SlideElement, loc string, page int, slideHidden bool, maxDepth int, out *[]StructuredBlock) error {
+// appendPPTXSlideStructuredBlocks 递归遍历幻灯片元素提取统一语义块并传播SmartArt内MCE错误
+// 入参: elems 幻灯片元素列表, loc 幻灯片位置标识, page 1基幻灯片页码, slideHidden 所属幻灯片是否隐藏, out 语义块输出切片指针
+// 返回: error SmartArt内MCE校验错误
+func appendPPTXSlideStructuredBlocks(elems []*SlideElement, loc string, page int, slideHidden bool, out *[]StructuredBlock) error {
 	ordered := sortSlideElementsVisualOrder(elems)
 	for _, el := range ordered {
 		if el == nil || el.Hidden {
@@ -3285,7 +3194,7 @@ func appendPPTXSlideStructuredBlocksWithDepth(elems []*SlideElement, loc string,
 			for i := range el.Children {
 				childPtrs[i] = &el.Children[i]
 			}
-			if err := appendPPTXSlideStructuredBlocksWithDepth(childPtrs, loc, page, slideHidden, maxDepth, out); err != nil {
+			if err := appendPPTXSlideStructuredBlocks(childPtrs, loc, page, slideHidden, out); err != nil {
 				return err
 			}
 		}
@@ -3306,7 +3215,7 @@ func appendPPTXSlideStructuredBlocksWithDepth(elems []*SlideElement, loc string,
 			}
 		}
 		if el.SmartArt != nil {
-			txt, err := extractSmartArtPartsPlainTextWithDepth(el.SmartArt, maxDepth)
+			txt, err := extractSmartArtPartsPlainText(el.SmartArt)
 			if err != nil {
 				return err
 			}
@@ -3519,14 +3428,14 @@ func appendPPTXCommentsStructuredBlocks(comments []SlideComment, loc string, pag
 // 入参: pres PowerPoint演示文稿模型
 // 返回: []StructuredBlock 统一结构化语义块列表
 func extractPPTXStructuredBlocks(pres *Presentation) []StructuredBlock {
-	blocks, _ := extractPPTXStructuredBlocksWithDepth(pres, 0)
+	blocks, _ := extractPPTXStructuredBlocksErr(pres)
 	return blocks
 }
 
-// extractPPTXStructuredBlocksWithDepth 按指定嵌套深度上限从Presentation提取全部幻灯片语义块并传播SmartArt内MCE错误
-// 入参: pres PowerPoint演示文稿模型, maxDepth XML最大嵌套深度上限（<0不限，0采用默认值）
-// 返回: []StructuredBlock 统一结构化语义块列表, error MCE校验或深度超限错误
-func extractPPTXStructuredBlocksWithDepth(pres *Presentation, maxDepth int) ([]StructuredBlock, error) {
+// extractPPTXStructuredBlocksErr 从Presentation提取全部幻灯片语义块并传播SmartArt内MCE错误
+// 入参: pres PowerPoint演示文稿模型
+// 返回: []StructuredBlock 统一结构化语义块列表, error MCE校验错误
+func extractPPTXStructuredBlocksErr(pres *Presentation) ([]StructuredBlock, error) {
 	if pres == nil {
 		return nil, nil
 	}
@@ -3537,7 +3446,7 @@ func extractPPTXStructuredBlocksWithDepth(pres *Presentation, maxDepth int) ([]S
 		}
 		pageNum := si + 1
 		loc := fmt.Sprintf("slide:%d", pageNum)
-		if err := appendPPTXSlideStructuredBlocksWithDepth(slide.Elements, loc, pageNum, slide.Hidden, maxDepth, &out); err != nil {
+		if err := appendPPTXSlideStructuredBlocks(slide.Elements, loc, pageNum, slide.Hidden, &out); err != nil {
 			return nil, err
 		}
 		notesTxt := strings.TrimSpace(slide.Notes)
@@ -3973,7 +3882,7 @@ func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions
 	var matches []SearchMatch
 	nextIdx := 0
 	pageSpan := endPage - startPage
-	workers := min(runtime.GOMAXPROCS(0), pageSpan, 8)
+	workers := min(runtime.GOMAXPROCS(0), pageSpan)
 	if pageSpan >= 4 && workers >= 2 {
 		type pageSearchResult struct {
 			matches []SearchMatch
@@ -4063,17 +3972,13 @@ func (r *Reader) StructuredBlocks(ctx context.Context) ([]StructuredBlock, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	maxDepth := 0
-	if r.pkg != nil {
-		maxDepth = r.pkg.maxDepth
-	}
 	switch r.format {
 	case FormatDOCX:
 		doc, err := r.wordLocked(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return extractDOCXStructuredBlocksWithDepth(doc, maxDepth)
+		return extractDOCXStructuredBlocksErr(doc)
 	case FormatXLSX:
 		wb, err := r.workbookLocked(ctx)
 		if err != nil {
@@ -4085,7 +3990,7 @@ func (r *Reader) StructuredBlocks(ctx context.Context) ([]StructuredBlock, error
 		if err != nil {
 			return nil, err
 		}
-		return extractPPTXStructuredBlocksWithDepth(pres, maxDepth)
+		return extractPPTXStructuredBlocksErr(pres)
 	default:
 		return nil, ErrUnsupportedFormat
 	}

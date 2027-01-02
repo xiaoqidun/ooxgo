@@ -495,22 +495,25 @@ func pptxThemeFillFromScenePaint(paint ScenePaint) ThemeFillStyle {
 		c := paint.Color
 		return ThemeFillStyle{Kind: "solid", Color: &c}
 	case ScenePaintLinear:
-		stops := make([]ThemeGradientStop, 0, len(paint.Stops))
-		for _, st := range paint.Stops {
+		pStops := paint.stops()
+		stops := make([]ThemeGradientStop, 0, len(pStops))
+		for _, st := range pStops {
 			stops = append(stops, ThemeGradientStop{
 				Offset:   st.Offset,
 				Color:    st.Color,
 				HasColor: true,
 			})
 		}
-		ang := math.Atan2(paint.End.Y-paint.Start.Y, paint.End.X-paint.Start.X) * 180.0 / math.Pi
+		pStart, pEnd := paint.start(), paint.end()
+		ang := math.Atan2(pEnd.Y-pStart.Y, pEnd.X-pStart.X) * 180.0 / math.Pi
 		if ang < 0 {
 			ang += 360.0
 		}
 		return ThemeFillStyle{Kind: "gradient", GradientAngle: ang, GradientStops: stops}
 	case ScenePaintRadial, ScenePaintPathGradient:
-		stops := make([]ThemeGradientStop, 0, len(paint.Stops))
-		for _, st := range paint.Stops {
+		pStops := paint.stops()
+		stops := make([]ThemeGradientStop, 0, len(pStops))
+		for _, st := range pStops {
 			stops = append(stops, ThemeGradientStop{
 				Offset:   st.Offset,
 				Color:    st.Color,
@@ -793,24 +796,27 @@ func pptxScenePaintEqual(a, b *ScenePaint) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Kind != b.Kind || a.Color != b.Color || a.BackgroundColor != b.BackgroundColor || a.Pattern != b.Pattern || a.PathType != b.PathType || a.GradientFlip != b.GradientFlip || a.Tile != b.Tile || a.Spread != b.Spread {
+	if a.Kind != b.Kind || a.Color != b.Color || a.backgroundColor() != b.backgroundColor() || a.pattern() != b.pattern() || a.pathType() != b.pathType() || a.gradientFlip() != b.gradientFlip() || a.tile() != b.tile() || a.spread() != b.spread() {
 		return false
 	}
-	if pptxFloatDiff(a.Start.X, b.Start.X, 1e-4) || pptxFloatDiff(a.Start.Y, b.Start.Y, 1e-4) ||
-		pptxFloatDiff(a.End.X, b.End.X, 1e-4) || pptxFloatDiff(a.End.Y, b.End.Y, 1e-4) ||
-		pptxFloatDiff(a.StartRadius, b.StartRadius, 1e-4) || pptxFloatDiff(a.Radius, b.Radius, 1e-4) ||
-		pptxFloatDiff(a.StartAngle, b.StartAngle, 1e-4) || pptxFloatDiff(a.EndAngle, b.EndAngle, 1e-4) {
+	aStart, bStart := a.start(), b.start()
+	aEnd, bEnd := a.end(), b.end()
+	if pptxFloatDiff(aStart.X, bStart.X, 1e-4) || pptxFloatDiff(aStart.Y, bStart.Y, 1e-4) ||
+		pptxFloatDiff(aEnd.X, bEnd.X, 1e-4) || pptxFloatDiff(aEnd.Y, bEnd.Y, 1e-4) ||
+		pptxFloatDiff(a.startRadius(), b.startRadius(), 1e-4) || pptxFloatDiff(a.radius(), b.radius(), 1e-4) ||
+		pptxFloatDiff(a.startAngle(), b.startAngle(), 1e-4) || pptxFloatDiff(a.endAngle(), b.endAngle(), 1e-4) {
 		return false
 	}
-	if len(a.Stops) != len(b.Stops) {
+	aStops, bStops := a.stops(), b.stops()
+	if len(aStops) != len(bStops) {
 		return false
 	}
-	for i := range a.Stops {
-		if pptxFloatDiff(a.Stops[i].Offset, b.Stops[i].Offset, 1e-4) || a.Stops[i].Color != b.Stops[i].Color {
+	for i := range aStops {
+		if pptxFloatDiff(aStops[i].Offset, bStops[i].Offset, 1e-4) || aStops[i].Color != bStops[i].Color {
 			return false
 		}
 	}
-	return bytes.Equal(a.ImageData, b.ImageData)
+	return bytes.Equal(a.imageData(), b.imageData())
 }
 
 // pptxSceneStrokeEqual 比对两个描边样式（含线宽、画刷、线型虚线）是否等价
@@ -823,11 +829,12 @@ func pptxSceneStrokeEqual(a, b *SceneStroke) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if pptxFloatDiff(a.Width, b.Width, 0.1) || !pptxScenePaintEqual(&a.Paint, &b.Paint) || len(a.Dash) != len(b.Dash) {
+	ad, bd := a.dash(), b.dash()
+	if pptxFloatDiff(a.Width, b.Width, 0.1) || !pptxScenePaintEqual(&a.Paint, &b.Paint) || len(ad) != len(bd) {
 		return false
 	}
-	for i := range a.Dash {
-		if pptxFloatDiff(a.Dash[i], b.Dash[i], 1e-3) {
+	for i := range ad {
+		if pptxFloatDiff(ad[i], bd[i], 1e-3) {
 			return false
 		}
 	}
@@ -1447,9 +1454,9 @@ func pptxElementWorldBounds(el *SlideElement, parentMat gfxgo.Matrix, grpScale p
 }
 
 // pptxPruneElementNode 递归清理单个元素及其组合子树中的隐藏对象与幻灯片外对象并累计统计
-// 入参: el 待检测元素指针, rmOffSlide 是否移除幻灯片外对象, rmHidden 是否移除隐藏对象, slideW 幻灯片宽度pt, slideH 幻灯片高度pt, parentMat 父级累计矩阵, grpScale 父组合缩放映射, rep 清理统计报告指针, depth 当前递归深度
+// 入参: el 待检测元素指针, rmOffSlide 是否移除幻灯片外对象, rmHidden 是否移除隐藏对象, slideW 幻灯片宽度pt, slideH 幻灯片高度pt, parentMat 父级累计矩阵, grpScale 父组合缩放映射, rep 清理统计报告指针
 // 返回: bool 该元素是否应保留
-func pptxPruneElementNode(el *SlideElement, rmOffSlide, rmHidden bool, slideW, slideH float64, parentMat gfxgo.Matrix, grpScale pptxGroupScaleMap, rep *PresentationSanitizeReport, depth int) bool {
+func pptxPruneElementNode(el *SlideElement, rmOffSlide, rmHidden bool, slideW, slideH float64, parentMat gfxgo.Matrix, grpScale pptxGroupScaleMap, rep *PresentationSanitizeReport) bool {
 	if el == nil {
 		return false
 	}
@@ -1462,7 +1469,7 @@ func pptxPruneElementNode(el *SlideElement, rmOffSlide, rmHidden bool, slideW, s
 		rep.OffSlideObjectsRemoved++
 		return false
 	}
-	if len(el.Children) > 0 && depth < pptxMaxGroupDepth {
+	if len(el.Children) > 0 {
 		nextMat := parentMat
 		nextScale := grpScale
 		if el.Kind == "group" {
@@ -1502,7 +1509,7 @@ func pptxPruneElementNode(el *SlideElement, rmOffSlide, rmHidden bool, slideW, s
 		}
 		kept := el.Children[:0]
 		for i := range el.Children {
-			if pptxPruneElementNode(&el.Children[i], rmOffSlide, rmHidden, slideW, slideH, nextMat, nextScale, rep, depth+1) {
+			if pptxPruneElementNode(&el.Children[i], rmOffSlide, rmHidden, slideW, slideH, nextMat, nextScale, rep) {
 				kept = append(kept, el.Children[i])
 			}
 		}
@@ -1725,7 +1732,7 @@ func pptxStripElementExternalLinks(el *SlideElement) int {
 // LayoutOutlinePages 按PowerPoint“打印→大纲”格式生成分页大纲视图PageScene切片（含逐页编号、幻灯片标题与多级缩进正文自动分页）
 // 页面尺寸优先采用演示文稿竖版备注页尺寸(NotesWidth×NotesHeight)，未设置或为横版(NotesWidth>NotesHeight)时回退默认竖版备注页尺寸(540×720pt)
 // 字体优先采用演示文稿主题主副字体(Theme.Fonts.Major/Minor)，未配置时回退Calibri
-// 入参: ctx 取消上下文，nil采用Background, opts 可选阅读器与字体配置项（支持WithSkipHiddenSlides/WithMaxPages/WithFonts/WithFontCache/WithSceneOutlineMode）
+// 入参: ctx 取消上下文，nil采用Background, opts 可选阅读器与字体配置项（支持WithSkipHiddenSlides/WithFonts/WithFontCache/WithSceneOutlineMode）
 // 返回: []*PageScene 大纲打印视图页面场景列表, error 参数、取消或排版错误
 func (p *Presentation) LayoutOutlinePages(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
 	if p == nil {
@@ -1791,9 +1798,6 @@ func (p *Presentation) LayoutOutlinePages(ctx context.Context, opts ...ReaderOpt
 	var curScene *PageScene
 	curY := pptxOutlineMarginY
 	newOutlinePage := func() bool {
-		if cfg.maxPages > 0 && len(pages) >= cfg.maxPages {
-			return false
-		}
 		sc := &PageScene{
 			Index:      len(pages),
 			Width:      pageW,
@@ -2695,7 +2699,7 @@ func (p *Presentation) InspectAndSanitize(opts PresentationSanitizeOptions) Pres
 		if (rmOffSlide || rmHiddenObjs) && len(sl.Elements) > 0 {
 			kept := make([]*SlideElement, 0, len(sl.Elements))
 			for _, el := range sl.Elements {
-				if pptxPruneElementNode(el, rmOffSlide, rmHiddenObjs, slideW, slideH, gfxgo.Identity(), pptxGroupScaleMap{}, &rep, 0) {
+				if pptxPruneElementNode(el, rmOffSlide, rmHiddenObjs, slideW, slideH, gfxgo.Identity(), pptxGroupScaleMap{}, &rep) {
 					kept = append(kept, el)
 				}
 			}

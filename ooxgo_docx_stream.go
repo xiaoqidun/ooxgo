@@ -32,12 +32,10 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// DOCX流式读写固定缓冲与模板解析上限常量
+// DOCX流式读写缓冲常量
 const (
 	docxStreamBufSize            = 32 * 1024
 	docxStreamBodySpillThreshold = 2 << 20
-	docxStreamMaxTagBytes        = xmlStreamMaxTokenBufSize
-	docxStreamMaxSectPrBytes     = xmlStreamMaxTokenBufSize
 )
 
 // docxStreamExternalBookmarkSentinel 标识由流式BeginBookmark外部托管的跨段落书签，防止writeParagraph在段尾提前闭合
@@ -69,7 +67,7 @@ type docxStreamTOCPlaceholder struct {
 	availW   float64
 }
 
-// docxStreamBodyWriter 在正文写入低于阈值时使用内存缓冲，超过阈值后自动溢出至磁盘临时文件并在建盘失败时降级至有界内存
+// docxStreamBodyWriter 在正文写入低于阈值时使用内存缓冲，超过阈值后自动溢出至磁盘临时文件并在建盘失败时降级至内存缓冲
 type docxStreamBodyWriter struct {
 	w              *WordStreamWriter
 	spillThreshold int64
@@ -83,7 +81,7 @@ type WordStreamWriter struct {
 	sink                     *ooxmlStreamSink
 	osw                      *opcStreamWriter
 	bodyFile                 *os.File
-	bodyMem                  *limitedMemBuffer
+	bodyMem                  *warnMemBuffer
 	bodySpill                *docxStreamBodyWriter
 	bodyBuf                  *bufio.Writer
 	st                       *docxWriterState
@@ -278,17 +276,9 @@ type WordBlockReader struct {
 
 // docxStreamCaptureClosedElementBuf 从流式XML扫描器单遍捕获完整元素至复用缓冲并同步严格校验标签配对闭合
 // 入参: sc 流式XML扫描器, dst 目标复用缓冲
-// 返回: []byte 捕获的完整元素XML切片（与dst共享底层字节）, error 读取、超限、标签错位或截断EOF错误
+// 返回: []byte 捕获的完整元素XML切片（与dst共享底层字节）, error 读取、标签错位或截断EOF错误
 func docxStreamCaptureClosedElementBuf(sc *xmlStreamScanner, dst *bytes.Buffer) ([]byte, error) {
 	if sc.kind != xmlStart && sc.kind != xmlSelfClose {
-		return nil, sc.readErr
-	}
-	limit := sc.captureLimit()
-	if limit > 0 && sc.pos-sc.tokStart > limit {
-		if sc.readErr == nil {
-			sc.readErr = errXMLStreamElemTooLarge
-		}
-		sc.eof = true
 		return nil, sc.readErr
 	}
 	dst.Reset()
@@ -310,19 +300,6 @@ func docxStreamCaptureClosedElementBuf(sc *xmlStreamScanner, dst *bytes.Buffer) 
 	sc.capture = dst
 	sc.capPos = sc.pos
 	for len(stack) > 0 && sc.next() {
-		pending := sc.pos - sc.capPos
-		if pending < 0 {
-			pending = 0
-		}
-		if sc.capture == nil || (limit > 0 && dst.Len() > limit-pending) {
-			if sc.readErr == nil {
-				sc.readErr = errXMLStreamElemTooLarge
-			}
-			sc.eof = true
-			sc.capture = nil
-			sc.capPos = 0
-			return nil, sc.readErr
-		}
 		switch sc.kind {
 		case xmlStart:
 			off := len(nameArena)
@@ -339,30 +316,11 @@ func docxStreamCaptureClosedElementBuf(sc *xmlStreamScanner, dst *bytes.Buffer) 
 			nameArena = nameArena[:top[0]]
 		}
 	}
-	if sc.capture == nil {
-		if sc.readErr == nil {
-			sc.readErr = errXMLStreamElemTooLarge
-		}
-		return nil, sc.readErr
-	}
 	if sc.pos > sc.capPos {
-		tailLen := sc.pos - sc.capPos
-		if limit > 0 && dst.Len() > limit-tailLen {
-			if sc.readErr == nil {
-				sc.readErr = errXMLStreamElemTooLarge
-			}
-			sc.eof = true
-			sc.capture = nil
-			sc.capPos = 0
-			return nil, sc.readErr
-		}
 		dst.Write(sc.buf[sc.capPos:sc.pos])
 	}
 	sc.capture = nil
 	sc.capPos = 0
-	if errors.Is(sc.readErr, errXMLStreamElemTooLarge) || errors.Is(sc.readErr, errXMLStreamTokenTooLarge) {
-		return nil, sc.readErr
-	}
 	if sc.readErr != nil {
 		return nil, sc.readErr
 	}
@@ -391,19 +349,7 @@ func docxOpenStreamFastMCE(pkg *opcPackage, mainPart string) (io.ReadCloser, err
 	if err != nil {
 		return nil, err
 	}
-	var allOpts []mceOption
-	if pkg.maxDepth != 0 || pkg.rawMaxPartBytes != 0 || pkg.maxStreamBytes != 0 {
-		allOpts = make([]mceOption, 0, 2)
-		if pkg.maxDepth != 0 {
-			allOpts = append(allOpts, mceWithMaxDepth(pkg.maxDepth))
-		}
-		if effBufLim := resolveStreamXMLBufferLimit(pkg.rawMaxPartBytes, pkg.maxStreamBytes); effBufLim < 0 {
-			allOpts = append(allOpts, mceWithMaxTokenBuf(-1))
-		} else if effBufLim > 0 {
-			allOpts = append(allOpts, mceWithMaxTokenBuf(effBufLim))
-		}
-	}
-	return newMCEBypassReadCloser(rc, allOpts...), nil
+	return newMCEBypassReadCloser(rc), nil
 }
 
 // docxStreamSkipClosedElement 跳过流式XML扫描器当前元素子树并严格校验嵌套标签配对与完整闭合
@@ -437,14 +383,9 @@ func docxStreamSkipClosedElement(sc *xmlStreamScanner) error {
 
 // docxOpenStreamBodyBuffer 按写出配置构造流式正文内存暂存缓冲，超阈值后由docxStreamBodyWriter自动溢盘
 // 入参: cfg 写出内部配置
-// 返回: *limitedMemBuffer 有界内存缓冲
-func docxOpenStreamBodyBuffer(cfg writeConfig) *limitedMemBuffer {
-	maxMem := int64(0)
-	if cfg.maxMemoryBytes > 0 {
-		maxMem = cfg.maxMemoryBytes
-	}
-	mem := &limitedMemBuffer{
-		limit:     maxMem,
+// 返回: *warnMemBuffer 内存暂存缓冲
+func docxOpenStreamBodyBuffer(cfg writeConfig) *warnMemBuffer {
+	mem := &warnMemBuffer{
 		warning:   cfg.warning,
 		nextWarn:  streamMemWarnLimit,
 		warnLabel: "docx stream body buffer",
@@ -462,11 +403,7 @@ func docxStreamBodySpillLimit(cfg writeConfig) int64 {
 	if cfg.disableTempFiles {
 		return 0
 	}
-	limit := int64(docxStreamBodySpillThreshold)
-	if cfg.maxMemoryBytes > 0 && cfg.maxMemoryBytes < limit {
-		limit = cfg.maxMemoryBytes
-	}
-	return limit
+	return int64(docxStreamBodySpillThreshold)
 }
 
 // docxStreamIsFinite 判断浮点数是否为有限值（非NaN且非±Inf）
@@ -840,18 +777,7 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 	if err != nil {
 		return cleanupFail(fmt.Errorf("open template main part %q: %w", mainPart, err))
 	}
-	sectPrLim, tagLim := int64(0), int64(0)
-	if cfg.maxMemoryBytes < 0 {
-		sectPrLim, tagLim = -1, -1
-	} else {
-		if cfg.maxMemoryBytes > docxStreamMaxSectPrBytes {
-			sectPrLim = cfg.maxMemoryBytes
-		}
-		if cfg.maxMemoryBytes > docxStreamMaxTagBytes {
-			tagLim = cfg.maxMemoryBytes
-		}
-	}
-	trailingSectPr, tplDocTag, tplBodyTag, tplIDs, err := docxStreamCopyTemplateBodyWithLimits(rc, bw, sectPrLim, tagLim)
+	trailingSectPr, tplDocTag, tplBodyTag, tplIDs, err := docxStreamCopyTemplateBody(rc, bw)
 	_ = rc.Close()
 	if err != nil {
 		return cleanupFail(err)
@@ -1447,26 +1373,7 @@ func docxStreamTagRawName(tag []byte) string {
 // 入参: src 模板document.xml可读流, dst 目标缓冲写出器
 // 返回: []byte 剥离出的模板末尾<w:sectPr>原始XML字节, string 根document标签限定名, string 正文body标签限定名, docxStreamTemplateIDs 扫描到的模板最大ID, error 流读取或写入错误
 func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, string, string, docxStreamTemplateIDs, error) {
-	return docxStreamCopyTemplateBodyWithLimits(src, dst, 0, 0)
-}
-
-// docxStreamCopyTemplateBodyWithLimits 按可配置sectPr与标签字节上限流式拷贝模板document.xml（0采用默认上限，负值放开）
-// 入参: src 模板document.xml可读流, dst 目标缓冲写出器, maxSectPrBytes sectPr缓存上限, maxTagBytes 单标签缓存上限
-// 返回: []byte 剥离出的模板末尾<w:sectPr>原始XML字节, string 根document标签限定名, string 正文body标签限定名, docxStreamTemplateIDs 扫描到的模板最大ID, error 流读取或写入错误
-func docxStreamCopyTemplateBodyWithLimits(src io.Reader, dst *bufio.Writer, maxSectPrBytes, maxTagBytes int64) ([]byte, string, string, docxStreamTemplateIDs, error) {
 	var tplIDs docxStreamTemplateIDs
-	sectPrLimit := int64(docxStreamMaxSectPrBytes)
-	if maxSectPrBytes < 0 {
-		sectPrLimit = 0
-	} else if maxSectPrBytes > 0 {
-		sectPrLimit = maxSectPrBytes
-	}
-	tagLimit := int64(docxStreamMaxTagBytes)
-	if maxTagBytes < 0 {
-		tagLimit = 0
-	} else if maxTagBytes > 0 {
-		tagLimit = maxTagBytes
-	}
 	br := bufio.NewReaderSize(src, docxStreamBufSize)
 	if bom, err := br.Peek(3); err == nil && len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
 		_, _ = br.Discard(3)
@@ -1482,9 +1389,6 @@ func docxStreamCopyTemplateBodyWithLimits(src io.Reader, dst *bufio.Writer, maxS
 	appendSectPr := func(p []byte) error {
 		if len(p) == 0 {
 			return nil
-		}
-		if sectPrLimit > 0 && int64(pendingSectPr.Len())+int64(len(p)) > sectPrLimit {
-			return fmt.Errorf("%w: template sectPr exceeds size limit", ErrLimitExceeded)
 		}
 		pendingSectPr.Write(p)
 		return nil
@@ -1509,13 +1413,6 @@ func docxStreamCopyTemplateBodyWithLimits(src io.Reader, dst *bufio.Writer, maxS
 		return nil
 	}
 	var tagBuf bytes.Buffer
-	appendTagByte := func(b byte) error {
-		if tagLimit > 0 && int64(tagBuf.Len()) >= tagLimit {
-			return fmt.Errorf("%w: template xml tag exceeds size limit", ErrLimitExceeded)
-		}
-		tagBuf.WriteByte(b)
-		return nil
-	}
 	readTagByte := func() (byte, error) {
 		cb, cerr := br.ReadByte()
 		if cerr != nil {
@@ -1524,9 +1421,7 @@ func docxStreamCopyTemplateBodyWithLimits(src io.Reader, dst *bufio.Writer, maxS
 			}
 			return 0, cerr
 		}
-		if lerr := appendTagByte(cb); lerr != nil {
-			return 0, lerr
-		}
+		tagBuf.WriteByte(cb)
 		return cb, nil
 	}
 	for {
@@ -2425,10 +2320,6 @@ func docxStreamInferRowColWidths(row WordTableRow, secAvailW float64) []float64 
 	if numCols <= 0 {
 		numCols = 1
 	}
-	colLimit := max(len(row.Cells)*2, docxMaxTableGridCols)
-	if numCols > colLimit {
-		numCols = colLimit
-	}
 	colWidths := make([]float64, numCols)
 	fixedSum := 0.0
 	fixedCount := 0
@@ -2766,14 +2657,10 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 		}
 		b.WriteString(`</w:trPr>`)
 	}
-	colCap := max(len(colWidths), docxMaxTableGridCols)
-	if s != nil && s.srcPkg != nil && s.srcPkg.maxDepth < 0 {
-		colCap = 0
-	}
-	col := docxClampGridCount(row.GridBefore, len(colWidths))
+	col := max(row.GridBefore, 0)
 	var openCellSDTs []*WordSDT
 	for _, cell := range row.Cells {
-		span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
+		span := max(cell.ColSpan, 1)
 		cw := cell.Width
 		if cw <= 0 {
 			for k := 0; k < span && col+k < len(colWidths); k++ {
@@ -2938,13 +2825,7 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 			}
 		}
 		b.WriteString(`</w:tc>`)
-		if col < colCap {
-			if span > colCap-col {
-				col = colCap
-			} else {
-				col += span
-			}
-		}
+		col += span
 	}
 	syncOpenSDTs(&openCellSDTs, nil)
 	b.WriteString(`</w:tr>`)
@@ -3278,18 +3159,10 @@ func docxStreamPatchBodyBackground(head []byte, replaceBG bool, newBG []byte) ([
 // 入参: dst 用字集合指针, r 待扫描XML输入流
 // 返回: error 底层读取或XML扫描错误
 func docxStreamCollectXMLRunesReader(dst *map[rune]bool, r io.Reader) error {
-	return docxStreamCollectXMLRunesReaderWithPkg(dst, r, nil)
-}
-
-// docxStreamCollectXMLRunesReaderWithPkg 携带可选源OPC包限额流式扫描XML输入流中的文本节点并登记用字集合
-// 入参: dst 用字集合指针, r 待扫描XML输入流, pkg 可选源OPC包（用于同步扫描上限）
-// 返回: error 底层读取或XML扫描错误
-func docxStreamCollectXMLRunesReaderWithPkg(dst *map[rune]bool, r io.Reader, pkg *opcPackage) error {
 	if dst == nil || r == nil {
 		return nil
 	}
 	sc := newXMLStreamScanner(r)
-	sc.applyOPCPackageLimits(pkg)
 	for sc.next() {
 		if sc.event() == xmlStart && sc.isLocal("t") {
 			txt, err := sc.readElementText()
@@ -4566,12 +4439,11 @@ func docxStreamParseBackgroundXML(p *docxParser, part string, raw []byte) {
 							}
 							rad := ang * math.Pi / 180.0
 							dx, dy := math.Sin(rad), math.Cos(rad)
-							paint := ScenePaint{
-								Kind:  ScenePaintLinear,
-								Start: gfxgo.Pt(0.5-dx*0.5, 0.5-dy*0.5),
-								End:   gfxgo.Pt(0.5+dx*0.5, 0.5+dy*0.5),
-								Stops: []SceneGradientStop{{Offset: 0, Color: c1}, {Offset: 1, Color: c2}},
-							}
+							paint := LinearScenePaint(
+								gfxgo.Pt(0.5-dx*0.5, 0.5-dy*0.5),
+								gfxgo.Pt(0.5+dx*0.5, 0.5+dy*0.5),
+								[]SceneGradientStop{{Offset: 0, Color: c1}, {Offset: 1, Color: c2}},
+							)
 							p.pageBgFill = &paint
 						} else if ft == "frame" || ft == "tile" || ft == "pattern" {
 							rid := sc.attrValue("id")
@@ -4581,12 +4453,8 @@ func docxStreamParseBackgroundXML(p *docxParser, part string, raw []byte) {
 							if rid != "" && p.pkg != nil {
 								if target, ok := p.pkg.resolveRel(part, rid); ok {
 									if imgRaw, err := p.pkg.readPart(target); err == nil && len(imgRaw) > 0 {
-										paint := ScenePaint{
-											Kind:        ScenePaintImage,
-											ImageData:   imgRaw,
-											ImageFormat: baseimg.Detect(imgRaw),
-											Tile:        ft == "tile" || ft == "pattern",
-										}
+										paint := ImageScenePaint(imgRaw, baseimg.Detect(imgRaw), gfxgo.Rect{})
+										paint.Extra.Tile = ft == "tile" || ft == "pattern"
 										p.pageBgFill = &paint
 									}
 								}
@@ -4871,9 +4739,9 @@ func (d *docxStreamBodyWriter) spillToDisk() error {
 	return nil
 }
 
-// Write 写入正文XML片段并在超过内存溢盘阈值时自动切换至磁盘临时文件，建盘失败时无缝降级至有界内存缓冲
+// Write 写入正文XML片段并在超过内存溢盘阈值时自动切换至磁盘临时文件，建盘失败时无缝降级至内存缓冲
 // 入参: p 待写入字节切片
-// 返回: int 实际写入字节数, error 写入或内存超限错误
+// 返回: int 实际写入字节数, error 写入错误
 func (d *docxStreamBodyWriter) Write(p []byte) (int, error) {
 	if d == nil || d.w == nil {
 		return 0, os.ErrClosed
@@ -7260,7 +7128,7 @@ func (w *WordStreamWriter) copyTemplateBodyDependencies(docPart string, mergedRe
 		}
 		if w.srcPkg.fastZip != nil {
 			if fidx, fok := w.srcPkg.fastZip.lookup(norm); fok {
-				if err := w.osw.copyFastEntryBounded(w.srcPkg.fastZip, fidx, part, ct, w.srcPkg); err != nil {
+				if err := w.osw.copyFastEntry(w.srcPkg.fastZip, fidx, part, ct); err != nil {
 					return err
 				}
 			} else {
@@ -7273,7 +7141,7 @@ func (w *WordStreamWriter) copyTemplateBodyDependencies(docPart string, mergedRe
 				}
 			}
 		} else if zf, ok := w.srcPkg.files[norm]; ok && zf != nil {
-			if err := w.osw.copyZipFileBounded(zf, part, ct, w.srcPkg); err != nil {
+			if err := w.osw.copyZipFileFromPkg(zf, part, ct, w.srcPkg); err != nil {
 				return err
 			}
 		} else {
@@ -7528,31 +7396,17 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	var transformedBodyBytes []byte
 	transformedHFMap := make(map[string][]byte)
 	if hasTplTransform {
-		maxRead := int64(0)
-		if w.cfg.maxMemoryBytes > 0 {
-			maxRead = w.cfg.maxMemoryBytes
-		}
 		var rawBody []byte
 		if w.bodyFile != nil {
 			if _, err := w.bodyFile.Seek(0, io.SeekStart); err != nil {
 				return abortClose(err)
 			}
 			var rerr error
-			if maxRead > 0 {
-				rawBody, rerr = io.ReadAll(io.LimitReader(w.bodyFile, maxRead+1))
-				if rerr == nil && int64(len(rawBody)) > maxRead {
-					return abortClose(fmt.Errorf("%w: template transform body exceeds memory limit %d", ErrLimitExceeded, maxRead))
-				}
-			} else {
-				rawBody, rerr = io.ReadAll(w.bodyFile)
-			}
+			rawBody, rerr = io.ReadAll(w.bodyFile)
 			if rerr != nil {
 				return abortClose(rerr)
 			}
 		} else if w.bodyMem != nil {
-			if maxRead > 0 && int64(w.bodyMem.buf.Len()) > maxRead {
-				return abortClose(fmt.Errorf("%w: template transform body exceeds memory limit %d", ErrLimitExceeded, maxRead))
-			}
 			rawBody = bytes.Clone(w.bodyMem.buf.Bytes())
 		}
 		transformedBodyBytes = docxStreamTransformXML(rawBody, w.tplReplacements, w.tplSDTValues, w.tplMailMerge, &w.boundSDTs)
@@ -7644,7 +7498,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 					if _, err := w.bodyFile.Seek(0, io.SeekStart); err != nil {
 						return abortClose(err)
 					}
-					if err := docxStreamCollectXMLRunesReaderWithPkg(&w.usedRunes, w.bodyFile, w.srcPkg); err != nil {
+					if err := docxStreamCollectXMLRunesReader(&w.usedRunes, w.bodyFile); err != nil {
 						return abortClose(err)
 					}
 					if _, err := w.bodyFile.Seek(0, io.SeekStart); err != nil {
@@ -8458,7 +8312,6 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 		return nil, fmt.Errorf("open word main part %q: %w", mainPart, err)
 	}
 	sc := newXMLStreamScanner(rc)
-	sc.applyOPCPackageLimits(r.pkg)
 	defSec := docxDefaultSection()
 	br := &WordBlockReader{
 		rc:       rc,
@@ -8535,12 +8388,7 @@ func (r *WordBlockReader) HasTableRows() bool {
 // 入参: raw 待扫描的子元素XML字节
 // 返回: *xmlScanner 继承根命名空间作用域的池化XML扫描器
 func (r *WordBlockReader) newSubScanner(raw []byte) *xmlScanner {
-	var sub *xmlScanner
-	if r != nil && r.parser != nil && r.parser.pkg != nil && r.parser.pkg.maxDepth != 0 {
-		sub = acquireXMLScannerWithDepth(raw, r.parser.pkg.maxDepth)
-	} else {
-		sub = acquireXMLScanner(raw)
-	}
+	sub := acquireXMLScanner(raw)
 	if r != nil && r.sc != nil && len(r.sc.nsStack) > 0 {
 		srcNS := r.sc.nsStack
 		n := len(srcNS)

@@ -45,7 +45,6 @@ const (
 	vmlDefaultInsetVertPt = 3.6
 	vmlDefaultStrokePt    = 0.75
 	vmlFixedPointDivisor  = 65536.0
-	vmlMaxNestDepth       = 128
 )
 
 // vmlBuiltinShapeTypes 定义Office高频内置VML shapetype模板预设表（覆盖130+常用MSOSPT编号）
@@ -1205,7 +1204,6 @@ type vmlRenderContext struct {
 	fonts                *fontCatalog
 	pageW                float64
 	pageH                float64
-	maxDepth             int
 }
 
 // vmlFloatHint 描述VML图形的定位、层级、绕排与水印语义提示供上层浮动布局消费
@@ -1254,66 +1252,32 @@ type vmlArcPolyline struct {
 	total  float64
 }
 
-// vmlEffectiveMaxDepth 按ContainerLimits.MaxDepth语义计算VML生效嵌套深度上限（<0表示不限返回0，0采用默认值128）
-// 入参: maxDepth 外部深度上限配置
-// 返回: int 生效嵌套深度上限（0表示不限）
-func vmlEffectiveMaxDepth(maxDepth int) int {
-	if maxDepth < 0 {
-		return 0
-	}
-	if maxDepth > 0 {
-		return maxDepth
-	}
-	return vmlMaxNestDepth
-}
-
-// vmlScannerMaxDepth 从xmlScanner继承VML嵌套解析深度上限（0表示不限）
-// 入参: sc XML流式扫描器
-// 返回: int 生效嵌套深度上限（0表示不限）
-func vmlScannerMaxDepth(sc *xmlScanner) int {
-	if sc == nil {
-		return vmlMaxNestDepth
-	}
-	return vmlEffectiveMaxDepth(sc.maxDepth)
-}
-
-// parseVMLDocument 解析完整VML文档字节流（如vmlDrawing*.vml）返回vmlNode
+// parseVMLDocument 解析完整VML文档字节流（如vmlDrawing*.vml）返回vmlNode（MCE校验失败时返回空节点）
 // 入参: data VML文档原始XML字节
 // 返回: *vmlNode 解析出的形状与模板集合
 func parseVMLDocument(data []byte) *vmlNode {
-	return parseVMLDocumentWithDepth(data, 0)
+	node, err := parseVMLDocumentStrict(data)
+	if err != nil {
+		return &vmlNode{ShapeTypes: make(map[string]vmlShapeType)}
+	}
+	return node
 }
 
-// parseVMLDocumentStrictWithDepth 按指定深度上限执行MCE预处理并解析完整VML文档字节流
-// 入参: data VML文档原始XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
-// 返回: *vmlNode 解析出的形状与模板集合, error MCE校验或超限错误
-func parseVMLDocumentStrictWithDepth(data []byte, maxDepth int) (*vmlNode, error) {
-	var mceOpts []mceOption
-	if maxDepth != 0 {
-		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
-	}
-	processed, err := preprocessMCEXML(data, mceOpts...)
+// parseVMLDocumentStrict 执行MCE预处理并解析完整VML文档字节流
+// 入参: data VML文档原始XML字节
+// 返回: *vmlNode 解析出的形状与模板集合, error MCE校验错误
+func parseVMLDocumentStrict(data []byte) (*vmlNode, error) {
+	processed, err := preprocessMCEXML(data)
 	if err != nil {
 		return nil, err
 	}
-	sc := newXMLScannerWithDepth(processed, maxDepth)
+	sc := newXMLScanner(processed)
 	types := make(map[string]vmlShapeType)
 	shapes := parseVMLSubtreeWithTypes(sc, "", types)
 	if sc.strictErr != nil {
 		return nil, sc.strictErr
 	}
 	return &vmlNode{Shapes: shapes, ShapeTypes: types}, nil
-}
-
-// parseVMLDocumentWithDepth 按指定深度上限解析完整VML文档字节流返回vmlNode（MCE校验失败时返回空节点）
-// 入参: data VML文档原始XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
-// 返回: *vmlNode 解析出的形状与模板集合
-func parseVMLDocumentWithDepth(data []byte, maxDepth int) *vmlNode {
-	node, err := parseVMLDocumentStrictWithDepth(data, maxDepth)
-	if err != nil {
-		return &vmlNode{ShapeTypes: make(map[string]vmlShapeType)}
-	}
-	return node
 }
 
 // parseVMLSubtree 从当前xmlScanner位置扫描VML子树直到匹配的stopTag结束标签并返回已绑定模板的形状列表
@@ -1331,7 +1295,6 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 	if sc == nil {
 		return nil
 	}
-	maxDepth := vmlScannerMaxDepth(sc)
 	var shapes []vmlShape
 	depth := 1
 	for sc.next() {
@@ -1339,7 +1302,7 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 		case xmlEnd:
 			depth--
 			if stopTag != "" && depth <= 0 {
-				applyVMLShapeTypesDepth(shapes, types, 0, maxDepth)
+				applyVMLShapeTypes(shapes, types)
 				return shapes
 			}
 		case xmlStart, xmlSelfClose:
@@ -1355,7 +1318,7 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 				continue
 			}
 			if kind, ok := vmlElementKind(loc); ok {
-				sh := scanVMLShapeElement(sc, kind, types, 0)
+				sh := scanVMLShapeElement(sc, kind, types)
 				shapes = append(shapes, sh)
 				continue
 			}
@@ -1364,7 +1327,7 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 			}
 		}
 	}
-	applyVMLShapeTypesDepth(shapes, types, 0, maxDepth)
+	applyVMLShapeTypes(shapes, types)
 	return shapes
 }
 
@@ -1448,16 +1411,9 @@ func scanVMLShapeType(sc *xmlScanner) vmlShapeType {
 }
 
 // scanVMLShapeElement 扫描单个VML图形或嵌套v:group子树
-// 入参: sc XML流式扫描器, kind VML形状分类, types 模板映射表, nestDepth 当前嵌套深度
+// 入参: sc XML流式扫描器, kind VML形状分类, types 模板映射表
 // 返回: vmlShape 解析出的形状或组合节点
-func scanVMLShapeElement(sc *xmlScanner, kind vmlShapeKind, types map[string]vmlShapeType, nestDepth int) vmlShape {
-	maxNest := vmlScannerMaxDepth(sc)
-	if maxNest > 0 && nestDepth >= maxNest {
-		if sc.kind == xmlStart {
-			sc.skipElement()
-		}
-		return vmlShape{}
-	}
+func scanVMLShapeElement(sc *xmlScanner, kind vmlShapeKind, types map[string]vmlShapeType) vmlShape {
 	sh := vmlShape{
 		Kind:         kind,
 		ID:           sc.attrValue("id"),
@@ -1553,13 +1509,7 @@ func scanVMLShapeElement(sc *xmlScanner, kind vmlShapeKind, types map[string]vml
 						continue
 					}
 					if ck, cok := vmlElementKind(loc); cok {
-						if maxNest > 0 && nestDepth+1 >= maxNest {
-							if sc.kind == xmlStart {
-								sc.skipElement()
-							}
-							continue
-						}
-						sh.Children = append(sh.Children, scanVMLShapeElement(sc, ck, types, nestDepth+1))
+						sh.Children = append(sh.Children, scanVMLShapeElement(sc, ck, types))
 						continue
 					}
 				}
@@ -2179,19 +2129,10 @@ func scanVMLTextBox(sc *xmlScanner) vmlTextBox {
 // applyVMLShapeTypes 递归为v:shape绑定shapetype模板（优先文档内定义，其次内置预设）
 // 入参: shapes 待绑定模板的形状切片, types 文档内收集的模板映射表
 func applyVMLShapeTypes(shapes []vmlShape, types map[string]vmlShapeType) {
-	applyVMLShapeTypesDepth(shapes, types, 0, vmlMaxNestDepth)
-}
-
-// applyVMLShapeTypesDepth 按嵌套深度上限递归为v:shape绑定shapetype模板（maxDepth<=0表示不限）
-// 入参: shapes 待绑定模板的形状切片, types 文档内收集的模板映射表, depth 当前嵌套深度, maxDepth 最大嵌套深度上限
-func applyVMLShapeTypesDepth(shapes []vmlShape, types map[string]vmlShapeType, depth, maxDepth int) {
-	if maxDepth > 0 && depth >= maxDepth {
-		return
-	}
 	for i := range shapes {
 		sh := &shapes[i]
 		if len(sh.Children) > 0 {
-			applyVMLShapeTypesDepth(sh.Children, types, depth+1, maxDepth)
+			applyVMLShapeTypes(sh.Children, types)
 		}
 		if sh.Kind != vmlKindShape {
 			continue
@@ -3665,15 +3606,7 @@ func mapVMLGroupChild(group vmlShape, groupBounds gfxgo.Rect, child vmlShape, sx
 // 入参: sh 当前VML形状节点, bounds 形状在当前坐标空间中的包围盒, parentMat 父级仿射变换矩阵, ctx VML渲染上下文参数
 // 返回: []SceneElement 渲染生成的场景元素切片
 func renderVMLShapeRecursive(sh vmlShape, bounds gfxgo.Rect, parentMat gfxgo.Matrix, ctx vmlRenderContext) []SceneElement {
-	return renderVMLShapeRecursiveDepth(sh, bounds, parentMat, ctx, 0)
-}
-
-// renderVMLShapeRecursiveDepth 按嵌套深度上限递归渲染单个VML形状或v:group组合节点
-// 入参: sh 当前VML形状节点, bounds 形状在当前坐标空间中的包围盒, parentMat 父级仿射变换矩阵, ctx VML渲染上下文参数, depth 当前嵌套深度
-// 返回: []SceneElement 渲染生成的场景元素切片
-func renderVMLShapeRecursiveDepth(sh vmlShape, bounds gfxgo.Rect, parentMat gfxgo.Matrix, ctx vmlRenderContext, depth int) []SceneElement {
-	maxNest := vmlEffectiveMaxDepth(ctx.maxDepth)
-	if sh.Style.Hidden || (maxNest > 0 && depth >= maxNest) || !vmlRectFinite(bounds) {
+	if sh.Style.Hidden || !vmlRectFinite(bounds) {
 		return nil
 	}
 	if !vmlMatrixFinite(parentMat) {
@@ -3708,7 +3641,7 @@ func renderVMLShapeRecursiveDepth(sh vmlShape, bounds gfxgo.Rect, parentMat gfxg
 				continue
 			}
 			mappedChild, childBounds := mapVMLGroupChild(sh, bounds, child, sx, sy)
-			out = append(out, renderVMLShapeRecursiveDepth(mappedChild, childBounds, localMat, ctx, depth+1)...)
+			out = append(out, renderVMLShapeRecursive(mappedChild, childBounds, localMat, ctx)...)
 		}
 		return wrapVMLClipPath(sh, bounds, localMat, out)
 	}
@@ -3800,8 +3733,16 @@ func renderVMLShapeRecursiveDepth(sh vmlShape, bounds gfxgo.Rect, parentMat gfxg
 					drawPath = trimOpenPathEnds(drawPath, ht, tt)
 				}
 				sc := *segStroke
-				sc.HeadEnd = nil
-				sc.TailEnd = nil
+				if sc.Extra != nil {
+					ext := *sc.Extra
+					ext.HeadEnd = nil
+					ext.TailEnd = nil
+					if len(ext.Dash) == 0 && ext.DashOffset == 0 && ext.Compound == "" && ext.Align == "" {
+						sc.Extra = nil
+					} else {
+						sc.Extra = &ext
+					}
+				}
 				segStroke = &sc
 			}
 		}
@@ -4061,9 +4002,10 @@ func buildVMLFillPaint(sh vmlShape, bounds gfxgo.Rect, ctx vmlRenderContext) Sce
 					format = baseimg.Detect(data)
 				}
 				p := ImageScenePaint(data, format, bounds)
-				p.Tile = sh.Fill.Type == "tile" || sh.Fill.Type == "pattern"
-				p.TileScaleX = 1
-				p.TileScaleY = 1
+				pe := p.ensureExtra()
+				pe.Tile = sh.Fill.Type == "tile" || sh.Fill.Type == "pattern"
+				pe.TileScaleX = 1
+				pe.TileScaleY = 1
 				return p
 			}
 		}
@@ -4155,9 +4097,10 @@ func buildVMLStrokeSpec(sh vmlShape, bounds gfxgo.Rect, ctx vmlRenderContext) (*
 					format = baseimg.Detect(data)
 				}
 				p := ImageScenePaint(data, format, bounds)
-				p.Tile = sh.Stroke.FillType == "tile" || sh.Stroke.FillType == "pattern"
-				p.TileScaleX = 1
-				p.TileScaleY = 1
+				pe := p.ensureExtra()
+				pe.Tile = sh.Stroke.FillType == "tile" || sh.Stroke.FillType == "pattern"
+				pe.TileScaleX = 1
+				pe.TileScaleY = 1
 				paint = p
 			}
 		}
@@ -4218,16 +4161,24 @@ func buildVMLStrokeSpec(sh vmlShape, bounds gfxgo.Rect, ctx vmlRenderContext) (*
 		Cap:        lcap,
 		Join:       ljoin,
 		MiterLimit: ml,
-		Dash:       parseVMLDashStyle(sh.Stroke.DashStyle, w),
-		Compound:   compound,
 	}
+	dash := parseVMLDashStyle(sh.Stroke.DashStyle, w)
 	head := vmlArrowToDML(sh.Stroke.StartArrow, sh.Stroke.StartArrowWidth, sh.Stroke.StartArrowLength)
 	tail := vmlArrowToDML(sh.Stroke.EndArrow, sh.Stroke.EndArrowWidth, sh.Stroke.EndArrowLength)
-	if isArrowLineEnd(head) {
-		st.HeadEnd = &SceneLineEnd{Type: head.Type, Width: head.Width, Length: head.Length}
-	}
-	if isArrowLineEnd(tail) {
-		st.TailEnd = &SceneLineEnd{Type: tail.Type, Width: tail.Width, Length: tail.Length}
+	hasHead := isArrowLineEnd(head)
+	hasTail := isArrowLineEnd(tail)
+	if len(dash) > 0 || compound != "" || hasHead || hasTail {
+		ext := &SceneStrokeExtra{
+			Dash:     dash,
+			Compound: compound,
+		}
+		if hasHead {
+			ext.HeadEnd = &SceneLineEnd{Type: head.Type, Width: head.Width, Length: head.Length}
+		}
+		if hasTail {
+			ext.TailEnd = &SceneLineEnd{Type: tail.Type, Width: tail.Width, Length: tail.Length}
+		}
+		st.Extra = ext
 	}
 	return st, head, tail
 }
@@ -4568,8 +4519,8 @@ func buildVMLExtrusionElements(ex *vmlExtrusion, frontPath gfxgo.Path, fillPaint
 			B: float32(clamp01(float64(fillPaint.Color.B) * 0.65)),
 			A: fillPaint.Color.A,
 		}
-	} else if len(fillPaint.Stops) > 0 {
-		c := fillPaint.Stops[0].Color
+	} else if stops := fillPaint.stops(); len(stops) > 0 {
+		c := stops[0].Color
 		baseCol = gfxgo.Color{
 			R: float32(clamp01(float64(c.R) * 0.65)),
 			G: float32(clamp01(float64(c.G) * 0.65)),
@@ -4946,9 +4897,10 @@ func warpVMLTextAlongGuides(fonts *fontCatalog, st *SceneText, guides []vmlArcPo
 	outlines := make([]gfxgo.Path, len(st.Glyphs))
 	hasAnyOutline := false
 	for i, g := range st.Glyphs {
-		ol := g.Outline
-		if ol.Empty() && fonts != nil && g.face != nil && g.GID != 0 {
-			if resolved, ok := fonts.glyphOutline(g.face, g.GID); ok {
+		ol := g.outline()
+		gf := g.glyphFace()
+		if ol.Empty() && fonts != nil && gf != nil && g.GID != 0 {
+			if resolved, ok := fonts.glyphOutline(gf, g.GID); ok {
 				ol = resolved
 			}
 		}
@@ -5049,8 +5001,8 @@ func renderVMLTextPath(sh vmlShape, bounds gfxgo.Rect, mat gfxgo.Matrix, ctx vml
 	baseColor := gfxgo.Color{R: 0.75, G: 0.75, B: 0.75, A: 0.5}
 	if fillPaint.Kind == ScenePaintSolid {
 		baseColor = fillPaint.Color
-	} else if (fillPaint.Kind == ScenePaintLinear || fillPaint.Kind == ScenePaintRadial) && len(fillPaint.Stops) > 0 {
-		baseColor = fillPaint.Stops[0].Color
+	} else if (fillPaint.Kind == ScenePaintLinear || fillPaint.Kind == ScenePaintRadial) && fillPaint.Extra != nil && len(fillPaint.Extra.Stops) > 0 {
+		baseColor = fillPaint.Extra.Stops[0].Color
 	} else if strokeSpec != nil && strokeSpec.Paint.Kind == ScenePaintSolid {
 		baseColor = strokeSpec.Paint.Color
 	}

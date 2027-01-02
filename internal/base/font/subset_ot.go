@@ -672,7 +672,6 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 			}
 		}
 	}
-	gdefBudget := subsetTableByteBudget(len(gdef))
 	ver := binary.BigEndian.Uint32(gdef[0:4])
 	if ver >= 0x00010002 && len(gdef) >= 14 {
 		if mOff := int(binary.BigEndian.Uint16(gdef[12:14])); mOff > 0 && mOff+4 <= len(gdef) {
@@ -681,7 +680,7 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 				cnt := int(binary.BigEndian.Uint16(mData[2:4]))
 				if cnt > 0 && 4+cnt*4 <= len(mData) {
 					hdrLen64 := uint64(4) + uint64(cnt)*4
-					if hdrLen64 <= gdefBudget && hdrLen64 <= 0xFFFFFFFF && hdrLen64 <= uint64(math.MaxInt) {
+					if hdrLen64 <= 0xFFFFFFFF && hdrLen64 <= uint64(math.MaxInt) {
 						hdrLen := int(hdrLen64)
 						var body bytes.Buffer
 						hdr := make([]byte, hdrLen)
@@ -690,7 +689,7 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 						emptyOff := uint32(0)
 						srcOffCache := make(map[uint64]uint32)
 						covBytesCache := make(map[string]uint32)
-						budgetOK := true
+						fitOK := true
 						for i := 0; i < cnt; i++ {
 							cOff := uint64(binary.BigEndian.Uint32(mData[4+i*4:]))
 							if cachedOff, ok := srcOffCache[cOff]; ok {
@@ -707,8 +706,8 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 							if len(cb) == 0 {
 								if emptyOff == 0 {
 									curOff64 := hdrLen64 + uint64(body.Len())
-									if curOff64 > 0xFFFFFFFF || curOff64+4 > 0xFFFFFFFF || curOff64+4 > gdefBudget || curOff64+4 > uint64(math.MaxInt) {
-										budgetOK = false
+									if curOff64 > 0xFFFFFFFF || curOff64+4 > 0xFFFFFFFF || curOff64+4 > uint64(math.MaxInt) {
+										fitOK = false
 										break
 									}
 									emptyOff = uint32(curOff64)
@@ -720,8 +719,8 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 							} else {
 								curOff64 := hdrLen64 + uint64(body.Len())
 								addLen64 := uint64(len(cb))
-								if curOff64 > 0xFFFFFFFF || addLen64 > 0xFFFFFFFF-curOff64 || curOff64+addLen64 > gdefBudget || curOff64+addLen64 > uint64(math.MaxInt) {
-									budgetOK = false
+								if curOff64 > 0xFFFFFFFF || addLen64 > 0xFFFFFFFF-curOff64 || curOff64+addLen64 > uint64(math.MaxInt) {
+									fitOK = false
 									break
 								}
 								dstOff = uint32(curOff64)
@@ -731,7 +730,7 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 							srcOffCache[cOff] = dstOff
 							binary.BigEndian.PutUint32(hdr[4+i*4:], dstOff)
 						}
-						if budgetOK {
+						if fitOK {
 							markSetsBytes = append(hdr, body.Bytes()...)
 						}
 					}
@@ -810,7 +809,7 @@ func subsetGDEFTable(gdef []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) 
 		body.Write(ivsBytes)
 	}
 	totalOut64 := uint64(hdrLen) + uint64(body.Len())
-	if totalOut64 > gdefBudget || totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
+	if totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
 		return nil
 	}
 	return append(hdr, body.Bytes()...)
@@ -1662,7 +1661,6 @@ func subsetGPOSPairSubtables(sub []byte, oldGIDs []uint16, oldToNew map[uint16]u
 		var firsts []uint16
 		var sets [][]subsetGPOSPairRec
 		recSize := 2 + ps.f1.vr1Size + ps.f1.vr2Size
-		totalPairs := 0
 		for _, oldG := range oldGIDs {
 			ci, hit := ps.f1.cov.lookup(oldG)
 			if !hit || ci >= len(ps.f1.pairSetOffs) {
@@ -1685,10 +1683,6 @@ func subsetGPOSPairSubtables(sub []byte, oldGIDs []uint16, oldToNew map[uint16]u
 				if !exists {
 					continue
 				}
-				if totalPairs >= subsetMaxGPOSPairCount {
-					break
-				}
-				totalPairs++
 				v1 := readValueRecordFull(ps.f1.raw, rawSet[off+2:off+2+ps.f1.vr1Size], ps.f1.valueFormat1)
 				v2 := readValueRecordFull(ps.f1.raw, rawSet[off+2+ps.f1.vr1Size:off+recSize], ps.f1.valueFormat2)
 				kept = append(kept, subsetGPOSPairRec{second: newSec, v1: v1, v2: v2})
@@ -4017,9 +4011,9 @@ func collectCOLRDependencies(colr []byte, keepSet map[uint16]bool, numGlyphs int
 			queue = append(queue, g)
 		}
 	}
-	var walkPaint func(absOff uint64, depth int)
-	walkPaint = func(absOff uint64, depth int) {
-		if absOff >= uint64(len(colr)) || depth > colrV1MaxDepth || visitedPaint[absOff] {
+	var walkPaint func(absOff uint64)
+	walkPaint = func(absOff uint64) {
+		if absOff >= uint64(len(colr)) || visitedPaint[absOff] {
 			return
 		}
 		visitedPaint[absOff] = true
@@ -4029,7 +4023,7 @@ func collectCOLRDependencies(colr []byte, keepSet map[uint16]bool, numGlyphs int
 			if len(p) >= 4 {
 				subOff := readUint24BE(p[1:4])
 				if subOff > 0 && uint64(subOff) < uint64(len(p)) {
-					walkPaint(absOff+uint64(subOff), depth+1)
+					walkPaint(absOff + uint64(subOff))
 				}
 			}
 			return
@@ -4048,7 +4042,7 @@ func collectCOLRDependencies(colr []byte, keepSet map[uint16]bool, numGlyphs int
 				}
 				lo := uint64(llOffs[idx])
 				if lo < uint64(len(ll)) {
-					walkPaint(llOff+lo, depth+1)
+					walkPaint(llOff + lo)
 				}
 			}
 		case 10:
@@ -4061,7 +4055,7 @@ func collectCOLRDependencies(colr []byte, keepSet map[uint16]bool, numGlyphs int
 				keepSet[gid] = true
 			}
 			if subOff > 0 && uint64(subOff) < uint64(len(p)) {
-				walkPaint(absOff+uint64(subOff), depth+1)
+				walkPaint(absOff + uint64(subOff))
 			}
 		case 11:
 			if len(p) < 3 {
@@ -4082,10 +4076,10 @@ func collectCOLRDependencies(colr []byte, keepSet map[uint16]bool, numGlyphs int
 			srcOff := readUint24BE(p[1:4])
 			dstOff := readUint24BE(p[5:8])
 			if srcOff > 0 && uint64(srcOff) < uint64(len(p)) {
-				walkPaint(absOff+uint64(srcOff), depth+1)
+				walkPaint(absOff + uint64(srcOff))
 			}
 			if dstOff > 0 && uint64(dstOff) < uint64(len(p)) {
-				walkPaint(absOff+uint64(dstOff), depth+1)
+				walkPaint(absOff + uint64(dstOff))
 			}
 		}
 	}
@@ -4093,7 +4087,7 @@ func collectCOLRDependencies(colr []byte, keepSet map[uint16]bool, numGlyphs int
 		g := queue[head]
 		pOff := uint64(baseMap[g])
 		if pOff < uint64(len(bgl)) {
-			walkPaint(bglOff+pOff, 0)
+			walkPaint(bglOff + pOff)
 		}
 	}
 }
@@ -4522,9 +4516,9 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 	}
 	if hasV1Data {
 		visitedPalPaint := make(map[uint64]bool)
-		var collectV1Pal func(absOff uint64, depth int)
-		collectV1Pal = func(absOff uint64, depth int) {
-			if absOff >= uint64(len(colr)) || depth > colrV1MaxDepth || visitedPalPaint[absOff] {
+		var collectV1Pal func(absOff uint64)
+		collectV1Pal = func(absOff uint64) {
+			if absOff >= uint64(len(colr)) || visitedPalPaint[absOff] {
 				return
 			}
 			visitedPalPaint[absOff] = true
@@ -4534,7 +4528,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				if len(p) >= 4 {
 					subOff := readUint24BE(p[1:4])
 					if subOff > 0 && uint64(subOff) < uint64(len(p)) {
-						collectV1Pal(absOff+uint64(subOff), depth+1)
+						collectV1Pal(absOff + uint64(subOff))
 					}
 				}
 				return
@@ -4553,7 +4547,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 					}
 					lo := uint64(v1Layers[idx])
 					if lo < uint64(len(v1LayerList)) {
-						collectV1Pal(v1LayerOff+lo, depth+1)
+						collectV1Pal(v1LayerOff + lo)
 					}
 				}
 			case 2, 3:
@@ -4579,7 +4573,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				if len(p) >= 6 {
 					subOff := readUint24BE(p[1:4])
 					if subOff > 0 && uint64(subOff) < uint64(len(p)) {
-						collectV1Pal(absOff+uint64(subOff), depth+1)
+						collectV1Pal(absOff + uint64(subOff))
 					}
 				}
 			case 32:
@@ -4587,17 +4581,17 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 					srcOff := readUint24BE(p[1:4])
 					dstOff := readUint24BE(p[5:8])
 					if srcOff > 0 && uint64(srcOff) < uint64(len(p)) {
-						collectV1Pal(absOff+uint64(srcOff), depth+1)
+						collectV1Pal(absOff + uint64(srcOff))
 					}
 					if dstOff > 0 && uint64(dstOff) < uint64(len(p)) {
-						collectV1Pal(absOff+uint64(dstOff), depth+1)
+						collectV1Pal(absOff + uint64(dstOff))
 					}
 				}
 			}
 		}
 		for _, kb := range keptV1Bases {
 			if uint64(kb.paintOff) < uint64(len(v1BaseList)) {
-				collectV1Pal(v1BaseOff+uint64(kb.paintOff), 0)
+				collectV1Pal(v1BaseOff + uint64(kb.paintOff))
 			}
 		}
 	}
@@ -4734,8 +4728,8 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 	layerGroupMemo := make(map[uint64]layerGroupRes)
 	visiting := make(map[uint64]bool)
 	hasCycle := false
-	var encodePaint func(pool *colrV1PaintPool, absOff uint64, depth int) (int, bool)
-	encodePaint = func(pool *colrV1PaintPool, absOff uint64, depth int) (int, bool) {
+	var encodePaint func(pool *colrV1PaintPool, absOff uint64) (int, bool)
+	encodePaint = func(pool *colrV1PaintPool, absOff uint64) (int, bool) {
 		if absOff >= uint64(len(colr)) {
 			return -1, false
 		}
@@ -4748,9 +4742,6 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				return -1, false
 			}
 			return id, true
-		}
-		if depth > colrV1MaxDepth {
-			return -1, false
 		}
 		visiting[absOff] = true
 		defer delete(visiting, absOff)
@@ -4772,7 +4763,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				pool.memo[absOff] = -1
 				return -1, false
 			}
-			subID, ok := encodePaint(pool, absOff+uint64(subOff), depth+1)
+			subID, ok := encodePaint(pool, absOff+uint64(subOff))
 			if !ok {
 				if hasCycle {
 					pool.memo[absOff] = -1
@@ -4835,7 +4826,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				if lo >= uint64(len(v1LayerList)) {
 					continue
 				}
-				sid, ok := encodePaint(&llPool, v1LayerOff+lo, depth+1)
+				sid, ok := encodePaint(&llPool, v1LayerOff+lo)
 				if hasCycle {
 					layerGroupMemo[absOff] = layerGroupRes{}
 					pool.memo[absOff] = -1
@@ -4998,7 +4989,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				pool.memo[absOff] = -1
 				return -1, false
 			}
-			subID, ok := encodePaint(pool, absOff+uint64(subOff), depth+1)
+			subID, ok := encodePaint(pool, absOff+uint64(subOff))
 			if !ok {
 				if hasCycle {
 					pool.memo[absOff] = -1
@@ -5034,14 +5025,14 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 				pool.memo[absOff] = -1
 				return -1, false
 			}
-			srcID, okS := encodePaint(pool, absOff+uint64(srcOff), depth+1)
+			srcID, okS := encodePaint(pool, absOff+uint64(srcOff))
 			if !okS {
 				if hasCycle {
 					pool.memo[absOff] = -1
 				}
 				return -1, false
 			}
-			dstID, okD := encodePaint(pool, absOff+uint64(dstOff), depth+1)
+			dstID, okD := encodePaint(pool, absOff+uint64(dstOff))
 			if !okD {
 				if hasCycle {
 					pool.memo[absOff] = -1
@@ -5066,7 +5057,7 @@ func subsetCOLRAndCPAL(colr, cpal []byte, oldToNew map[uint16]uint16, bakeVar bo
 			continue
 		}
 		hasCycle = false
-		if nid, ok := encodePaint(&bglPool, v1BaseOff+uint64(kb.paintOff), 0); ok && !hasCycle {
+		if nid, ok := encodePaint(&bglPool, v1BaseOff+uint64(kb.paintOff)); ok && !hasCycle {
 			encodedBases = append(encodedBases, encodedV1Base{newGID: kb.newGID, nodeID: nid})
 		}
 	}
@@ -5435,21 +5426,14 @@ func svgUseTargetID(n *svgXMLNode) string {
 // 入参: n XML节点指针, targetIDs 目标元素ID集合
 // 返回: bool 是否命中目标集合
 func svgSubtreeContainsAnyID(n *svgXMLNode, targetIDs map[string]bool) bool {
-	return svgSubtreeContainsAnyIDDepth(n, targetIDs, 0)
-}
-
-// svgSubtreeContainsAnyIDDepth 按安全嵌套深度判断XML子树中是否包含目标集合内的任一元素ID
-// 入参: n XML节点指针, targetIDs 目标元素ID集合, depth 当前递归深度
-// 返回: bool 是否命中目标集合
-func svgSubtreeContainsAnyIDDepth(n *svgXMLNode, targetIDs map[string]bool, depth int) bool {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return false
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && targetIDs[id] {
 		return true
 	}
 	for _, ch := range n.children {
-		if svgSubtreeContainsAnyIDDepth(ch, targetIDs, depth+1) {
+		if svgSubtreeContainsAnyID(ch, targetIDs) {
 			return true
 		}
 	}
@@ -5460,14 +5444,7 @@ func svgSubtreeContainsAnyIDDepth(n *svgXMLNode, targetIDs map[string]bool, dept
 // 入参: n XML节点指针, targetIDs 目标元素ID集合
 // 返回: *svgXMLNode 剪枝后的节点子树，未命中返回nil
 func svgFilterTargetSetSubtree(n *svgXMLNode, targetIDs map[string]bool) *svgXMLNode {
-	return svgFilterTargetSetSubtreeDepth(n, targetIDs, 0)
-}
-
-// svgFilterTargetSetSubtreeDepth 按安全嵌套深度剪枝XML子树
-// 入参: n XML节点指针, targetIDs 目标元素ID集合, depth 当前递归深度
-// 返回: *svgXMLNode 剪枝后的节点子树，未命中或超深返回nil
-func svgFilterTargetSetSubtreeDepth(n *svgXMLNode, targetIDs map[string]bool, depth int) *svgXMLNode {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return nil
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && targetIDs[id] {
@@ -5481,7 +5458,7 @@ func svgFilterTargetSetSubtreeDepth(n *svgXMLNode, targetIDs map[string]bool, de
 		if ch.isText {
 			continue
 		}
-		if sub := svgFilterTargetSetSubtreeDepth(ch, targetIDs, depth+1); sub != nil {
+		if sub := svgFilterTargetSetSubtree(ch, targetIDs); sub != nil {
 			kept = append(kept, sub)
 		}
 	}
@@ -5494,20 +5471,14 @@ func svgFilterTargetSetSubtreeDepth(n *svgXMLNode, targetIDs map[string]bool, de
 // svgCollectAllIDs 递归收集XML子树中已定义的全部元素id属性值
 // 入参: n XML节点指针, ids 目标ID集合（就地写入）
 func svgCollectAllIDs(n *svgXMLNode, ids map[string]bool) {
-	svgCollectAllIDsDepth(n, ids, 0)
-}
-
-// svgCollectAllIDsDepth 按安全嵌套深度递归收集XML子树中已定义的全部元素id属性值
-// 入参: n XML节点指针, ids 目标ID集合（就地写入）, depth 当前递归深度
-func svgCollectAllIDsDepth(n *svgXMLNode, ids map[string]bool, depth int) {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && id != "" {
 		ids[id] = true
 	}
 	for _, ch := range n.children {
-		svgCollectAllIDsDepth(ch, ids, depth+1)
+		svgCollectAllIDs(ch, ids)
 	}
 }
 
@@ -5548,13 +5519,7 @@ func svgScanURLFragmentRefs(s string, refs map[string]bool) {
 // svgCollectFragmentRefs 递归收集XML子树属性与style文本中通过href="#id"或url(#id)引用的本地片段ID
 // 入参: n XML节点指针, refs 目标引用ID集合（就地写入）
 func svgCollectFragmentRefs(n *svgXMLNode, refs map[string]bool) {
-	svgCollectFragmentRefsDepth(n, refs, 0)
-}
-
-// svgCollectFragmentRefsDepth 按安全嵌套深度递归收集XML子树属性与style文本中的本地片段ID引用
-// 入参: n XML节点指针, refs 目标引用ID集合（就地写入）, depth 当前递归深度
-func svgCollectFragmentRefsDepth(n *svgXMLNode, refs map[string]bool, depth int) {
-	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText {
 		return
 	}
 	for _, a := range n.attrs {
@@ -5574,7 +5539,7 @@ func svgCollectFragmentRefsDepth(n *svgXMLNode, refs map[string]bool, depth int)
 	}
 	for _, ch := range n.children {
 		if !ch.isText {
-			svgCollectFragmentRefsDepth(ch, refs, depth+1)
+			svgCollectFragmentRefs(ch, refs)
 		}
 	}
 }
@@ -5582,13 +5547,7 @@ func svgCollectFragmentRefsDepth(n *svgXMLNode, refs map[string]bool, depth int)
 // svgFindNodesByIDs 在XML子树中收集id命中指定集合的元素节点用于迁移至defs保留引用
 // 入参: n XML节点指针, want 待提取的元素ID集合, out 提取出的节点切片指针
 func svgFindNodesByIDs(n *svgXMLNode, want map[string]bool, out *[]*svgXMLNode) {
-	svgFindNodesByIDsDepth(n, want, out, 0)
-}
-
-// svgFindNodesByIDsDepth 按安全嵌套深度在XML子树中收集id命中指定集合的元素节点
-// 入参: n XML节点指针, want 待提取的元素ID集合, out 提取出的节点切片指针, depth 当前递归深度
-func svgFindNodesByIDsDepth(n *svgXMLNode, want map[string]bool, out *[]*svgXMLNode, depth int) {
-	if n == nil || n.isText || len(want) == 0 || depth >= svgMaxXMLDepth {
+	if n == nil || n.isText || len(want) == 0 {
 		return
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && want[id] {
@@ -5597,7 +5556,7 @@ func svgFindNodesByIDsDepth(n *svgXMLNode, want map[string]bool, out *[]*svgXMLN
 		return
 	}
 	for _, ch := range n.children {
-		svgFindNodesByIDsDepth(ch, want, out, depth+1)
+		svgFindNodesByIDs(ch, want, out)
 	}
 }
 
@@ -5608,8 +5567,8 @@ func pruneSVGDocumentForGIDs(raw []byte, targetIDs map[string]bool) []byte {
 	if len(targetIDs) == 0 {
 		return raw
 	}
-	root, tooDeep, err := parseSVGXMLTree(raw)
-	if tooDeep || err != nil {
+	root, err := parseSVGXMLTree(raw)
+	if err != nil {
 		return nil
 	}
 	if root == nil || root.name.Local != "svg" || !svgSubtreeContainsAnyID(root, targetIDs) {
@@ -5717,9 +5676,9 @@ func pruneSVGDocumentForGIDs(raw []byte, targetIDs map[string]bool) []byte {
 }
 
 // subsetSVGTable 按保留GID区间筛选、重映射ID并剪枝未保留兄弟字形子树的OpenType SVG彩色字形文档表
-// 入参: svgTbl 原SVG表原始字节切片, oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射, maxSVGGzipBytes 单个gzip SVG解压字节上限（0按表预算动态计算，负值不限）
+// 入参: svgTbl 原SVG表原始字节切片, oldGIDs 升序保留旧GID切片, oldToNew 旧GID到新GID映射
 // 返回: []byte 裁剪重映射后的SVG表字节切片，无有效记录返回nil
-func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16, maxSVGGzipBytes int64) []byte {
+func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16) []byte {
 	docs := parseSVGTable(svgTbl)
 	if len(docs) == 0 {
 		return nil
@@ -5734,17 +5693,6 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16,
 		endGID   uint16
 		pairs    [][2]uint16
 	}
-	svgBudget := subsetTableByteBudget(len(svgTbl))
-	if maxSVGGzipBytes < 0 {
-		svgBudget = min(subsetMaxTableBytes, uint64(math.MaxInt))
-	} else if uint64(maxSVGGzipBytes) > svgBudget {
-		svgBudget = min(uint64(maxSVGGzipBytes), min(subsetMaxTableBytes, uint64(math.MaxInt)))
-	}
-	svgGzipLimit := maxSVGGzipBytes
-	if svgGzipLimit == 0 {
-		svgGzipLimit = int64(min(svgBudget, uint64(math.MaxInt64)))
-	}
-	var keptBytes uint64
 	var kept []svgOutRec
 	for _, rec := range docs {
 		var pairs [][2]uint16
@@ -5783,11 +5731,6 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16,
 			if len(kept) >= 0xFFFF {
 				return nil
 			}
-			addLen := uint64(len(rec.data))
-			if addLen > svgBudget || keptBytes > svgBudget-addLen {
-				return nil
-			}
-			keptBytes += addLen
 			kept = append(kept, svgOutRec{
 				startGID: groups[0].startGID,
 				endGID:   groups[0].endGID,
@@ -5798,7 +5741,7 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16,
 		if len(kept)+len(groups) > 0xFFFF {
 			return nil
 		}
-		plain, err := decodeMaybeGzipSVGWithLimit(rec.data, svgGzipLimit)
+		plain, err := decodeMaybeGzipSVG(rec.data)
 		if err != nil {
 			continue
 		}
@@ -5815,11 +5758,6 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16,
 			if len(kept) >= 0xFFFF {
 				return nil
 			}
-			addLen := uint64(len(docData))
-			if addLen > svgBudget || keptBytes > svgBudget-addLen {
-				return nil
-			}
-			keptBytes += addLen
 			kept = append(kept, svgOutRec{
 				startGID: grp.startGID,
 				endGID:   grp.endGID,
@@ -5844,9 +5782,6 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16,
 			if curOff > 0xFFFFFFFF || uint64(len(kr.data)) > 0xFFFFFFFF || curOff+uint64(len(kr.data)) > 0xFFFFFFFF {
 				return nil
 			}
-			if curOff+uint64(len(kr.data)) > svgBudget {
-				return nil
-			}
 			off = uint32(curOff)
 			docOffs[key] = off
 			docBody.Write(kr.data)
@@ -5858,7 +5793,7 @@ func subsetSVGTable(svgTbl []byte, oldGIDs []uint16, oldToNew map[uint16]uint16,
 		binary.BigEndian.PutUint32(listHdr[pos+8:], uint32(len(kr.data)))
 	}
 	totalOut64 := uint64(10) + uint64(len(listHdr)) + uint64(docBody.Len())
-	if totalOut64 > svgBudget || totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
+	if totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
 		return nil
 	}
 	out := make([]byte, int(totalOut64))
@@ -5878,7 +5813,6 @@ func subsetSBIXTable(sbix []byte, origNumGlyphs int, oldGIDs []uint16, oldToNew 
 	if len(strikes) == 0 || len(oldGIDs) == 0 {
 		return nil
 	}
-	sbixBudget := subsetTableByteBudget(len(sbix))
 	var totalOutBytes uint64
 	newNum := len(oldGIDs)
 	var builtStrikes [][]byte
@@ -5888,7 +5822,7 @@ func subsetSBIXTable(sbix []byte, origNumGlyphs int, oldGIDs []uint16, oldToNew 
 			ppi = binary.BigEndian.Uint16(st.raw[2:4])
 		}
 		hdrLen64 := uint64(4) + uint64(newNum+1)*4
-		if hdrLen64 > sbixBudget || hdrLen64 > 0xFFFFFFFF || totalOutBytes > sbixBudget-hdrLen64 {
+		if hdrLen64 > 0xFFFFFFFF {
 			return nil
 		}
 		hdrLen := int(hdrLen64)
@@ -5912,7 +5846,7 @@ func subsetSBIXTable(sbix []byte, origNumGlyphs int, oldGIDs []uint16, oldToNew 
 				continue
 			}
 			recLen := next - off
-			if recLen > sbixBudget || curOff64 > 0xFFFFFFFF-recLen || totalOutBytes+hdrLen64+uint64(sBody.Len()) > sbixBudget-recLen {
+			if curOff64 > 0xFFFFFFFF-recLen {
 				return nil
 			}
 			rec := bytes.Clone(st.raw[off:next])
@@ -5933,7 +5867,7 @@ func subsetSBIXTable(sbix []byte, origNumGlyphs int, oldGIDs []uint16, oldToNew 
 		}
 		binary.BigEndian.PutUint32(sHdr[4+newNum*4:], uint32(endOff64))
 		if hasAny {
-			if endOff64 > sbixBudget || totalOutBytes > sbixBudget-endOff64 {
+			if endOff64 > 0xFFFFFFFF-totalOutBytes {
 				return nil
 			}
 			totalOutBytes += endOff64
@@ -5944,7 +5878,7 @@ func subsetSBIXTable(sbix []byte, origNumGlyphs int, oldGIDs []uint16, oldToNew 
 		return nil
 	}
 	hdrLen64 := uint64(8) + uint64(len(builtStrikes))*4
-	if hdrLen64 > sbixBudget || hdrLen64 > 0xFFFFFFFF || totalOutBytes > sbixBudget-hdrLen64 || hdrLen64+totalOutBytes > 0xFFFFFFFF || hdrLen64+totalOutBytes > uint64(math.MaxInt) {
+	if hdrLen64 > 0xFFFFFFFF || totalOutBytes > 0xFFFFFFFF-hdrLen64 || hdrLen64+totalOutBytes > uint64(math.MaxInt) {
 		return nil
 	}
 	hdrLen := int(hdrLen64)
@@ -6084,7 +6018,7 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 		return nil, nil
 	}
 	numSizesU := binary.BigEndian.Uint32(cblc[4:8])
-	if numSizesU == 0 || numSizesU > 64 || uint64(8)+uint64(numSizesU)*48 > uint64(len(cblc)) {
+	if numSizesU == 0 || uint64(8)+uint64(numSizesU)*48 > uint64(len(cblc)) {
 		return nil, nil
 	}
 	numSizes := int(numSizesU)
@@ -6098,8 +6032,6 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 		subArr  []byte
 		numSub  uint32
 	}
-	cbdtBudget := subsetTableByteBudget(len(cbdt) + len(cblc))
-	cblcBudget := subsetTableByteBudget(len(cblc) + len(cbdt))
 	cbdtOutBytes := uint64(4)
 	var cblcSubBytes uint64
 	var newCBDT bytes.Buffer
@@ -6121,7 +6053,7 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 		for _, og := range oldGIDs {
 			if imgFmt, raw, ok := extractCBDTRawGlyph(&st, og); ok {
 				rawLen := uint64(len(raw))
-				if rawLen > cbdtBudget || cbdtOutBytes > cbdtBudget-rawLen || cbdtOutBytes+rawLen > 0xFFFFFFFF {
+				if rawLen > 0xFFFFFFFF || cbdtOutBytes > 0xFFFFFFFF-rawLen {
 					return nil, nil
 				}
 				cbdtOutBytes += rawLen
@@ -6153,7 +6085,7 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 			}
 		}
 		arrHdrLen64 := uint64(len(groups)) * 8
-		if arrHdrLen64 > cblcBudget || arrHdrLen64 > 0xFFFFFFFF {
+		if arrHdrLen64 > 0xFFFFFFFF {
 			return nil, nil
 		}
 		arrHdrLen := int(arrHdrLen64)
@@ -6172,7 +6104,7 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 				return nil, nil
 			}
 			subTblLen64 := uint64(8) + uint64(len(grp.items)+1)*4
-			if subTblLen64 > cblcBudget || subOff64 > 0xFFFFFFFF-subTblLen64 {
+			if subTblLen64 > 0xFFFFFFFF || subOff64 > 0xFFFFFFFF-subTblLen64 {
 				return nil, nil
 			}
 			subTbl := make([]byte, int(subTblLen64))
@@ -6194,7 +6126,7 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 		}
 		subArr := append(arrHdr, subBody.Bytes()...)
 		subArrLen := uint64(len(subArr))
-		if subArrLen > 0xFFFFFFFF || subArrLen > cblcBudget || cblcSubBytes > cblcBudget-subArrLen {
+		if subArrLen > 0xFFFFFFFF || cblcSubBytes > 0xFFFFFFFF-subArrLen {
 			return nil, nil
 		}
 		cblcSubBytes += subArrLen
@@ -6210,7 +6142,7 @@ func subsetCBLCAndCBDT(cblc, cbdt []byte, oldGIDs []uint16, oldToNew map[uint16]
 		return nil, nil
 	}
 	cblcHdrLen64 := uint64(8) + uint64(len(strikesOut))*48
-	if cblcHdrLen64 > cblcBudget || cblcSubBytes > cblcBudget-cblcHdrLen64 || cblcHdrLen64+cblcSubBytes > 0xFFFFFFFF || cblcHdrLen64+cblcSubBytes > uint64(math.MaxInt) {
+	if cblcHdrLen64 > 0xFFFFFFFF || cblcSubBytes > 0xFFFFFFFF-cblcHdrLen64 || cblcHdrLen64+cblcSubBytes > uint64(math.MaxInt) {
 		return nil, nil
 	}
 	cblcHdrLen := int(cblcHdrLen64)

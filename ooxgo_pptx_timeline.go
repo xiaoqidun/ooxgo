@@ -33,8 +33,6 @@ const (
 	timelineDefaultMotionSamples = 32
 	timelineMorphPathSamples     = 48
 	timelineDefaultDurationMs    = 500.0
-	timelineExprMaxDepth         = 64
-	timelineFallbackParagraphCap = 65536
 )
 
 // SlideAnimationPresetInfo 描述单个PowerPoint动画预设的类别、编号、名称、行为种类、滤镜、默认方向与默认运动路径
@@ -182,11 +180,10 @@ type timelineTargetState struct {
 
 // timelineExprParser 提供ECMA-376动画公式递归下降解析与求值状态
 type timelineExprParser struct {
-	src   string
-	pos   int
-	vars  map[string]float64
-	depth int
-	err   bool
+	src  string
+	pos  int
+	vars map[string]float64
+	err  bool
 }
 
 // timelineMorphObject 保存Morph切换期间单个逻辑对象的分组图元、包围盒、旋转角、透明度与主路径信息
@@ -1696,21 +1693,25 @@ func timelineLerpScenePaint(a, b ScenePaint, t float64) ScenePaint {
 	if a.Kind == ScenePaintSolid && b.Kind == ScenePaintSolid {
 		return SolidScenePaint(lerpColor(a.Color, b.Color, t))
 	}
-	if a.Kind == ScenePaintLinear && b.Kind == ScenePaintLinear && len(a.Stops) > 0 && len(b.Stops) > 0 {
-		out := b
-		out.Start = gfxgo.Pt(a.Start.X+(b.Start.X-a.Start.X)*t, a.Start.Y+(b.Start.Y-a.Start.Y)*t)
-		out.End = gfxgo.Pt(a.End.X+(b.End.X-a.End.X)*t, a.End.Y+(b.End.Y-a.End.Y)*t)
-		n := max(len(a.Stops), len(b.Stops))
+	aStops, bStops := a.stops(), b.stops()
+	if a.Kind == ScenePaintLinear && b.Kind == ScenePaintLinear && len(aStops) > 0 && len(bStops) > 0 {
+		out := cloneScenePaint(b)
+		aStart, bStart := a.start(), b.start()
+		aEnd, bEnd := a.end(), b.end()
+		ex := out.ensureExtra()
+		ex.Start = gfxgo.Pt(aStart.X+(bStart.X-aStart.X)*t, aStart.Y+(bStart.Y-aStart.Y)*t)
+		ex.End = gfxgo.Pt(aEnd.X+(bEnd.X-aEnd.X)*t, aEnd.Y+(bEnd.Y-aEnd.Y)*t)
+		n := max(len(aStops), len(bStops))
 		stops := make([]SceneGradientStop, n)
 		for i := 0; i < n; i++ {
-			sa := a.Stops[min(i, len(a.Stops)-1)]
-			sb := b.Stops[min(i, len(b.Stops)-1)]
+			sa := aStops[min(i, len(aStops)-1)]
+			sb := bStops[min(i, len(bStops)-1)]
 			stops[i] = SceneGradientStop{
 				Offset: sa.Offset + (sb.Offset-sa.Offset)*t,
 				Color:  lerpColor(sa.Color, sb.Color, t),
 			}
 		}
-		out.Stops = stops
+		ex.Stops = stops
 		return out
 	}
 	if a.Kind == ScenePaintSolid && b.Kind == ScenePaintNone {
@@ -2666,11 +2667,7 @@ func timelineTrackAnchorKeysWithCounts(tr SlideTimelineTrack, paraCounts map[str
 				if hi >= cnt {
 					hi = cnt - 1
 				}
-			} else if hi-lo >= timelineFallbackParagraphCap {
-				hi = lo + timelineFallbackParagraphCap - 1
 			}
-		} else if hi-lo >= timelineFallbackParagraphCap {
-			hi = lo + timelineFallbackParagraphCap - 1
 		}
 		keys := make([]string, 0, hi-lo+1)
 		for k := lo; k <= hi; k++ {
@@ -3943,7 +3940,7 @@ func (r *Reader) SlideTimeline(ctx context.Context, slideIndex int) (*SlideTimel
 	if slideIndex < 0 || slideIndex >= len(pp.slidePaths) {
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIndex, len(pp.slidePaths))
 	}
-	parsed, err := pp.pptxLoadSlide(slideIndex)
+	parsed, err := pp.pptxLoadSlide(ctx, slideIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -3978,7 +3975,7 @@ func (r *Reader) ExpandSlideBuildSteps(ctx context.Context, slideIndex int) ([]*
 	if slideIndex < 0 || slideIndex >= len(pp.slidePaths) {
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIndex, len(pp.slidePaths))
 	}
-	parsed, err := pp.pptxLoadSlide(slideIndex)
+	parsed, err := pp.pptxLoadSlide(ctx, slideIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -4062,24 +4059,12 @@ func (p *timelineExprParser) skipWS() {
 	}
 }
 
-// enterDepth 递增公式解析递归深度并在超限时置错返回false
-// 返回: bool 未超限且允许继续递归时返回true
-func (p *timelineExprParser) enterDepth() bool {
-	if p.err || p.depth >= timelineExprMaxDepth {
-		p.err = true
-		return false
-	}
-	p.depth++
-	return true
-}
-
 // parseAddSub 解析加减法级别算术表达式
 // 返回: float64 表达式求值结果
 func (p *timelineExprParser) parseAddSub() float64 {
-	if !p.enterDepth() {
+	if p.err {
 		return 0
 	}
-	defer func() { p.depth-- }()
 	left := p.parseMulDiv()
 	for !p.err {
 		p.skipWS()
@@ -4104,10 +4089,9 @@ func (p *timelineExprParser) parseAddSub() float64 {
 // parseMulDiv 解析乘除取模级别算术表达式
 // 返回: float64 表达式求值结果
 func (p *timelineExprParser) parseMulDiv() float64 {
-	if !p.enterDepth() {
+	if p.err {
 		return 0
 	}
-	defer func() { p.depth-- }()
 	left := p.parsePow()
 	for !p.err {
 		p.skipWS()
@@ -4143,10 +4127,9 @@ func (p *timelineExprParser) parseMulDiv() float64 {
 // parsePow 解析右结合幂运算表达式
 // 返回: float64 幂运算结果
 func (p *timelineExprParser) parsePow() float64 {
-	if !p.enterDepth() {
+	if p.err {
 		return 0
 	}
-	defer func() { p.depth-- }()
 	base := p.parseUnary()
 	p.skipWS()
 	if !p.err && p.pos < len(p.src) && p.src[p.pos] == '^' {
@@ -4160,10 +4143,9 @@ func (p *timelineExprParser) parsePow() float64 {
 // parseUnary 解析一元正负号表达式
 // 返回: float64 求值结果
 func (p *timelineExprParser) parseUnary() float64 {
-	if !p.enterDepth() {
+	if p.err {
 		return 0
 	}
-	defer func() { p.depth-- }()
 	p.skipWS()
 	if p.pos < len(p.src) {
 		if p.src[p.pos] == '+' {
@@ -4181,10 +4163,9 @@ func (p *timelineExprParser) parseUnary() float64 {
 // parsePrimary 解析数字字面量、变量名、括号表达式与标准数学函数调用
 // 返回: float64 基本项求值结果
 func (p *timelineExprParser) parsePrimary() float64 {
-	if !p.enterDepth() {
+	if p.err {
 		return 0
 	}
-	defer func() { p.depth-- }()
 	p.skipWS()
 	if p.pos >= len(p.src) {
 		p.err = true

@@ -16,6 +16,7 @@ package font
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -23,15 +24,9 @@ import (
 	"sort"
 )
 
-// 子集化输出表安全预算与OpenType子表单元上限常量
+// SFNT表长度规范上限常量
 const (
-	subsetMaxTableBytes     = uint64(0xFFFFFFFF)
-	subsetMinTableBudget    = uint64(8) << 20
-	subsetTableBudgetFactor = uint64(8)
-	subsetMaxGPOSPairCount  = math.MaxInt32
-	subsetMaxGPOSPair2Cells = math.MaxInt32
-	subsetMaxGPOSMarkCells  = math.MaxInt32
-	subsetMaxGPOSLigCells   = math.MaxInt32
+	subsetMaxTableBytes = uint64(0xFFFFFFFF)
 )
 
 // subsetRuneMapping 记录单个Unicode码点到子集化后新字形编号的映射项
@@ -87,13 +82,6 @@ func SubsetSFNTFaceAtCoords(data []byte, faceIndex int, usedRunes map[rune]bool,
 // 入参: data 原始SFNT或TTC字节切片, faceIndex TTC集合零基字面索引, tables 已解析的表映射, sfntTag 子字体签名, usedRunes 需保留的Unicode码点集合, varAxes 可变字体用户空间轴坐标
 // 返回: []byte 子集化或规范封装后的单face SFNT字节切片, error 头部格式或表区间错误
 func SubsetSFNTFaceTablesAtCoords(data []byte, faceIndex int, tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, varAxes map[string]float64) ([]byte, error) {
-	return SubsetSFNTFaceTablesAtCoordsWithLimit(data, faceIndex, tables, sfntTag, usedRunes, varAxes, 0)
-}
-
-// SubsetSFNTFaceTablesAtCoordsWithLimit 复用已解析SFNT表目录并按可配置SVG解压上限执行真子集化与可选可变轴静态烘焙
-// 入参: data 原始SFNT或TTC字节切片, faceIndex TTC集合零基字面索引, tables 已解析的表映射, sfntTag 子字体签名, usedRunes 需保留的Unicode码点集合, varAxes 可变字体用户空间轴坐标, maxSVGGzipBytes SVG gzip解压上限（0按表预算动态计算，负值不限）
-// 返回: []byte 子集化或规范封装后的单face SFNT字节切片, error 头部格式或表区间错误
-func SubsetSFNTFaceTablesAtCoordsWithLimit(data []byte, faceIndex int, tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, varAxes map[string]float64, maxSVGGzipBytes int64) ([]byte, error) {
 	if len(data) < 12 {
 		return nil, fmt.Errorf("truncated SFNT header")
 	}
@@ -108,27 +96,27 @@ func SubsetSFNTFaceTablesAtCoordsWithLimit(data []byte, faceIndex int, tables ma
 		return assembleSFNTChecked(tables, sfntTag)
 	}
 	if len(tables["CFF2"]) >= 5 {
-		out, cerr := subsetCFF2SFNT(tables, sfntTag, usedRunes, varAxes, maxSVGGzipBytes)
+		out, cerr := subsetCFF2SFNT(tables, sfntTag, usedRunes, varAxes)
 		if cerr == nil && len(out) > 0 {
 			return out, nil
 		}
 		return fallbackOriginal()
 	}
 	if len(tables["CFF "]) >= 4 {
-		out, cerr := subsetCFFSFNT(tables, sfntTag, usedRunes, maxSVGGzipBytes)
+		out, cerr := subsetCFFSFNT(tables, sfntTag, usedRunes)
 		if cerr == nil && len(out) > 0 {
 			return out, nil
 		}
 		return fallbackOriginal()
 	}
 	if len(tables["glyf"]) == 0 && (len(tables["CBDT"]) > 0 || len(tables["sbix"]) > 0 || len(tables["SVG "]) > 0) {
-		out, berr := subsetColorBitmapSFNT(tables, sfntTag, usedRunes, maxSVGGzipBytes)
+		out, berr := subsetColorBitmapSFNT(tables, sfntTag, usedRunes)
 		if berr == nil && len(out) > 0 {
 			return out, nil
 		}
 		return fallbackOriginal()
 	}
-	out, terr := subsetTrueTypeSFNT(tables, sfntTag, usedRunes, varAxes, maxSVGGzipBytes)
+	out, terr := subsetTrueTypeSFNT(tables, sfntTag, usedRunes, varAxes)
 	if terr == nil && len(out) > 0 {
 		return out, nil
 	}
@@ -156,7 +144,7 @@ func findFirstColorPayloadGID(tables map[string][]byte, numGlyphs int) (uint16, 
 		strikes := parseSBIXTable(sbix, numGlyphs)
 		for _, st := range strikes {
 			for g := 0; g < st.numGlyphs && g < numGlyphs; g++ {
-				if _, _, _, ok := st.lookup(uint16(g), 0); ok {
+				if _, _, _, ok := st.lookup(context.Background(), uint16(g), nil); ok {
 					return uint16(g), true
 				}
 			}
@@ -176,9 +164,9 @@ func findFirstColorPayloadGID(tables map[string][]byte, numGlyphs int) (uint16, 
 }
 
 // subsetColorBitmapSFNT 对无矢量轮廓的纯彩色位图或SVG字体执行真子集化
-// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合, maxSVGGzipBytes SVG gzip解压上限（0按表预算动态计算，负值不限）
+// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合
 // 返回: []byte 紧凑子集SFNT字节切片, error 缺失必需表或无有效彩色字形载荷错误
-func subsetColorBitmapSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, maxSVGGzipBytes int64) ([]byte, error) {
+func subsetColorBitmapSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool) ([]byte, error) {
 	head := tables["head"]
 	maxp := tables["maxp"]
 	hhea := tables["hhea"]
@@ -277,7 +265,7 @@ func subsetColorBitmapSFNT(tables map[string][]byte, sfntTag uint32, usedRunes m
 			outTables["post"] = newPost
 		}
 		subsetVerticalTables(tables, oldGIDs, oldToNew, nil, nil, outTables)
-		subsetOptionalLayoutAndColorTables(tables, numGlyphs, oldGIDs, oldToNew, false, nil, outTables, maxSVGGzipBytes)
+		subsetOptionalLayoutAndColorTables(tables, numGlyphs, oldGIDs, oldToNew, false, nil, outTables)
 		return outTables, nil
 	}
 	hasPayload := func(out map[string][]byte) bool {
@@ -303,9 +291,9 @@ func subsetColorBitmapSFNT(tables map[string][]byte, sfntTag uint32, usedRunes m
 }
 
 // subsetTrueTypeSFNT 对TrueType轮廓字体（含GSUB/GPOS/COLR v0/fvar+gvar静态烘焙）执行真子集化
-// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合, varAxes 可变字体用户空间轴坐标, maxSVGGzipBytes SVG gzip解压上限（0按表预算动态计算，负值不限）
+// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合, varAxes 可变字体用户空间轴坐标
 // 返回: []byte 紧凑子集TTF字节切片, error 格式或缺失必需表错误
-func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, varAxes map[string]float64, maxSVGGzipBytes int64) ([]byte, error) {
+func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool, varAxes map[string]float64) ([]byte, error) {
 	head := tables["head"]
 	maxp := tables["maxp"]
 	hhea := tables["hhea"]
@@ -409,11 +397,7 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		return nil, fmt.Errorf("subset glyph count %d exceeds uint16 limit", newNumGlyphs)
 	}
 	bakeGvar := variation != nil && variation.gvar != nil && len(varCoords) > 0
-	glyfBudget := subsetTableByteBudget(len(glyf))
-	initCap := newNumGlyphs*128 + 64
-	if uint64(initCap) > glyfBudget {
-		initCap = int(min(glyfBudget, uint64(1<<20)))
-	}
+	initCap := min(newNumGlyphs*128+64, 1<<20)
 	newGlyf := make([]byte, 0, initCap)
 	newLocaOffs := make([]uint32, newNumGlyphs+1)
 	var bakedXMin []int16
@@ -461,8 +445,8 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		}
 		alignedAdd := (uint64(len(raw)) + 3) &^ 3
 		curLen := uint64(len(newGlyf))
-		if alignedAdd > glyfBudget || curLen > glyfBudget-alignedAdd || curLen+alignedAdd > 0xFFFFFFFF || curLen+alignedAdd > uint64(math.MaxInt) {
-			return nil, fmt.Errorf("subset glyf table exceeds size limit")
+		if alignedAdd > subsetMaxTableBytes || curLen > subsetMaxTableBytes-alignedAdd || curLen+alignedAdd > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("subset glyf table exceeds uint32 offset limit")
 		}
 		newGlyf = append(newGlyf, raw...)
 		for len(newGlyf)&3 != 0 {
@@ -571,7 +555,7 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 	if isVar && !bakeStaticVar {
 		subsetDynamicVariableTables(tables, numGlyphs, oldGIDs, outTables)
 	}
-	subsetOptionalLayoutAndColorTables(tables, numGlyphs, oldGIDs, oldToNew, bakeStaticVar, varCoords, outTables, maxSVGGzipBytes)
+	subsetOptionalLayoutAndColorTables(tables, numGlyphs, oldGIDs, oldToNew, bakeStaticVar, varCoords, outTables)
 	return assembleSFNTChecked(outTables, sfntTag)
 }
 
@@ -652,7 +636,6 @@ func subsetGvarTable(gvarRaw []byte, origNumGlyphs int, oldGIDs []uint16) []byte
 	} else {
 		sharedCount = 0
 	}
-	gvarBudget := subsetTableByteBudget(len(gvarRaw))
 	var glyphDataBuf bytes.Buffer
 	offs := make([]uint32, newNum+1)
 	for newIdx, oldG := range oldGIDs {
@@ -669,7 +652,7 @@ func subsetGvarTable(gvarRaw []byte, origNumGlyphs int, oldGIDs []uint16) []byte
 					recLen++
 				}
 				curLen := uint64(glyphDataBuf.Len())
-				if recLen > gvarBudget || curLen > gvarBudget-recLen || curLen+recLen > 0xFFFFFFFF {
+				if recLen > 0xFFFFFFFF || curLen > 0xFFFFFFFF-recLen {
 					return nil
 				}
 				glyphDataBuf.Write(gv.data[st:ed])
@@ -693,7 +676,7 @@ func subsetGvarTable(gvarRaw []byte, origNumGlyphs int, oldGIDs []uint16) []byte
 	newSharedOff64 := uint64(20) + uint64(offTableLen)
 	newDataArrOff64 := newSharedOff64 + uint64(len(sharedBytes))
 	totalOut64 := newDataArrOff64 + uint64(glyphDataBuf.Len())
-	if newDataArrOff64 > 0xFFFFFFFF || totalOut64 > gvarBudget || totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
+	if newDataArrOff64 > 0xFFFFFFFF || totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
 		return nil
 	}
 	newSharedOff := int(newSharedOff64)
@@ -899,8 +882,7 @@ func bakeTrueTypeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []floa
 	}
 	nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
 	if nc > 0 {
-		var budget ttBudget
-		pts, endPts, err := decodeSimpleGlyph(raw, nc, &budget)
+		pts, endPts, err := decodeSimpleGlyph(raw, nc)
 		if err != nil {
 			return bytes.Clone(raw), nil
 		}
@@ -1432,8 +1414,8 @@ func subsetVerticalTables(tables map[string][]byte, oldGIDs []uint16, oldToNew m
 }
 
 // subsetOptionalLayoutAndColorTables 按新GID映射裁剪GDEF/GSUB/GPOS/kern及COLR(v0/v1)+CPAL/SVG/sbix/CBDT+CBLC全彩色表并写入输出表映射
-// 入参: tables 源字体表映射, origNumGlyphs 源字体总字形数, oldGIDs 升序保留旧GID列表, oldToNew 旧GID到新GID映射, bakeVar 是否静态烘焙可变COLR v1表, varCoords 归一化可变轴坐标切片, outTables 目标输出表映射, maxSVGGzipBytes SVG gzip解压上限（0按表预算动态计算，负值不限）
-func subsetOptionalLayoutAndColorTables(tables map[string][]byte, origNumGlyphs int, oldGIDs []uint16, oldToNew map[uint16]uint16, bakeVar bool, varCoords []float64, outTables map[string][]byte, maxSVGGzipBytes int64) {
+// 入参: tables 源字体表映射, origNumGlyphs 源字体总字形数, oldGIDs 升序保留旧GID列表, oldToNew 旧GID到新GID映射, bakeVar 是否静态烘焙可变COLR v1表, varCoords 归一化可变轴坐标切片, outTables 目标输出表映射
+func subsetOptionalLayoutAndColorTables(tables map[string][]byte, origNumGlyphs int, oldGIDs []uint16, oldToNew map[uint16]uint16, bakeVar bool, varCoords []float64, outTables map[string][]byte) {
 	if gdef := tables["GDEF"]; len(gdef) >= 12 {
 		if sub := subsetGDEFTable(gdef, oldGIDs, oldToNew); len(sub) > 0 {
 			outTables["GDEF"] = sub
@@ -1461,7 +1443,7 @@ func subsetOptionalLayoutAndColorTables(tables map[string][]byte, origNumGlyphs 
 		}
 	}
 	if svgTbl := tables["SVG "]; len(svgTbl) >= 10 {
-		if sub := subsetSVGTable(svgTbl, oldGIDs, oldToNew, maxSVGGzipBytes); len(sub) > 0 {
+		if sub := subsetSVGTable(svgTbl, oldGIDs, oldToNew); len(sub) > 0 {
 			outTables["SVG "] = sub
 		}
 	}
@@ -1790,28 +1772,6 @@ func sfntTableChecksum(b []byte) uint32 {
 		sum += binary.BigEndian.Uint32(tail[:])
 	}
 	return sum
-}
-
-// subsetTableByteBudget 根据原始表长度计算子集化输出表的防OOM字节预算
-// 入参: origLen 原始表字节长度
-// 返回: uint64 允许的最大子集化输出字节上限
-func subsetTableByteBudget(origLen int) uint64 {
-	maxLim := min(subsetMaxTableBytes, uint64(math.MaxInt))
-	if origLen <= 0 {
-		return subsetMinTableBudget
-	}
-	u := uint64(origLen)
-	if u > maxLim/subsetTableBudgetFactor {
-		return maxLim
-	}
-	b := u * subsetTableBudgetFactor
-	if b < subsetMinTableBudget {
-		return subsetMinTableBudget
-	}
-	if b > maxLim {
-		return maxLim
-	}
-	return b
 }
 
 // hasOverlappingSFNTTables 检测SFNT或TTC指定字面目录内是否存在重叠的非空表字节区间

@@ -25,14 +25,13 @@ import (
 	"time"
 )
 
-// Excel原生模板引擎默认定界符、占位符词元种类与反射解引用防环深度常量
+// Excel原生模板引擎默认定界符与占位符词元种类常量
 const (
 	xlsxTplDefaultOpenDelim  = "{{"
 	xlsxTplDefaultCloseDelim = "}}"
 	xlsxTplTokenScalar       = xlsxTplTokenKind(iota)
 	xlsxTplTokenBlockStart
 	xlsxTplTokenBlockEnd
-	xlsxTplMaxDerefDepth = 64
 )
 
 // WorkbookTemplateFieldArgs 封装Excel原生模板填充单字段拦截回调的上下文与覆盖值（工作表名、页眉页脚、表格列名/汇总标签、图表与矢量形状场景下Row与Col均为-1）
@@ -220,12 +219,12 @@ func xlsxTplScanTokens(text, openDelim, closeDelim string) []xlsxTplToken {
 // 入参: cell 待读取单元格
 // 返回: string 单元格纯文本
 func xlsxTplCellPlainText(cell Cell) string {
-	if cell.Formula != "" || strings.EqualFold(cell.FormulaType, "shared") || cell.IsSpill {
+	if cell.formula() != "" || strings.EqualFold(cell.formulaType(), "shared") || cell.IsSpill {
 		return ""
 	}
-	if len(cell.RichText) > 0 {
+	if rich := cell.richText(); len(rich) > 0 {
 		var sb strings.Builder
-		for _, r := range cell.RichText {
+		for _, r := range rich {
 			sb.WriteString(r.Text)
 		}
 		return sb.String()
@@ -297,7 +296,9 @@ func xlsxTplDerefValue(v any) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	rv := reflect.ValueOf(v)
-	for depth := 0; depth < xlsxTplMaxDerefDepth; depth++ {
+	var firstPtr uintptr
+	var seen map[uintptr]struct{}
+	for {
 		if !rv.IsValid() {
 			return reflect.Value{}, false
 		}
@@ -308,9 +309,24 @@ func xlsxTplDerefValue(v any) (reflect.Value, bool) {
 		if rv.IsNil() {
 			return reflect.Value{}, false
 		}
+		if k == reflect.Pointer {
+			ptr := rv.Pointer()
+			if firstPtr == 0 {
+				firstPtr = ptr
+			} else if ptr == firstPtr {
+				return reflect.Value{}, false
+			} else {
+				if seen == nil {
+					seen = map[uintptr]struct{}{firstPtr: {}}
+				}
+				if _, dup := seen[ptr]; dup {
+					return reflect.Value{}, false
+				}
+				seen[ptr] = struct{}{}
+			}
+		}
 		rv = rv.Elem()
 	}
-	return reflect.Value{}, false
 }
 
 // xlsxTplLookupStructField 在结构体（含匿名嵌入结构体）中按json标签与字段名查找导出字段值
@@ -532,7 +548,9 @@ func xlsxTplExtractSlice(val any) ([]any, bool) {
 		return nil, false
 	}
 	rv := reflect.ValueOf(val)
-	for depth := 0; depth < xlsxTplMaxDerefDepth; depth++ {
+	var firstPtr uintptr
+	var seen map[uintptr]struct{}
+	for {
 		if !rv.IsValid() {
 			return nil, false
 		}
@@ -542,6 +560,20 @@ func xlsxTplExtractSlice(val any) ([]any, bool) {
 					return []any{}, true
 				}
 				return nil, false
+			}
+			ptr := rv.Pointer()
+			if firstPtr == 0 {
+				firstPtr = ptr
+			} else if ptr == firstPtr {
+				return nil, false
+			} else {
+				if seen == nil {
+					seen = map[uintptr]struct{}{firstPtr: {}}
+				}
+				if _, dup := seen[ptr]; dup {
+					return nil, false
+				}
+				seen[ptr] = struct{}{}
 			}
 			rv = rv.Elem()
 			continue
@@ -983,11 +1015,14 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		st = existing.Style.Clone()
 	}
 	cell := Cell{
-		FormulaSharedIndex: -1,
-		LinkURI:            existing.LinkURI,
-		LinkLocation:       existing.LinkLocation,
-		LinkTooltip:        existing.LinkTooltip,
-		Style:              st,
+		Style: st,
+	}
+	if existing.linkURI() != "" || existing.linkLocation() != "" || existing.linkTooltip() != "" {
+		ext := cell.ensureExtra()
+		ext.FormulaSharedIndex = -1
+		ext.LinkURI = existing.linkURI()
+		ext.LinkLocation = existing.linkLocation()
+		ext.LinkTooltip = existing.linkTooltip()
 	}
 	date1904 := s.isDate1904()
 	numFmt := ""
@@ -1001,7 +1036,11 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		cell.Raw = raw
 		fv := xlsxFormatNumberFull(f, numFmtID, numFmt, date1904, nil)
 		cell.Text = fv.text
-		cell.NumColor = fv.color
+		if fv.color != nil {
+			cell.ensureExtra().NumColor = fv.color
+		} else if cell.Extra != nil {
+			cell.Extra.NumColor = nil
+		}
 	}
 	applyStr := func(str string) {
 		cell.Type = CellString
@@ -1009,7 +1048,11 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		if numFmt != "" {
 			fv := xlsxFormatTextValue(str, numFmt, nil)
 			cell.Text = fv.text
-			cell.NumColor = fv.color
+			if fv.color != nil {
+				cell.ensureExtra().NumColor = fv.color
+			} else if cell.Extra != nil {
+				cell.Extra.NumColor = nil
+			}
 		} else {
 			cell.Text = str
 		}
@@ -1045,14 +1088,20 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		}
 		fv := xlsxFormatNumberFull(serial, numFmtID, numFmt, date1904, nil)
 		cell.Text = fv.text
-		cell.NumColor = fv.color
+		if fv.color != nil {
+			cell.ensureExtra().NumColor = fv.color
+		} else if cell.Extra != nil {
+			cell.Extra.NumColor = nil
+		}
 	}
 	applyImage := func(img CellImage) {
 		cell.Type = CellEmpty
 		cell.Raw = ""
 		cell.Text = ""
-		cell.RichText = nil
-		cell.NumColor = nil
+		if cell.Extra != nil {
+			cell.Extra.RichText = nil
+			cell.Extra.NumColor = nil
+		}
 		if len(img.Data) == 0 {
 			return
 		}
@@ -1061,7 +1110,7 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		if cp.Format == "" {
 			cp.Format, _ = detectMediaExtAndMIME(cp.Data, "png")
 		}
-		cell.Image = &cp
+		cell.ensureExtra().Image = &cp
 	}
 	switch v := val.(type) {
 	case nil:
@@ -1265,8 +1314,8 @@ func xlsxTplApplyCellTemplate(s *Sheet, row, col int, cell Cell, scope *xlsxTplS
 	if !changed {
 		return
 	}
-	if len(cell.RichText) > 0 {
-		newRuns, richPlain := xlsxTplReplaceRichRuns(cell.RichText, repls, len(opt.OpenDelim))
+	if rich := cell.richText(); len(rich) > 0 {
+		newRuns, richPlain := xlsxTplReplaceRichRuns(rich, repls, len(opt.OpenDelim))
 		if richPlain == "" {
 			xlsxTplWriteTypedCell(s, row, col, cell, nil)
 			return
@@ -1304,14 +1353,17 @@ func xlsxTplStripTokenFromCell(cell Cell, rawTag, openDelim string) (Cell, bool)
 		return cell, false
 	}
 	repl := []xlsxTplSpanRepl{{start: idx, end: idx + len(rawTag), newText: ""}}
-	if len(cell.RichText) > 0 {
-		newRuns, newPlain := xlsxTplReplaceRichRuns(cell.RichText, repl, len(openDelim))
+	if rich := cell.richText(); len(rich) > 0 {
+		newRuns, newPlain := xlsxTplReplaceRichRuns(rich, repl, len(openDelim))
 		if newPlain == "" {
 			cell.Type = CellEmpty
 			cell.Raw = ""
 			cell.Text = ""
-			cell.RichText = nil
-			cell.NumColor = nil
+			if cell.Extra != nil {
+				cell.Extra = xlsxCloneCellExtra(cell.Extra)
+				cell.Extra.RichText = nil
+				cell.Extra.NumColor = nil
+			}
 			return cell, true
 		}
 		return xlsxApplyReplacedCell(cell, newPlain, newRuns), true
@@ -1321,8 +1373,11 @@ func xlsxTplStripTokenFromCell(cell Cell, rawTag, openDelim string) (Cell, bool)
 		cell.Type = CellEmpty
 		cell.Raw = ""
 		cell.Text = ""
-		cell.RichText = nil
-		cell.NumColor = nil
+		if cell.Extra != nil {
+			cell.Extra = xlsxCloneCellExtra(cell.Extra)
+			cell.Extra.RichText = nil
+			cell.Extra.NumColor = nil
+		}
 		return cell, true
 	}
 	return xlsxApplyReplacedCell(cell, newPlain, nil), true
@@ -1338,7 +1393,7 @@ func xlsxTplIsControlOnlyRow(s *Sheet, row, tagCol int, rawTag, openDelim string
 			stripped, _ := xlsxTplStripTokenFromCell(cell, rawTag, openDelim)
 			cell = stripped
 		}
-		if cell.Formula != "" || strings.EqualFold(cell.FormulaType, "shared") || cell.Image != nil || cell.IsCheckbox || cell.RichValue != nil {
+		if cell.formula() != "" || strings.EqualFold(cell.formulaType(), "shared") || cell.image() != nil || cell.IsCheckbox || cell.richValue() != nil {
 			return false
 		}
 		if cell.Type == CellNumber || cell.Type == CellBool || cell.Type == CellDate || cell.Type == CellError {
@@ -2385,12 +2440,13 @@ func xlsxTplSnapshotTemplateRows(s *Sheet, tplStart, tplEnd int, masters map[int
 				cp := xlsxCloneCell(cell)
 				resolved, wasShared := xlsxResolveSharedCellFormula(masters, r, c, cp)
 				if resolved != "" {
-					cp.Formula = resolved
+					ext := cp.ensureExtra()
+					ext.Formula = resolved
 					if wasShared {
-						cp.FormulaType = ""
-						cp.FormulaRef = ""
-						cp.FormulaSharedIndex = -1
-						cp.sharedShiftedFormula = ""
+						ext.FormulaType = ""
+						ext.FormulaRef = ""
+						ext.FormulaSharedIndex = -1
+						ext.sharedShiftedFormula = ""
 					}
 				}
 				snap.cells[c] = cp
@@ -2544,28 +2600,31 @@ func xlsxTplExpandRegion(ctx context.Context, s *Sheet, tplStart, tplEnd int, lo
 				}
 				resolved, wasShared := xlsxResolveSharedCellFormula(selfMasters, r, c, cell)
 				if resolved != "" {
-					cell.Formula = xlsxTplRewriteFormula(resolved, targetName, targetName, tplStart, tplEnd, count, false, true, rewriteCtx)
+					ext := cell.ensureExtra()
+					ext.Formula = xlsxTplRewriteFormula(resolved, targetName, targetName, tplStart, tplEnd, count, false, true, rewriteCtx)
 					if wasShared {
-						cell.FormulaType = ""
-						cell.FormulaRef = ""
-						cell.FormulaSharedIndex = -1
-						cell.sharedShiftedFormula = ""
+						ext.FormulaType = ""
+						ext.FormulaRef = ""
+						ext.FormulaSharedIndex = -1
+						ext.sharedShiftedFormula = ""
 					}
 				}
-				if cell.LinkLocation != "" {
-					cell.LinkLocation = xlsxTplRewriteFormula(cell.LinkLocation, targetName, targetName, tplStart, tplEnd, count, false, false, rewriteCtx)
-				}
-				if cell.SpillRef != "" {
-					cell.SpillRef = ""
-					if cell.DynamicArray {
-						cell.FormulaRef = ""
+				if cell.Extra != nil {
+					if cell.Extra.LinkLocation != "" {
+						cell.Extra.LinkLocation = xlsxTplRewriteFormula(cell.Extra.LinkLocation, targetName, targetName, tplStart, tplEnd, count, false, false, rewriteCtx)
 					}
-				} else if cell.FormulaRef != "" {
-					if m, ok := xlsxParseRangeRef(cell.FormulaRef); ok {
-						if adj, valid := xlsxTplAdjustCellRange(m, tplStart, tplEnd, count); valid {
-							cell.FormulaRef = xlsxFormatRangeRef(adj)
-						} else {
-							cell.FormulaRef = ""
+					if cell.Extra.SpillRef != "" {
+						cell.Extra.SpillRef = ""
+						if cell.DynamicArray {
+							cell.Extra.FormulaRef = ""
+						}
+					} else if cell.Extra.FormulaRef != "" {
+						if m, ok := xlsxParseRangeRef(cell.Extra.FormulaRef); ok {
+							if adj, valid := xlsxTplAdjustCellRange(m, tplStart, tplEnd, count); valid {
+								cell.Extra.FormulaRef = xlsxFormatRangeRef(adj)
+							} else {
+								cell.Extra.FormulaRef = ""
+							}
 						}
 					}
 				}
@@ -2951,20 +3010,21 @@ func xlsxTplExpandRegion(ctx context.Context, s *Sheet, tplStart, tplEnd int, lo
 						if resolved != "" {
 							nf := xlsxTplRewriteFormula(resolved, oName, targetName, tplStart, tplEnd, count, false, true, rewriteCtx)
 							if nf != resolved {
-								cell.Formula = nf
+								ext := cell.ensureExtra()
+								ext.Formula = nf
 								if wasShared {
-									cell.FormulaType = ""
-									cell.FormulaRef = ""
-									cell.FormulaSharedIndex = -1
-									cell.sharedShiftedFormula = ""
+									ext.FormulaType = ""
+									ext.FormulaRef = ""
+									ext.FormulaSharedIndex = -1
+									ext.sharedShiftedFormula = ""
 								}
 								changed = true
 							}
 						}
-						if cell.LinkLocation != "" {
-							nl := xlsxTplRewriteFormula(cell.LinkLocation, oName, targetName, tplStart, tplEnd, count, false, false, rewriteCtx)
-							if nl != cell.LinkLocation {
-								cell.LinkLocation = nl
+						if cell.linkLocation() != "" {
+							nl := xlsxTplRewriteFormula(cell.linkLocation(), oName, targetName, tplStart, tplEnd, count, false, false, rewriteCtx)
+							if nl != cell.linkLocation() {
+								cell.ensureExtra().LinkLocation = nl
 								changed = true
 							}
 						}
@@ -3188,33 +3248,34 @@ func xlsxTplExpandRegion(ctx context.Context, s *Sheet, tplStart, tplEnd int, lo
 			colKeys := xlsxSortedColKeys(snap.cells)
 			for _, col := range colKeys {
 				cp := xlsxCloneCell(snap.cells[col])
-				if cp.Formula != "" {
-					baseFormula := cp.Formula
+				if cp.formula() != "" {
+					ext := cp.ensureExtra()
+					baseFormula := ext.Formula
 					if delta != 0 {
 						baseFormula = xlsxTplRewriteFormula(baseFormula, targetName, targetName, tplStart, tplEnd, count, true, false, rewriteCtx)
 					}
 					if rowOff != 0 {
 						baseFormula = xlsxShiftFormulaWithCtx(baseFormula, rowOff, 0, rewriteCtx)
 					}
-					cp.Formula = baseFormula
-					cp.SpillRef = ""
+					ext.Formula = baseFormula
+					ext.SpillRef = ""
 					if cp.DynamicArray {
-						cp.FormulaRef = ""
-					} else if cp.FormulaRef != "" && rowOff != 0 {
-						if rng, ok := xlsxParseRangeRef(cp.FormulaRef); ok {
+						ext.FormulaRef = ""
+					} else if ext.FormulaRef != "" && rowOff != 0 {
+						if rng, ok := xlsxParseRangeRef(ext.FormulaRef); ok {
 							rng.StartRow += rowOff
 							rng.EndRow += rowOff
-							cp.FormulaRef = xlsxFormatRangeRef(rng)
+							ext.FormulaRef = xlsxFormatRangeRef(rng)
 						}
 					}
-					if cp.LinkLocation != "" && delta != 0 {
-						cp.LinkLocation = xlsxTplRewriteFormula(cp.LinkLocation, targetName, targetName, tplStart, tplEnd, count, true, false, rewriteCtx)
+					if ext.LinkLocation != "" && delta != 0 {
+						ext.LinkLocation = xlsxTplRewriteFormula(ext.LinkLocation, targetName, targetName, tplStart, tplEnd, count, true, false, rewriteCtx)
 					}
 					s.SetCell(dstRow, col, cp)
 					continue
 				}
-				if cp.LinkLocation != "" && delta != 0 {
-					cp.LinkLocation = xlsxTplRewriteFormula(cp.LinkLocation, targetName, targetName, tplStart, tplEnd, count, true, false, rewriteCtx)
+				if cp.linkLocation() != "" && delta != 0 {
+					cp.ensureExtra().LinkLocation = xlsxTplRewriteFormula(cp.linkLocation(), targetName, targetName, tplStart, tplEnd, count, true, false, rewriteCtx)
 				}
 				s.SetCell(dstRow, col, cp)
 				xlsxTplApplyCellTemplate(s, dstRow, col, cp, recScope, opt)

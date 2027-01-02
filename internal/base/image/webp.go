@@ -526,10 +526,10 @@ func probeWebP(data []byte) (Info, error) {
 	return Info{Format: "webp", Width: w, Height: h, DPIX: dpiX, DPIY: dpiY}, nil
 }
 
-// decodeWebPWithLimits 按指定上下文与资源上限解码VP8L无损或VP8有损关键帧及动画首帧WebP为预乘*image.RGBA
-// 入参: ctx 取消上下文, data WebP原始字节切片, lim 规范化后的资源上限
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码、限额或取消错误
-func decodeWebPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (*stdimg.RGBA, Info, error) {
+// decodeWebP 按指定上下文解码VP8L无损或VP8有损关键帧及动画首帧WebP为预乘*image.RGBA
+// 入参: ctx 取消上下文, data WebP原始字节切片
+// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码或取消错误
+func decodeWebP(ctx context.Context, data []byte) (*stdimg.RGBA, Info, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -540,14 +540,14 @@ func decodeWebPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	if err != nil {
 		return nil, Info{}, err
 	}
-	if err := checkDecodeDimensionsWithLimits(c.width, c.height, lim); err != nil {
+	if err := checkDecodeDimensions(c.width, c.height); err != nil {
 		return nil, Info{}, err
 	}
 	var rgba *stdimg.RGBA
 	if len(c.vp8l) > 0 {
-		rgba, err = decodeVP8LWithLimits(ctx, c.vp8l, lim)
+		rgba, err = decodeVP8L(ctx, c.vp8l)
 	} else if len(c.vp8) > 0 {
-		rgba, err = decodeVP8KeyframeWithLimits(ctx, c.vp8, c.alph, lim)
+		rgba, err = decodeVP8Keyframe(ctx, c.vp8, c.alph)
 	} else {
 		return nil, Info{}, fmt.Errorf("missing webp bitstream chunk")
 	}
@@ -669,10 +669,10 @@ func vp8lSubsampleSize(size, bits int) int {
 	return (size + (1 << bits) - 1) >> bits
 }
 
-// decodeVP8LWithLimits 按指定上下文与资源上限解码完整VP8L无损位流为预乘*image.RGBA
-// 入参: ctx 取消上下文, data VP8L块载荷字节切片, lim 规范化后的资源上限
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 签名、版本、限额、取消或解码错误
-func decodeVP8LWithLimits(ctx context.Context, data []byte, lim resolvedLimits) (*stdimg.RGBA, error) {
+// decodeVP8L 按指定上下文解码完整VP8L无损位流为预乘*image.RGBA
+// 入参: ctx 取消上下文, data VP8L块载荷字节切片
+// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 签名、版本、取消或解码错误
+func decodeVP8L(ctx context.Context, data []byte) (*stdimg.RGBA, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -689,11 +689,11 @@ func decodeVP8LWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	if version != 0 {
 		return nil, fmt.Errorf("unsupported vp8l version %d", version)
 	}
-	if err := checkDecodeAmplificationWithLimits(width, height, len(data)-5, maxVP8LAmplifyPixelsPerByte, lim); err != nil {
+	if err := checkDecodeDimensions(width, height); err != nil {
 		return nil, err
 	}
 	br := &vp8lBitReader{data: data[5:]}
-	pix, err := decodeVP8LStreamWithLimits(ctx, br, width, height, true, lim)
+	pix, err := decodeVP8LStream(ctx, br, width, height, true)
 	if err != nil {
 		return nil, err
 	}
@@ -722,14 +722,14 @@ func decodeVP8LWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 	return dst, nil
 }
 
-// decodeVP8LStreamWithLimits 按指定上下文与资源上限解码VP8L顶层或子图像素流
-// 入参: ctx 取消上下文, br VP8L位读取器, width 图像像素宽度, height 图像像素高度, topLevel 是否为顶层图像流, lim 规范化后的资源上限
-// 返回: []uint32 解码后的ARGB像素数组, error 位流、限额、取消或变换解码错误
-func decodeVP8LStreamWithLimits(ctx context.Context, br *vp8lBitReader, width, height int, topLevel bool, lim resolvedLimits) ([]uint32, error) {
+// decodeVP8LStream 按指定上下文解码VP8L顶层或子图像素流
+// 入参: ctx 取消上下文, br VP8L位读取器, width 图像像素宽度, height 图像像素高度, topLevel 是否为顶层图像流
+// 返回: []uint32 解码后的ARGB像素数组, error 位流、取消或变换解码错误
+func decodeVP8LStream(ctx context.Context, br *vp8lBitReader, width, height int, topLevel bool) ([]uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := checkDecodeDimensionsWithLimits(width, height, lim); err != nil {
+	if err := checkDecodeDimensions(width, height); err != nil {
 		return nil, err
 	}
 	curW := width
@@ -760,7 +760,7 @@ func decodeVP8LStreamWithLimits(ctx context.Context, br *vp8lBitReader, width, h
 				}
 				tw := vp8lSubsampleSize(curW, sizeBits)
 				th := vp8lSubsampleSize(height, sizeBits)
-				tpix, err := decodeVP8LStreamWithLimits(ctx, br, tw, th, false, lim)
+				tpix, err := decodeVP8LStream(ctx, br, tw, th, false)
 				if err != nil {
 					return nil, err
 				}
@@ -782,7 +782,7 @@ func decodeVP8LStreamWithLimits(ctx context.Context, br *vp8lBitReader, width, h
 				if br.eof {
 					return nil, fmt.Errorf("truncated vp8l palette header")
 				}
-				palPix, err := decodeVP8LStreamWithLimits(ctx, br, palSize, 1, false, lim)
+				palPix, err := decodeVP8LStream(ctx, br, palSize, 1, false)
 				if err != nil {
 					return nil, err
 				}
@@ -838,7 +838,7 @@ func decodeVP8LStreamWithLimits(ctx context.Context, br *vp8lBitReader, width, h
 			mw := vp8lSubsampleSize(curW, huffBits)
 			mh := vp8lSubsampleSize(height, huffBits)
 			var err error
-			huffMeta, err = decodeVP8LStreamWithLimits(ctx, br, mw, mh, false, lim)
+			huffMeta, err = decodeVP8LStream(ctx, br, mw, mh, false)
 			if err != nil {
 				return nil, err
 			}
@@ -877,13 +877,8 @@ func decodeVP8LStreamWithLimits(ctx context.Context, br *vp8lBitReader, width, h
 		}
 	}
 	totalPixels64, ok := mulUint64(uint64(curW), uint64(height))
-	if !ok || totalPixels64 > uint64(math.MaxInt) || (lim.checkPixels && totalPixels64 > lim.maxPixels) || (lim.checkMemory && totalPixels64 > lim.maxMemory/4) {
-		return nil, fmt.Errorf("%w: vp8l pixel buffer exceeds limit", ErrLimitExceeded)
-	}
-	if topLevel {
-		if err := checkDecodeAmplificationWithLimits(curW, height, len(br.data), maxVP8LPackedPixelsPerByte, lim); err != nil {
-			return nil, err
-		}
+	if !ok || totalPixels64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("vp8l pixel buffer overflow")
 	}
 	totalPixels := int(totalPixels64)
 	pix := make([]uint32, totalPixels)
@@ -1408,23 +1403,16 @@ func applyVP8LInverseTransform(pix []uint32, tr vp8lTransform) []uint32 {
 }
 
 // decodeWebPAlpha 解码WebP ALPH块的Alpha平面（支持未压缩与VP8L压缩及4种行滤波）
-// 入参: alph ALPH块载荷字节切片, width 图像像素宽度, height 图像像素高度
-// 返回: []uint8 还原后的Alpha通道字节平面, error 压缩或截断错误
-func decodeWebPAlpha(alph []byte, width, height int) ([]uint8, error) {
-	return decodeWebPAlphaWithLimits(context.Background(), alph, width, height, resolveDecodeLimits(0, 0))
-}
-
-// decodeWebPAlphaWithLimits 按指定上下文与资源上限解码WebP ALPH块的Alpha平面
-// 入参: ctx 取消上下文, alph ALPH块载荷字节切片, width 图像像素宽度, height 图像像素高度, lim 规范化后的资源上限
-// 返回: []uint8 还原后的Alpha通道字节平面, error 压缩、限额、取消或截断错误
-func decodeWebPAlphaWithLimits(ctx context.Context, alph []byte, width, height int, lim resolvedLimits) ([]uint8, error) {
+// 入参: ctx 取消上下文, alph ALPH块载荷字节切片, width 图像像素宽度, height 图像像素高度
+// 返回: []uint8 还原后的Alpha通道字节平面, error 压缩、取消或截断错误
+func decodeWebPAlpha(ctx context.Context, alph []byte, width, height int) ([]uint8, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(alph) < 1 {
 		return nil, fmt.Errorf("empty webp alpha chunk")
 	}
-	if err := checkDecodeDimensionsWithLimits(width, height, lim); err != nil {
+	if err := checkDecodeDimensions(width, height); err != nil {
 		return nil, err
 	}
 	comp := alph[0] & 0x03
@@ -1439,11 +1427,8 @@ func decodeWebPAlphaWithLimits(ctx context.Context, alph []byte, width, height i
 		plane = make([]uint8, total)
 		copy(plane, alph[1:1+total])
 	case 1:
-		if err := checkDecodeAmplificationWithLimits(width, height, len(alph)-1, maxVP8LAmplifyPixelsPerByte, lim); err != nil {
-			return nil, err
-		}
 		br := &vp8lBitReader{data: alph[1:]}
-		pix, err := decodeVP8LStreamWithLimits(ctx, br, width, height, true, lim)
+		pix, err := decodeVP8LStream(ctx, br, width, height, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1999,10 +1984,10 @@ func vp8PredictSub4x4(plane []uint8, stride, planeW, x, y, mbTopY, mode int) {
 	}
 }
 
-// decodeVP8KeyframeWithLimits 按指定上下文与资源上限解码RFC 6386 VP8关键帧及可选ALPH通道为预乘*image.RGBA
-// 入参: ctx 取消上下文, data VP8块载荷字节切片, alph 可选ALPH块载荷字节切片, lim 规范化后的资源上限
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 帧头、限额、取消或分区解码错误
-func decodeVP8KeyframeWithLimits(ctx context.Context, data, alph []byte, lim resolvedLimits) (*stdimg.RGBA, error) {
+// decodeVP8Keyframe 按指定上下文解码RFC 6386 VP8关键帧及可选ALPH通道为预乘*image.RGBA
+// 入参: ctx 取消上下文, data VP8块载荷字节切片, alph 可选ALPH块载荷字节切片
+// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 帧头、取消或分区解码错误
+func decodeVP8Keyframe(ctx context.Context, data, alph []byte) (*stdimg.RGBA, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2021,7 +2006,7 @@ func decodeVP8KeyframeWithLimits(ctx context.Context, data, alph []byte, lim res
 	}
 	width := int(binary.LittleEndian.Uint16(data[6:8]) & 0x3FFF)
 	height := int(binary.LittleEndian.Uint16(data[8:10]) & 0x3FFF)
-	if err := checkDecodeDimensionsWithLimits(width, height, lim); err != nil {
+	if err := checkDecodeDimensions(width, height); err != nil {
 		return nil, err
 	}
 	firstPartSize := int(tag >> 5)
@@ -2170,8 +2155,8 @@ func decodeVP8KeyframeWithLimits(ctx context.Context, data, alph []byte, lim res
 	}
 	yBytes64, ok1 := mulUint64(mbCount64, 256)
 	uvBytes64, ok2 := mulUint64(mbCount64, 64)
-	if !ok1 || !ok2 || yBytes64 > uint64(math.MaxInt) || (lim.checkMemory && (yBytes64 > lim.maxMemory || uvBytes64 > lim.maxMemory/2 || yBytes64+uvBytes64*2 > lim.maxMemory)) {
-		return nil, fmt.Errorf("%w: vp8 plane buffer exceeds limit", ErrLimitExceeded)
+	if !ok1 || !ok2 || yBytes64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("vp8 plane buffer overflow")
 	}
 	yStride := mbCols * 16
 	uvStride := mbCols * 8
@@ -2346,7 +2331,7 @@ func decodeVP8KeyframeWithLimits(ctx context.Context, data, alph []byte, lim res
 	var alphaPlane []uint8
 	if len(alph) > 0 {
 		var aerr error
-		alphaPlane, aerr = decodeWebPAlphaWithLimits(ctx, alph, width, height, lim)
+		alphaPlane, aerr = decodeWebPAlpha(ctx, alph, width, height)
 		if aerr != nil {
 			return nil, aerr
 		}

@@ -188,13 +188,18 @@ type type2VM struct {
 	width       float64
 	nominal     float64
 	widthOnly   bool
-	steps       int
 	seacDepth   int
 	traceOnly   bool
 	usedRandom  bool
 	usedGlobal  []bool
 	usedLocal   []bool
 	onSeacGID   func(uint16)
+}
+
+// cffActiveSubr 维护Type2子程序调用链的活跃帧以零堆分配方式检测循环引用
+type cffActiveSubr struct {
+	parent *cffActiveSubr
+	key    uint64
 }
 
 // parseBareCFFFace 解析裸CFF字体程序并构造Face
@@ -1023,7 +1028,7 @@ func (p *cffProgram) advance(gid uint16, baseMat [6]float64) (float64, float64, 
 		nominal:     priv.nominalWidth,
 		widthOnly:   true,
 	}
-	_, _ = vm.exec(p.charStrings[gid], 0)
+	_, _ = vm.exec(p.charStrings[gid], nil)
 	return vm.width, mat[0], true
 }
 
@@ -1048,7 +1053,7 @@ func (p *cffProgram) outlineWithVariation(gid uint16, baseMat [6]float64, coords
 		width:       priv.defaultWidth,
 		nominal:     priv.nominalWidth,
 	}
-	if _, err := vm.exec(p.charStrings[gid], 0); err != nil {
+	if _, err := vm.exec(p.charStrings[gid], nil); err != nil {
 		return gfxgo.Path{}, err
 	}
 	if vm.open {
@@ -1141,7 +1146,7 @@ func (p *cffProgram) bakeCFF2CharString(gid uint16, coords []float64) ([]byte, e
 		isCFF2:      true,
 		vsIndex:     priv.vsIndex,
 	}
-	if _, err := vm.exec(cs, 0); err != nil {
+	if _, err := vm.exec(cs, nil); err != nil {
 		return nil, err
 	}
 	return rec.buf, nil
@@ -1243,17 +1248,10 @@ func (vm *type2VM) takeWidth(wantEven bool, extra int) {
 }
 
 // exec 解释执行Type2字形字节码
-// 入参: code Type2字节码切片, depth 当前子程序递归深度
-// 返回: bool 是否遇到endchar提前结束, error 字节码解析或执行预算错误
-func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
-	if depth > 16 {
-		return false, fmt.Errorf("Type2 subroutine recursion limit")
-	}
+// 入参: code Type2字节码切片, active 当前子程序调用链活跃帧
+// 返回: bool 是否遇到endchar提前结束, error 字节码解析或循环调用错误
+func (vm *type2VM) exec(code []byte, active *cffActiveSubr) (bool, error) {
 	for pc := 0; pc < len(code); {
-		vm.steps++
-		if vm.steps > 1<<18 {
-			return false, fmt.Errorf("Type2 execution budget exceeded")
-		}
 		b := code[pc]
 		pc++
 		if b >= 32 || b == 28 {
@@ -1466,7 +1464,14 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < len(vm.usedLocal) {
 				vm.usedLocal[idx] = true
 			}
-			done, err := vm.exec(vm.localSubrs[idx], depth+1)
+			key := uint64(idx)
+			for a := active; a != nil; a = a.parent {
+				if a.key == key {
+					return false, fmt.Errorf("Type2 cyclic local subroutine call")
+				}
+			}
+			frame := cffActiveSubr{parent: active, key: key}
+			done, err := vm.exec(vm.localSubrs[idx], &frame)
 			if err != nil || done {
 				return done, err
 			}
@@ -1482,7 +1487,14 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < len(vm.usedGlobal) {
 				vm.usedGlobal[idx] = true
 			}
-			done, err := vm.exec(vm.globalSubrs[idx], depth+1)
+			key := uint64(1)<<63 | uint64(idx)
+			for a := active; a != nil; a = a.parent {
+				if a.key == key {
+					return false, fmt.Errorf("Type2 cyclic global subroutine call")
+				}
+			}
+			frame := cffActiveSubr{parent: active, key: key}
+			done, err := vm.exec(vm.globalSubrs[idx], &frame)
 			if err != nil || done {
 				return done, err
 			}
@@ -1604,7 +1616,7 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 			mat:         vm.mat,
 			seacDepth:   vm.seacDepth,
 		}
-		if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
+		if _, err := sub.exec(vm.prog.charStrings[gid], nil); err == nil {
 			if sub.open {
 				sub.pb.Close()
 			}
@@ -1620,7 +1632,7 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 			mat:         shiftMat,
 			seacDepth:   vm.seacDepth,
 		}
-		if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
+		if _, err := sub.exec(vm.prog.charStrings[gid], nil); err == nil {
 			if sub.open {
 				sub.pb.Close()
 			}

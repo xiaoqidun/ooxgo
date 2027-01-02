@@ -65,7 +65,6 @@ type ValidateOptions struct {
 type opcValidateSource struct {
 	roPkg       *opcPackage
 	rwPkg       *OPCPackage
-	maxDepth    int
 	dupEntries  []string
 	allParts    []string
 	partSet     map[string]bool
@@ -196,7 +195,6 @@ func newValidateSourceFromReadOnly(pkg *opcPackage) *opcValidateSource {
 	}
 	return &opcValidateSource{
 		roPkg:       pkg,
-		maxDepth:    pkg.maxDepth,
 		dupEntries:  dups,
 		allParts:    names,
 		partSet:     partSet,
@@ -297,7 +295,6 @@ func newValidateSourceFromOPCPackageLocked(pkg *OPCPackage) *opcValidateSource {
 	}
 	return &opcValidateSource{
 		rwPkg:       pkg,
-		maxDepth:    pkg.maxDepthLocked(),
 		dupEntries:  dupEntries,
 		allParts:    allParts,
 		partSet:     partSet,
@@ -404,11 +401,11 @@ func validateContentTypes(src *opcValidateSource, warnOrErr ValidationSeverity, 
 		addIssue(ValidationError, "missingContentTypes", "[Content_Types].xml", "", fmt.Sprintf("读取[Content_Types].xml失败: %v", err))
 		return
 	}
-	if werr := validateStrictXMLBytes(ctData, src.maxDepth); werr != nil {
+	if werr := validateStrictXMLBytes(ctData); werr != nil {
 		addIssue(ValidationError, "malformedXML", "[Content_Types].xml", "", fmt.Sprintf("[Content_Types].xml格式非法: %v", werr))
 		return
 	}
-	sc := acquireXMLScannerWithDepth(ctData, src.maxDepth)
+	sc := acquireXMLScanner(ctData)
 	defer releaseXMLScanner(sc)
 	hasTypesRoot := false
 	rootNSValid := false
@@ -523,11 +520,11 @@ func validateAllRels(src *opcValidateSource, warnOrErr ValidationSeverity, relsB
 			addIssue(ValidationError, "unreadableRelsPart", rp, "", fmt.Sprintf("读取关系部件失败: %v", err))
 			continue
 		}
-		if werr := validateStrictXMLBytes(data, src.maxDepth); werr != nil {
+		if werr := validateStrictXMLBytes(data); werr != nil {
 			addIssue(ValidationError, "malformedXML", rp, "", fmt.Sprintf("关系部件XML格式非法: %v", werr))
 			continue
 		}
-		sc := acquireXMLScannerWithDepth(data, src.maxDepth)
+		sc := acquireXMLScanner(data)
 		seenIDs := make(map[string]bool)
 		relMap := make(map[string]opcValidateRel)
 		var relList []opcValidateRel
@@ -681,11 +678,11 @@ func validateMainPart(src *opcValidateSource, rootRels []opcValidateRel, content
 		addIssue(ValidationError, "missingMainPart", mainPart, "", fmt.Sprintf("无法读取主文档部件%q: %v", mainPart, err))
 		return mainPart, format, false, mainIsSlideOnly, true
 	}
-	if werr := validateStrictXMLBytes(data, src.maxDepth); werr != nil {
+	if werr := validateStrictXMLBytes(data); werr != nil {
 		addIssue(ValidationError, "malformedXML", mainPart, "", fmt.Sprintf("主文档部件XML格式非法: %v", werr))
 		return mainPart, format, false, mainIsSlideOnly, true
 	}
-	sc := acquireXMLScannerWithDepth(data, src.maxDepth)
+	sc := acquireXMLScanner(data)
 	defer releaseXMLScanner(sc)
 	rootLocal := ""
 	rootNS := ""
@@ -784,51 +781,22 @@ func validateConformanceConsistency(src *opcValidateSource, warnOrErr Validation
 	}
 }
 
-// validateStrictXMLBytes 借助newStrictXMLScannerWithDepth执行单遍XML 1.0严格语法规范校验
-// 入参: data XML原始字节切片, maxDepth 最大嵌套深度
+// validateStrictXMLBytes 借助newStrictXMLScanner执行单遍XML 1.0严格语法规范校验
+// 入参: data XML原始字节切片
 // 返回: error XML格式合法性错误
-func validateStrictXMLBytes(data []byte, maxDepth int) error {
-	sc := newStrictXMLScannerWithDepth(data, maxDepth)
+func validateStrictXMLBytes(data []byte) error {
+	sc := newStrictXMLScanner(data)
 	for sc.next() {
 	}
 	return sc.strictErr
 }
 
 // validateStrictXMLStream 通过xmlStreamScanner以常数内存对大XML部件执行完整XML 1.0语法与嵌套闭合校验
-// 入参: ctx 取消上下文, rc 部件只读解压流, src 校验视图
-// 返回: error XML语法或深度错误, error 底层流读取或上下文取消错误
-func validateStrictXMLStream(ctx context.Context, rc io.ReadCloser, src *opcValidateSource) (error, error) {
+// 入参: ctx 取消上下文, rc 部件只读解压流
+// 返回: error XML语法错误, error 底层流读取或上下文取消错误
+func validateStrictXMLStream(ctx context.Context, rc io.ReadCloser) (error, error) {
 	cr := &validateErrCaptureReader{r: rc}
 	sc := newXMLStreamScanner(cr)
-	var limitPkg *opcPackage
-	if src != nil {
-		if src.roPkg != nil {
-			limitPkg = src.roPkg
-		} else if src.rwPkg != nil {
-			limitPkg = src.rwPkg.srcPkg
-		}
-		if src.maxDepth < 0 {
-			sc.maxDepth = -1
-			sc.maxNSStack = -1
-		} else if src.maxDepth > 0 {
-			sc.maxDepth = src.maxDepth
-			if src.maxDepth > xmlStreamMaxNSStack/2 {
-				sc.maxNSStack = src.maxDepth * 2
-			}
-		}
-	}
-	if limitPkg != nil {
-		effBufLim := resolveStreamXMLBufferLimit(limitPkg.rawMaxPartBytes, limitPkg.maxStreamBytes)
-		if effBufLim < 0 {
-			sc.setTokenBufLimit(-1)
-		} else if effBufLim > xmlStreamMaxTokenBufSize {
-			maxInt := int64(int(^uint(0) >> 1))
-			if effBufLim > maxInt {
-				effBufLim = maxInt
-			}
-			sc.setTokenBufLimit(int(effBufLim))
-		}
-	}
 	var tagStack []string
 	seenRoot := false
 	rootDone := false
@@ -995,7 +963,7 @@ func validateStrictXMLStream(ctx context.Context, rc io.ReadCloser, src *opcVali
 	return nil, nil
 }
 
-// validateAllXMLWellFormed 校验包内全部核心XML部件及数字签名XML部件的XML 1.0语法规范，超出内存上限时回退流式完整校验并跳过已校验主部件
+// validateAllXMLWellFormed 校验包内全部核心XML部件及数字签名XML部件的XML 1.0语法规范，跳过已校验主部件
 // 入参: ctx 取消上下文, src 校验视图, contentTypeOf 内容类型查询回调, skipPartKey 已校验跳过的主部件规范键, addIssue 问题记录回调
 // 返回: error 上下文取消错误
 func validateAllXMLWellFormed(ctx context.Context, src *opcValidateSource, contentTypeOf func(string) string, skipPartKey string, addIssue func(ValidationSeverity, string, string, string, string)) error {
@@ -1012,37 +980,10 @@ func validateAllXMLWellFormed(ctx context.Context, src *opcValidateSource, conte
 		}
 		data, err := src.readPart(part)
 		if err != nil {
-			if errors.Is(err, ErrLimitExceeded) {
-				rc, oerr := src.openPart(part)
-				if oerr != nil {
-					if errors.Is(oerr, ErrLimitExceeded) {
-						addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", part, "", fmt.Sprintf("部件体积超出流式校验上限，已跳过全量XML语法扫描: %v", oerr))
-					} else {
-						addIssue(ValidationError, "unreadableXMLPart", part, "", fmt.Sprintf("打开XML部件失败: %v", oerr))
-					}
-					continue
-				}
-				xerr, rerr := validateStrictXMLStream(ctx, rc, src)
-				if rerr != nil {
-					if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
-						return rerr
-					}
-					if errors.Is(rerr, ErrLimitExceeded) {
-						addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", part, "", fmt.Sprintf("部件体积超出流式校验上限，已跳过全量XML语法扫描: %v", rerr))
-					} else {
-						addIssue(ValidationError, "unreadableXMLPart", part, "", fmt.Sprintf("流式读取XML部件失败: %v", rerr))
-					}
-					continue
-				}
-				if xerr != nil {
-					addIssue(ValidationError, "malformedXML", part, "", fmt.Sprintf("XML部件格式非法: %v", xerr))
-				}
-				continue
-			}
 			addIssue(ValidationError, "unreadableXMLPart", part, "", fmt.Sprintf("读取XML部件失败: %v", err))
 			continue
 		}
-		if werr := validateStrictXMLBytes(data, src.maxDepth); werr != nil {
+		if werr := validateStrictXMLBytes(data); werr != nil {
 			addIssue(ValidationError, "malformedXML", part, "", fmt.Sprintf("XML部件格式非法: %v", werr))
 		}
 	}
@@ -1122,14 +1063,10 @@ func validateDOCXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 	if stylesPath != "" {
 		raw, err := src.readPart(stylesPath)
 		if err != nil {
-			if errors.Is(err, ErrLimitExceeded) {
-				addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", stylesPath, "", fmt.Sprintf("读取样式部件超出限额，已跳过样式引用校验: %v", err))
-			} else {
-				addIssue(ValidationError, "unreadableXMLPart", stylesPath, "", fmt.Sprintf("读取样式部件失败: %v", err))
-			}
+			addIssue(ValidationError, "unreadableXMLPart", stylesPath, "", fmt.Sprintf("读取样式部件失败: %v", err))
 		} else {
 			hasStyles = true
-			sc := acquireXMLScannerWithDepth(raw, src.maxDepth)
+			sc := acquireXMLScanner(raw)
 			for sc.next() {
 				if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("style") {
 					if sid := strings.TrimSpace(sc.attrValue("w:styleId")); sid != "" {
@@ -1148,11 +1085,7 @@ func validateDOCXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 	if numberingPath != "" {
 		raw, err := src.readPart(numberingPath)
 		if err != nil {
-			if errors.Is(err, ErrLimitExceeded) {
-				addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", numberingPath, "", fmt.Sprintf("读取编号部件超出限额，已跳过编号引用校验: %v", err))
-			} else {
-				addIssue(ValidationError, "unreadableXMLPart", numberingPath, "", fmt.Sprintf("读取编号部件失败: %v", err))
-			}
+			addIssue(ValidationError, "unreadableXMLPart", numberingPath, "", fmt.Sprintf("读取编号部件失败: %v", err))
 		} else {
 			hasNumbering = true
 			type numLink struct {
@@ -1161,7 +1094,7 @@ func validateDOCXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 			}
 			var links []numLink
 			curNumID := ""
-			sc := acquireXMLScannerWithDepth(raw, src.maxDepth)
+			sc := acquireXMLScanner(raw)
 			for sc.next() {
 				if sc.kind == xmlEnd && sc.isLocal("num") {
 					curNumID = ""
@@ -1207,72 +1140,13 @@ func validateDOCXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 		}
 		raw, err := src.readPart(part)
 		if err != nil {
-			if errors.Is(err, ErrLimitExceeded) {
-				rc, oerr := src.openPart(part)
-				if oerr != nil {
-					if errors.Is(oerr, ErrLimitExceeded) {
-						addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", part, "", fmt.Sprintf("打开文档部件超出限额，已跳过交叉引用校验: %v", oerr))
-					} else {
-						addIssue(ValidationError, "unreadableXMLPart", part, "", fmt.Sprintf("打开文档部件失败: %v", oerr))
-					}
-					continue
-				}
-				relMap := relsMapBySource[validatePartKey(part)]
-				reportedStyles := make(map[string]bool)
-				reportedNums := make(map[string]bool)
-				ssc := newXMLStreamScanner(rc)
-				if src.maxDepth < 0 {
-					ssc.maxDepth = -1
-					ssc.maxNSStack = -1
-				} else if src.maxDepth > 0 {
-					ssc.maxDepth = src.maxDepth
-				}
-				for ssc.next() {
-					if ssc.kind != xmlStart && ssc.kind != xmlSelfClose {
-						continue
-					}
-					loc := string(ssc.localName())
-					validateXMLRelRefAttrs(part, loc, ssc.attrs, ssc.resolvePrefixBytes, relMap, addIssue)
-					if hasStyles && (loc == "pStyle" || loc == "rStyle" || loc == "tblStyle") {
-						if v, ok := ssc.attrByLocal("val"); ok {
-							sid := strings.TrimSpace(decodeXMLText(v))
-							if sid != "" && !definedStyles[sid] && !reportedStyles[sid] {
-								reportedStyles[sid] = true
-								addIssue(warnOrErr, "missingStyleRef", part, "//"+loc, fmt.Sprintf("引用的样式ID%q在%s中未定义", sid, stylesPath))
-							}
-						}
-					}
-					if hasNumbering && loc == "numId" {
-						if v, ok := ssc.attrByLocal("val"); ok {
-							nid := strings.TrimSpace(decodeXMLText(v))
-							if nid != "" && nid != "0" && !definedNums[nid] && !reportedNums[nid] {
-								reportedNums[nid] = true
-								addIssue(warnOrErr, "missingNumberingRef", part, "//numId", fmt.Sprintf("引用的编号numId=%s在%s中未定义", nid, numberingPath))
-							}
-						}
-					}
-				}
-				serr := ssc.err()
-				cerr := rc.Close()
-				if serr == nil {
-					serr = cerr
-				}
-				if serr != nil {
-					if errors.Is(serr, ErrLimitExceeded) {
-						addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", part, "", fmt.Sprintf("流式扫描文档部件超出限额: %v", serr))
-					} else {
-						addIssue(ValidationError, "unreadableXMLPart", part, "", fmt.Sprintf("流式扫描文档部件失败: %v", serr))
-					}
-				}
-				continue
-			}
 			addIssue(ValidationError, "unreadableXMLPart", part, "", fmt.Sprintf("读取文档部件失败: %v", err))
 			continue
 		}
 		relMap := relsMapBySource[validatePartKey(part)]
 		reportedStyles := make(map[string]bool)
 		reportedNums := make(map[string]bool)
-		sc := acquireXMLScannerWithDepth(raw, src.maxDepth)
+		sc := acquireXMLScanner(raw)
 		for sc.next() {
 			if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 				continue
@@ -1312,18 +1186,14 @@ func validateXLSXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 	wbRelList := relsBySource[wbNorm]
 	wbRaw, err := src.readPart(mainPart)
 	if err != nil {
-		if errors.Is(err, ErrLimitExceeded) {
-			addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", mainPart, "", fmt.Sprintf("读取工作簿主部件超出限额，已跳过工作簿交叉引用校验: %v", err))
-		} else {
-			addIssue(ValidationError, "unreadableXMLPart", mainPart, "", fmt.Sprintf("读取工作簿主部件失败: %v", err))
-		}
+		addIssue(ValidationError, "unreadableXMLPart", mainPart, "", fmt.Sprintf("读取工作簿主部件失败: %v", err))
 		return nil
 	}
 	var sheetParts []string
 	seenSheets := make(map[string]bool)
 	seenSheetNames := make(map[string]bool)
 	seenSheetIDs := make(map[string]bool)
-	sc := acquireXMLScannerWithDepth(wbRaw, src.maxDepth)
+	sc := acquireXMLScanner(wbRaw)
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 			continue
@@ -1375,19 +1245,9 @@ func validateXLSXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 				rc, oerr := src.openPart(tgt)
 				if oerr != nil {
 					sstUnavailable = true
-					if errors.Is(oerr, ErrLimitExceeded) {
-						addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", tgt, "", fmt.Sprintf("打开sharedStrings.xml超出限额，已跳过共享字符串索引范围校验: %v", oerr))
-					} else {
-						addIssue(ValidationError, "unreadableSharedStrings", tgt, "", fmt.Sprintf("打开sharedStrings.xml失败: %v", oerr))
-					}
+					addIssue(ValidationError, "unreadableSharedStrings", tgt, "", fmt.Sprintf("打开sharedStrings.xml失败: %v", oerr))
 				} else {
 					ssc := newXMLStreamScanner(rc)
-					if src.maxDepth < 0 {
-						ssc.maxDepth = -1
-						ssc.maxNSStack = -1
-					} else if src.maxDepth > 0 {
-						ssc.maxDepth = src.maxDepth
-					}
 					cnt := 0
 					for ssc.next() {
 						if (ssc.kind == xmlStart || ssc.kind == xmlSelfClose) && ssc.depth == 2 && ssc.isLocal("si") {
@@ -1401,11 +1261,7 @@ func validateXLSXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 					}
 					if serr != nil {
 						sstUnavailable = true
-						if errors.Is(serr, ErrLimitExceeded) {
-							addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", tgt, "", fmt.Sprintf("扫描sharedStrings.xml超出限额，已跳过共享字符串索引范围校验: %v", serr))
-						} else {
-							addIssue(ValidationError, "unreadableSharedStrings", tgt, "", fmt.Sprintf("流式扫描sharedStrings.xml失败: %v", serr))
-						}
+						addIssue(ValidationError, "unreadableSharedStrings", tgt, "", fmt.Sprintf("流式扫描sharedStrings.xml失败: %v", serr))
 					} else {
 						sstCount = cnt
 					}
@@ -1421,60 +1277,10 @@ func validateXLSXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 			if tgt := src.resolveTarget(wbNorm, r.target); tgt != "" && src.hasPart(tgt) {
 				raw, rerr := src.readPart(tgt)
 				if rerr != nil {
-					if errors.Is(rerr, ErrLimitExceeded) {
-						rc, oerr := src.openPart(tgt)
-						if oerr != nil {
-							stylesUnavailable = true
-							if errors.Is(oerr, ErrLimitExceeded) {
-								addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", tgt, "", fmt.Sprintf("打开styles.xml超出限额，已跳过样式索引范围校验: %v", oerr))
-							} else {
-								addIssue(ValidationError, "unreadableXMLPart", tgt, "", fmt.Sprintf("打开styles.xml失败: %v", oerr))
-							}
-						} else {
-							stsc := newXMLStreamScanner(rc)
-							if src.maxDepth < 0 {
-								stsc.maxDepth = -1
-								stsc.maxNSStack = -1
-							} else if src.maxDepth > 0 {
-								stsc.maxDepth = src.maxDepth
-							}
-							inCellXfs := false
-							cnt := 0
-							for stsc.next() {
-								if (stsc.kind == xmlStart || stsc.kind == xmlSelfClose) && stsc.isLocal("cellXfs") {
-									inCellXfs = stsc.kind == xmlStart
-									continue
-								}
-								if stsc.kind == xmlEnd && stsc.isLocal("cellXfs") {
-									inCellXfs = false
-									continue
-								}
-								if inCellXfs && (stsc.kind == xmlStart || stsc.kind == xmlSelfClose) && stsc.isLocal("xf") {
-									cnt++
-								}
-							}
-							serr := stsc.err()
-							cerr := rc.Close()
-							if serr == nil {
-								serr = cerr
-							}
-							if serr != nil {
-								stylesUnavailable = true
-								if errors.Is(serr, ErrLimitExceeded) {
-									addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", tgt, "", fmt.Sprintf("扫描styles.xml超出限额，已跳过样式索引范围校验: %v", serr))
-								} else {
-									addIssue(ValidationError, "unreadableXMLPart", tgt, "", fmt.Sprintf("流式扫描styles.xml失败: %v", serr))
-								}
-							} else {
-								cellXfsCount = cnt
-							}
-						}
-					} else {
-						stylesUnavailable = true
-						addIssue(ValidationError, "unreadableXMLPart", tgt, "", fmt.Sprintf("读取styles.xml失败: %v", rerr))
-					}
+					stylesUnavailable = true
+					addIssue(ValidationError, "unreadableXMLPart", tgt, "", fmt.Sprintf("读取styles.xml失败: %v", rerr))
 				} else {
-					stsc := acquireXMLScannerWithDepth(raw, src.maxDepth)
+					stsc := acquireXMLScanner(raw)
 					inCellXfs := false
 					cnt := 0
 					for stsc.next() {
@@ -1503,21 +1309,11 @@ func validateXLSXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 		}
 		rc, oerr := src.openPart(sp)
 		if oerr != nil {
-			if errors.Is(oerr, ErrLimitExceeded) {
-				addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", sp, "", fmt.Sprintf("打开工作表部件超出限额，已跳过工作表交叉引用校验: %v", oerr))
-			} else {
-				addIssue(ValidationError, "unreadableXMLPart", sp, "", fmt.Sprintf("打开工作表部件失败: %v", oerr))
-			}
+			addIssue(ValidationError, "unreadableXMLPart", sp, "", fmt.Sprintf("打开工作表部件失败: %v", oerr))
 			continue
 		}
 		relMap := relsMapBySource[validatePartKey(sp)]
 		ssc := newXMLStreamScanner(rc)
-		if src.maxDepth < 0 {
-			ssc.maxDepth = -1
-			ssc.maxNSStack = -1
-		} else if src.maxDepth > 0 {
-			ssc.maxDepth = src.maxDepth
-		}
 		inSharedCell := false
 		curCellRef := ""
 		for ssc.next() {
@@ -1568,62 +1364,21 @@ func validateXLSXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 			serr = cerr
 		}
 		if serr != nil {
-			if errors.Is(serr, ErrLimitExceeded) {
-				addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", sp, "", fmt.Sprintf("流式扫描工作表部件超出限额: %v", serr))
-			} else {
-				addIssue(ValidationError, "unreadableXMLPart", sp, "", fmt.Sprintf("流式扫描工作表部件失败: %v", serr))
-			}
+			addIssue(ValidationError, "unreadableXMLPart", sp, "", fmt.Sprintf("流式扫描工作表部件失败: %v", serr))
 		}
 	}
 	return nil
 }
 
-// validatePPTXPartRelRefs 扫描单个PPTX XML部件（大部件自动回退流式）校验关系引用属性并明确上报读取失败
+// validatePPTXPartRelRefs 扫描单个PPTX XML部件校验关系引用属性并明确上报读取失败
 // 入参: src 校验视图, partPath 部件路径, relMap 当前部件关系ID映射, addIssue 问题记录回调
 func validatePPTXPartRelRefs(src *opcValidateSource, partPath string, relMap map[string]opcValidateRel, addIssue func(ValidationSeverity, string, string, string, string)) {
 	raw, err := src.readPart(partPath)
 	if err != nil {
-		if errors.Is(err, ErrLimitExceeded) {
-			rc, oerr := src.openPart(partPath)
-			if oerr != nil {
-				if errors.Is(oerr, ErrLimitExceeded) {
-					addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", partPath, "", fmt.Sprintf("打开演示文稿部件超出限额，已跳过关系引用校验: %v", oerr))
-				} else {
-					addIssue(ValidationError, "unreadableXMLPart", partPath, "", fmt.Sprintf("打开演示文稿部件失败: %v", oerr))
-				}
-				return
-			}
-			ssc := newXMLStreamScanner(rc)
-			if src.maxDepth < 0 {
-				ssc.maxDepth = -1
-				ssc.maxNSStack = -1
-			} else if src.maxDepth > 0 {
-				ssc.maxDepth = src.maxDepth
-			}
-			for ssc.next() {
-				if ssc.kind != xmlStart && ssc.kind != xmlSelfClose {
-					continue
-				}
-				validateXMLRelRefAttrs(partPath, string(ssc.localName()), ssc.attrs, ssc.resolvePrefixBytes, relMap, addIssue)
-			}
-			serr := ssc.err()
-			cerr := rc.Close()
-			if serr == nil {
-				serr = cerr
-			}
-			if serr != nil {
-				if errors.Is(serr, ErrLimitExceeded) {
-					addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", partPath, "", fmt.Sprintf("流式扫描演示文稿部件超出限额: %v", serr))
-				} else {
-					addIssue(ValidationError, "unreadableXMLPart", partPath, "", fmt.Sprintf("流式扫描演示文稿部件失败: %v", serr))
-				}
-			}
-			return
-		}
 		addIssue(ValidationError, "unreadableXMLPart", partPath, "", fmt.Sprintf("读取演示文稿部件失败: %v", err))
 		return
 	}
-	sc := acquireXMLScannerWithDepth(raw, src.maxDepth)
+	sc := acquireXMLScanner(raw)
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 			continue
@@ -1651,14 +1406,10 @@ func validatePPTXCrossRefs(ctx context.Context, src *opcValidateSource, mainPart
 	} else {
 		raw, err := src.readPart(mainPart)
 		if err != nil {
-			if errors.Is(err, ErrLimitExceeded) {
-				addIssue(ValidationWarning, "xmlPartTooLargeForFullCheck", mainPart, "", fmt.Sprintf("读取演示文稿主部件超出限额，已跳过演示文稿交叉引用校验: %v", err))
-			} else {
-				addIssue(ValidationError, "unreadableXMLPart", mainPart, "", fmt.Sprintf("读取演示文稿主部件失败: %v", err))
-			}
+			addIssue(ValidationError, "unreadableXMLPart", mainPart, "", fmt.Sprintf("读取演示文稿主部件失败: %v", err))
 			return nil
 		}
-		sc := acquireXMLScannerWithDepth(raw, src.maxDepth)
+		sc := acquireXMLScanner(raw)
 		for sc.next() {
 			if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 				continue

@@ -315,10 +315,8 @@ type SceneEffects struct {
 	DAGOps      []SceneEffectOp
 }
 
-// ScenePaint 描述纯色、线性渐变、径向渐变、扫描渐变、路径渐变、图案与图片画刷
-type ScenePaint struct {
-	Kind            ScenePaintKind
-	Color           gfxgo.Color
+// ScenePaintExtra 描述渐变、图案与图像画刷的扩展配置
+type ScenePaintExtra struct {
 	BackgroundColor gfxgo.Color
 	Start           gfxgo.Point
 	End             gfxgo.Point
@@ -349,6 +347,13 @@ type ScenePaint struct {
 	Homography      *gfxgo.Matrix
 }
 
+// ScenePaint 描述纯色、线性渐变、径向渐变、扫描渐变、路径渐变、图案与图片画刷
+type ScenePaint struct {
+	Kind  ScenePaintKind
+	Color gfxgo.Color
+	Extra *ScenePaintExtra
+}
+
 // SceneLineEnd 描述矢量描边起止端点的箭头类型与宽高档位
 type SceneLineEnd struct {
 	Type   string
@@ -356,19 +361,24 @@ type SceneLineEnd struct {
 	Length string
 }
 
-// SceneStroke 描述矢量路径的描边画刷、线宽、端点、连接、虚线、箭头、复合线型与对齐方式
-type SceneStroke struct {
-	Paint      ScenePaint
-	Width      float64
-	Cap        gfxgo.LineCap
-	Join       gfxgo.LineJoin
-	MiterLimit float64
+// SceneStrokeExtra 描述矢量描边的虚线、起止箭头、复合线型与对齐方式扩展配置
+type SceneStrokeExtra struct {
 	Dash       []float64
 	DashOffset float64
 	HeadEnd    *SceneLineEnd
 	TailEnd    *SceneLineEnd
 	Compound   string
 	Align      string
+}
+
+// SceneStroke 描述矢量路径的描边画刷、线宽、端点、连接、斜接上限与扩展配置
+type SceneStroke struct {
+	Paint      ScenePaint
+	Width      float64
+	Cap        gfxgo.LineCap
+	Join       gfxgo.LineJoin
+	MiterLimit float64
+	Extra      *SceneStrokeExtra
 }
 
 // SceneColorGlyphLayer 描述COLR v0/v1彩色字形的单个矢量图层及其颜色、渐变、裁切与合成信息
@@ -401,33 +411,43 @@ type SceneColorGlyphMetrics struct {
 	DrawOutlines bool
 }
 
-// SceneGlyph 描述文本片段中单个定位字形的语义码点、多码点簇、可变字体坐标、字体引用、偏移、彩色图层与1-EM矢量轮廓
-// FontData为只读不可变原始字体字节切片，跨同文档页面共享，调用方不得原地修改
-// Bold/Italic表示Run请求的粗斜体样式，FontBold/FontItalic表示底层字面本身具备的物理粗斜体属性
-type SceneGlyph struct {
+// SceneGlyphFont 描述跨字形共享的只读字体引用、物理粗斜体属性与可变字体轴坐标
+// Data为只读不可变原始字体字节切片，跨同文档页面共享，调用方不得原地修改
+type SceneGlyphFont struct {
 	face            *basefont.Face
-	FontFamily      string
-	FontData        []byte
-	Outline         gfxgo.Path
-	ColorLayers     []SceneColorGlyphLayer
-	BitmapData      []byte
-	BitmapFormat    string
-	Cluster         string
+	Family          string
+	Data            []byte
+	Index           int
+	Weight          int
+	Bold            bool
+	Italic          bool
 	VariationCoords []float32
+}
+
+// SceneGlyphExtra 描述字形的1-EM矢量轮廓、彩色图层、位图与多码点簇扩展数据
+type SceneGlyphExtra struct {
+	Outline       gfxgo.Path
+	ColorLayers   []SceneColorGlyphLayer
+	BitmapData    []byte
+	BitmapFormat  string
+	Cluster       string
+	BitmapMetrics SceneColorGlyphMetrics
+}
+
+// SceneGlyph 描述文本片段中单个定位字形的语义码点、坐标偏移、共享字体引用与按需扩展数据
+// Bold/Italic表示Run请求的粗斜体样式，物理粗斜体属性位于共享只读Font字段中
+type SceneGlyph struct {
+	Font            *SceneGlyphFont
+	Extra           *SceneGlyphExtra
 	X               float64
 	XOffset         float64
 	YOffset         float64
 	Advance         float64
-	FontIndex       int
-	Weight          int
 	Rune            rune
 	GID             uint16
 	Bold            bool
 	Italic          bool
-	FontBold        bool
-	FontItalic      bool
 	RotatedVertical bool
-	BitmapMetrics   SceneColorGlyphMetrics
 }
 
 // OpenTypeFeatures 描述Run级OpenType高级排版特性与字偶距阈值配置
@@ -649,10 +669,12 @@ func LinearScenePaint(start, end gfxgo.Point, stops []SceneGradientStop) ScenePa
 	cp := make([]SceneGradientStop, len(stops))
 	copy(cp, stops)
 	return ScenePaint{
-		Kind:  ScenePaintLinear,
-		Start: start,
-		End:   end,
-		Stops: cp,
+		Kind: ScenePaintLinear,
+		Extra: &ScenePaintExtra{
+			Start: start,
+			End:   end,
+			Stops: cp,
+		},
 	}
 }
 
@@ -663,11 +685,13 @@ func RadialScenePaint(center gfxgo.Point, radius float64, stops []SceneGradientS
 	cp := make([]SceneGradientStop, len(stops))
 	copy(cp, stops)
 	return ScenePaint{
-		Kind:   ScenePaintRadial,
-		Start:  center,
-		End:    center,
-		Radius: radius,
-		Stops:  cp,
+		Kind: ScenePaintRadial,
+		Extra: &ScenePaintExtra{
+			Start:  center,
+			End:    center,
+			Radius: radius,
+			Stops:  cp,
+		},
 	}
 }
 
@@ -681,11 +705,13 @@ func PathGradientScenePaint(bounds gfxgo.Rect, fillToRect [4]float64, pathType s
 		pathType = "rect"
 	}
 	return ScenePaint{
-		Kind:       ScenePaintPathGradient,
-		Bounds:     bounds,
-		FillToRect: fillToRect,
-		PathType:   pathType,
-		Stops:      cp,
+		Kind: ScenePaintPathGradient,
+		Extra: &ScenePaintExtra{
+			Bounds:     bounds,
+			FillToRect: fillToRect,
+			PathType:   pathType,
+			Stops:      cp,
+		},
 	}
 }
 
@@ -696,11 +722,13 @@ func SweepScenePaint(center gfxgo.Point, startAngle, endAngle float64, stops []S
 	cp := make([]SceneGradientStop, len(stops))
 	copy(cp, stops)
 	return ScenePaint{
-		Kind:       ScenePaintSweep,
-		Start:      center,
-		StartAngle: startAngle,
-		EndAngle:   endAngle,
-		Stops:      cp,
+		Kind: ScenePaintSweep,
+		Extra: &ScenePaintExtra{
+			Start:      center,
+			StartAngle: startAngle,
+			EndAngle:   endAngle,
+			Stops:      cp,
+		},
 	}
 }
 
@@ -709,10 +737,12 @@ func SweepScenePaint(center gfxgo.Point, startAngle, endAngle float64, stops []S
 // 返回: ScenePaint 预置图案场景画刷
 func PatternScenePaint(pattern string, fg, bg gfxgo.Color) ScenePaint {
 	return ScenePaint{
-		Kind:            ScenePaintPattern,
-		Pattern:         pattern,
-		Color:           fg,
-		BackgroundColor: bg,
+		Kind:  ScenePaintPattern,
+		Color: fg,
+		Extra: &ScenePaintExtra{
+			Pattern:         pattern,
+			BackgroundColor: bg,
+		},
 	}
 }
 
@@ -721,10 +751,12 @@ func PatternScenePaint(pattern string, fg, bg gfxgo.Color) ScenePaint {
 // 返回: ScenePaint 图像纹理场景画刷
 func ImageScenePaint(data []byte, format string, bounds gfxgo.Rect) ScenePaint {
 	return ScenePaint{
-		Kind:        ScenePaintImage,
-		ImageData:   data,
-		ImageFormat: format,
-		Bounds:      bounds,
+		Kind: ScenePaintImage,
+		Extra: &ScenePaintExtra{
+			ImageData:   data,
+			ImageFormat: format,
+			Bounds:      bounds,
+		},
 	}
 }
 
@@ -792,7 +824,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 	applyRotFlag := func(p ScenePaint) ScenePaint {
 		if fill.HasRotateWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
 			rw := fill.RotateWithShape
-			p.RotateWithShape = &rw
+			p.ensureExtra().RotateWithShape = &rw
 		}
 		return p
 	}
@@ -850,16 +882,17 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 			gfxgo.Pt(cx+dx*halfLen, cy+dy*halfLen),
 			stops,
 		)
-		p.Bounds = bounds
+		pe := p.ensureExtra()
+		pe.Bounds = bounds
 		if hasTileRect {
-			p.TileRect = gb
+			pe.TileRect = gb
 		}
 		flipMode := strings.ToLower(strings.TrimSpace(fill.GradientFlip))
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-			p.GradientFlip = flipMode
-			p.Spread = gfxgo.SpreadReflect
+			pe.GradientFlip = flipMode
+			pe.Spread = gfxgo.SpreadReflect
 		} else if hasTileRect {
-			p.Spread = gfxgo.SpreadRepeat
+			pe.Spread = gfxgo.SpreadRepeat
 		}
 		return applyRotFlag(p)
 	case dmlFillPathGrad:
@@ -886,13 +919,14 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		ft := fill.FillToRect
 		if fill.PathType == "rect" || fill.PathType == "shape" {
 			p := PathGradientScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops)
+			pe := p.ensureExtra()
 			if hasTileRect {
-				p.TileRect = gb
-				p.Spread = gfxgo.SpreadRepeat
+				pe.TileRect = gb
+				pe.Spread = gfxgo.SpreadRepeat
 			}
 			if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-				p.GradientFlip = flipMode
-				p.Spread = gfxgo.SpreadReflect
+				pe.GradientFlip = flipMode
+				pe.Spread = gfxgo.SpreadReflect
 			}
 			return applyRotFlag(p)
 		}
@@ -913,19 +947,20 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 			r = 1
 		}
 		p := RadialScenePaint(center, r, stops)
-		p.Bounds = bounds
-		p.FillToRect = [4]float64{ft.L, ft.T, ft.R, ft.B}
-		p.PathType = fill.PathType
-		if p.PathType == "" {
-			p.PathType = "circle"
+		pe := p.ensureExtra()
+		pe.Bounds = bounds
+		pe.FillToRect = [4]float64{ft.L, ft.T, ft.R, ft.B}
+		pe.PathType = fill.PathType
+		if pe.PathType == "" {
+			pe.PathType = "circle"
 		}
 		if hasTileRect {
-			p.TileRect = gb
-			p.Spread = gfxgo.SpreadRepeat
+			pe.TileRect = gb
+			pe.Spread = gfxgo.SpreadRepeat
 		}
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-			p.GradientFlip = flipMode
-			p.Spread = gfxgo.SpreadReflect
+			pe.GradientFlip = flipMode
+			pe.Spread = gfxgo.SpreadReflect
 		}
 		return applyRotFlag(p)
 	case dmlFillPattern:
@@ -1002,15 +1037,22 @@ func dmlStrokeToSceneStroke(st dmlStroke, bounds gfxgo.Rect, theme *themeData, c
 		Cap:        st.Cap,
 		Join:       st.Join,
 		MiterLimit: miter,
-		Dash:       dash,
-		Compound:   st.Compound,
-		Align:      st.Align,
 	}
-	if isArrowLineEnd(st.HeadEnd) {
-		out.HeadEnd = &SceneLineEnd{Type: st.HeadEnd.Type, Width: st.HeadEnd.Width, Length: st.HeadEnd.Length}
-	}
-	if isArrowLineEnd(st.TailEnd) {
-		out.TailEnd = &SceneLineEnd{Type: st.TailEnd.Type, Width: st.TailEnd.Width, Length: st.TailEnd.Length}
+	hasHead := isArrowLineEnd(st.HeadEnd)
+	hasTail := isArrowLineEnd(st.TailEnd)
+	if len(dash) > 0 || st.Compound != "" || st.Align != "" || hasHead || hasTail {
+		ext := &SceneStrokeExtra{
+			Dash:     dash,
+			Compound: st.Compound,
+			Align:    st.Align,
+		}
+		if hasHead {
+			ext.HeadEnd = &SceneLineEnd{Type: st.HeadEnd.Type, Width: st.HeadEnd.Width, Length: st.HeadEnd.Length}
+		}
+		if hasTail {
+			ext.TailEnd = &SceneLineEnd{Type: st.TailEnd.Type, Width: st.TailEnd.Width, Length: st.TailEnd.Length}
+		}
+		out.Extra = ext
 	}
 	return out
 }
@@ -1334,29 +1376,30 @@ func dmlGroupFillToScenePaint(grpFill dmlFill, childLocalBounds gfxgo.Rect, chil
 	if !ok {
 		return dmlFillToScenePaint(grpFill, childLocalBounds, theme, clrMap, phColor)
 	}
+	pe := p.ensureExtra()
 	switch p.Kind {
 	case ScenePaintLinear:
-		p.Start = inv.TransformPoint(p.Start)
-		p.End = inv.TransformPoint(p.End)
-		p.Bounds = groupBounds.Transform(inv)
+		pe.Start = inv.TransformPoint(pe.Start)
+		pe.End = inv.TransformPoint(pe.End)
+		pe.Bounds = groupBounds.Transform(inv)
 	case ScenePaintRadial:
-		p.Start = inv.TransformPoint(p.Start)
-		p.End = inv.TransformPoint(p.End)
+		pe.Start = inv.TransformPoint(pe.Start)
+		pe.End = inv.TransformPoint(pe.End)
 		a := inv.AffineParams()
 		sc := 0.5 * (math.Hypot(a[0], a[1]) + math.Hypot(a[2], a[3]))
 		if sc > 1e-6 {
-			p.Radius *= sc
-			p.StartRadius *= sc
+			pe.Radius *= sc
+			pe.StartRadius *= sc
 		}
-		p.Bounds = groupBounds.Transform(inv)
+		pe.Bounds = groupBounds.Transform(inv)
 	case ScenePaintSweep:
-		p.Start = inv.TransformPoint(p.Start)
-		p.Bounds = groupBounds.Transform(inv)
+		pe.Start = inv.TransformPoint(pe.Start)
+		pe.Bounds = groupBounds.Transform(inv)
 	case ScenePaintPathGradient, ScenePaintImage:
-		p.Bounds = groupBounds.Transform(inv)
+		pe.Bounds = groupBounds.Transform(inv)
 	}
-	if !p.TileRect.Empty() {
-		p.TileRect = p.TileRect.Transform(inv)
+	if !pe.TileRect.Empty() {
+		pe.TileRect = pe.TileRect.Transform(inv)
 	}
 	return p
 }
@@ -1414,16 +1457,22 @@ func applyGeomPartFillMode(paint ScenePaint, mode string) ScenePaint {
 	case ScenePaintSolid:
 		out.Color = adjustColorForGeomFillMode(paint.Color, mode)
 	case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient:
-		if len(paint.Stops) > 0 {
-			stops := make([]SceneGradientStop, len(paint.Stops))
-			for i, s := range paint.Stops {
+		if paint.Extra != nil && len(paint.Extra.Stops) > 0 {
+			ext := *paint.Extra
+			stops := make([]SceneGradientStop, len(ext.Stops))
+			for i, s := range ext.Stops {
 				stops[i] = SceneGradientStop{Offset: s.Offset, Color: adjustColorForGeomFillMode(s.Color, mode)}
 			}
-			out.Stops = stops
+			ext.Stops = stops
+			out.Extra = &ext
 		}
 	case ScenePaintPattern:
 		out.Color = adjustColorForGeomFillMode(paint.Color, mode)
-		out.BackgroundColor = adjustColorForGeomFillMode(paint.BackgroundColor, mode)
+		if paint.Extra != nil {
+			ext := *paint.Extra
+			ext.BackgroundColor = adjustColorForGeomFillMode(ext.BackgroundColor, mode)
+			out.Extra = &ext
+		}
 	}
 	return out
 }
@@ -1619,9 +1668,12 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 	hasTangents := false
 	if hasHead || hasTail {
 		headTip, headDir, tailTip, tailDir, hasTangents = pathEndTangents(mergedPath)
-		if hasTangents && stroke != nil {
-			stroke.HeadEnd = nil
-			stroke.TailEnd = nil
+		if hasTangents && stroke != nil && stroke.Extra != nil {
+			stroke.Extra.HeadEnd = nil
+			stroke.Extra.TailEnd = nil
+			if len(stroke.Extra.Dash) == 0 && stroke.Extra.DashOffset == 0 && stroke.Extra.Compound == "" && stroke.Extra.Align == "" {
+				stroke.Extra = nil
+			}
 		}
 	}
 	for idx, part := range parts {
@@ -1654,7 +1706,13 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 			if partFill.Kind != ScenePaintNone && partFill.Kind != ScenePaintSolid {
 				if hm, ok := dmlProject3DQuadMatrix(mergedBounds, sp.Scene3D, frontZ); ok && !hm.IsIdentity() {
 					hmCopy := hm
-					partFill.Homography = &hmCopy
+					if partFill.Extra != nil {
+						ext := *partFill.Extra
+						ext.Homography = &hmCopy
+						partFill.Extra = &ext
+					} else {
+						partFill.Extra = &ScenePaintExtra{Homography: &hmCopy}
+					}
 				}
 			}
 		}
@@ -1883,27 +1941,32 @@ func cloneSceneEffectPtr(e *SceneEffect) *SceneEffect {
 	return &cp
 }
 
-// cloneScenePaint 深拷贝ScenePaint及其内含的全部色标、图像字节、图像特效与布尔指针
+// cloneScenePaint 深拷贝ScenePaint及其内含的扩展配置、色标、图像字节、图像特效与布尔指针
 // 入参: p 源场景画刷
 // 返回: ScenePaint 深拷贝后的场景画刷
 func cloneScenePaint(p ScenePaint) ScenePaint {
-	if p.Stops != nil {
-		stops := make([]SceneGradientStop, len(p.Stops))
-		copy(stops, p.Stops)
-		p.Stops = stops
+	if p.Extra == nil {
+		return p
 	}
-	if p.ImageData != nil {
-		p.ImageData = bytes.Clone(p.ImageData)
+	ext := *p.Extra
+	if ext.Stops != nil {
+		stops := make([]SceneGradientStop, len(ext.Stops))
+		copy(stops, ext.Stops)
+		ext.Stops = stops
 	}
-	p.ImageEffects = cloneSceneImageEffectsPtr(p.ImageEffects)
-	if p.RotateWithShape != nil {
-		v := *p.RotateWithShape
-		p.RotateWithShape = &v
+	if ext.ImageData != nil {
+		ext.ImageData = bytes.Clone(ext.ImageData)
 	}
-	if p.Homography != nil {
-		m := *p.Homography
-		p.Homography = &m
+	ext.ImageEffects = cloneSceneImageEffectsPtr(ext.ImageEffects)
+	if ext.RotateWithShape != nil {
+		v := *ext.RotateWithShape
+		ext.RotateWithShape = &v
 	}
+	if ext.Homography != nil {
+		m := *ext.Homography
+		ext.Homography = &m
+	}
+	p.Extra = &ext
 	return p
 }
 
@@ -1927,13 +1990,17 @@ func cloneSceneStrokePtr(s *SceneStroke) *SceneStroke {
 	}
 	cp := *s
 	cp.Paint = cloneScenePaint(s.Paint)
-	if s.Dash != nil {
-		dash := make([]float64, len(s.Dash))
-		copy(dash, s.Dash)
-		cp.Dash = dash
+	if s.Extra != nil {
+		ext := *s.Extra
+		if ext.Dash != nil {
+			dash := make([]float64, len(ext.Dash))
+			copy(dash, ext.Dash)
+			ext.Dash = dash
+		}
+		ext.HeadEnd = cloneSceneLineEndPtr(ext.HeadEnd)
+		ext.TailEnd = cloneSceneLineEndPtr(ext.TailEnd)
+		cp.Extra = &ext
 	}
-	cp.HeadEnd = cloneSceneLineEndPtr(s.HeadEnd)
-	cp.TailEnd = cloneSceneLineEndPtr(s.TailEnd)
 	return &cp
 }
 
@@ -2063,25 +2130,56 @@ func cloneSceneTextPtrInto(dst *PageScene, t *SceneText, resolveFontBlob func([]
 		} else {
 			glyphs = dst.allocGlyphs(len(t.Glyphs))
 		}
+		var clonedFonts map[*SceneGlyphFont]*SceneGlyphFont
+		var lastSrcFont, lastDstFont *SceneGlyphFont
 		for i, g := range t.Glyphs {
 			cg := g
-			if len(g.FontData) > 0 && resolveFontBlob != nil {
-				cg.FontData = resolveFontBlob(g.FontData)
-			}
-			if g.ColorLayers != nil {
-				layers := make([]SceneColorGlyphLayer, len(g.ColorLayers))
-				for li, cl := range g.ColorLayers {
-					layers[li] = cloneSceneColorGlyphLayer(cl)
+			if g.Font != nil {
+				if g.Font == lastSrcFont {
+					cg.Font = lastDstFont
+				} else if clonedFonts != nil {
+					if cf, ok := clonedFonts[g.Font]; ok {
+						cg.Font = cf
+						lastSrcFont = g.Font
+						lastDstFont = cf
+					}
 				}
-				cg.ColorLayers = layers
+				if cg.Font == g.Font {
+					cf := *g.Font
+					if len(g.Font.Data) > 0 && resolveFontBlob != nil {
+						cf.Data = resolveFontBlob(g.Font.Data)
+					}
+					if g.Font.VariationCoords != nil {
+						vc := make([]float32, len(g.Font.VariationCoords))
+						copy(vc, g.Font.VariationCoords)
+						cf.VariationCoords = vc
+					}
+					cfPtr := &cf
+					if lastSrcFont != nil {
+						if clonedFonts == nil {
+							clonedFonts = make(map[*SceneGlyphFont]*SceneGlyphFont, 4)
+							clonedFonts[lastSrcFont] = lastDstFont
+						}
+						clonedFonts[g.Font] = cfPtr
+					}
+					lastSrcFont = g.Font
+					lastDstFont = cfPtr
+					cg.Font = cfPtr
+				}
 			}
-			if g.BitmapData != nil {
-				cg.BitmapData = bytes.Clone(g.BitmapData)
-			}
-			if g.VariationCoords != nil {
-				vc := make([]float32, len(g.VariationCoords))
-				copy(vc, g.VariationCoords)
-				cg.VariationCoords = vc
+			if g.Extra != nil {
+				ce := *g.Extra
+				if g.Extra.ColorLayers != nil {
+					layers := make([]SceneColorGlyphLayer, len(g.Extra.ColorLayers))
+					for li, cl := range g.Extra.ColorLayers {
+						layers[li] = cloneSceneColorGlyphLayer(cl)
+					}
+					ce.ColorLayers = layers
+				}
+				if g.Extra.BitmapData != nil {
+					ce.BitmapData = bytes.Clone(g.Extra.BitmapData)
+				}
+				cg.Extra = &ce
 			}
 			glyphs[i] = cg
 		}
@@ -2241,57 +2339,53 @@ func buildSceneGlyph(fonts *fontCatalog, pg positionedGlyph, xOffset float64, fa
 	return buildSceneGlyphWithWeight(fonts, pg, xOffset, family, 0, bold, italic)
 }
 
-// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并按需提取彩色图层、多码点簇与可变字体轴坐标
+// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并共享只读SceneGlyphFont与按需分配扩展数据
 // 入参: fonts 字体目录, pg 定位后的字形信息, xOffset 相对文本段起点的水平偏移, family 目标字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: SceneGlyph 构造完成的场景字形
 func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset float64, family string, weight int, bold, italic bool) SceneGlyph {
-	sg := SceneGlyph{
-		Rune:       pg.Rune,
-		GID:        pg.GID,
-		Cluster:    pg.Cluster,
-		X:          xOffset + pg.X,
-		XOffset:    pg.XOffset,
-		YOffset:    pg.YOffset,
-		Advance:    pg.Advance,
-		FontFamily: family,
-		Weight:     weight,
-		Bold:       bold,
-		Italic:     italic,
-	}
-	if pg.Color != nil {
-		sg.BitmapData = pg.Color.BitmapData
-		sg.BitmapFormat = pg.Color.BitmapFormat
-		sg.BitmapMetrics = pg.Color.BitmapMetrics
-	}
+	var face *basefont.Face
+	effFamily := family
 	if pg.Face != nil && (pg.GID != 0 || pg.Rune == ' ') {
-		sg.face = pg.Face
-		sg.FontData = pg.Face.RawData()
-		sg.FontIndex = pg.Face.FaceIndex()
-		sg.FontBold = pg.Face.Info.Bold || basefont.EffectiveWeight(pg.Face.Info.Weight, pg.Face.Info.Bold) >= 600
-		sg.FontItalic = pg.Face.Info.Italic
-		if pg.Face.Info.Family != "" {
-			sg.FontFamily = pg.Face.Info.Family
-		}
-		if nc := pg.Face.NormalizedCoords(); len(nc) > 0 {
-			vc := make([]float32, len(nc))
-			for i, v := range nc {
-				vc[i] = float32(v)
-			}
-			sg.VariationCoords = vc
-		}
-		if pg.Color != nil && len(pg.Color.ColorLayers) > 0 {
-			layers := make([]SceneColorGlyphLayer, 0, len(pg.Color.ColorLayers))
-			for _, cl := range pg.Color.ColorLayers {
-				if sl, ok := convertBaseColorLayer(fonts, pg.Face, cl); ok {
-					layers = append(layers, sl)
-				}
-			}
-			sg.ColorLayers = layers
-		}
+		face = pg.Face
 	} else if isCJKRune(pg.Rune) {
 		if cjk := cjkFamilyForLatinFont(family); cjk != "" {
-			sg.FontFamily = cjk
+			effFamily = cjk
 		}
+	}
+	var glyphFont *SceneGlyphFont
+	if fonts != nil {
+		glyphFont = fonts.internSceneGlyphFont(face, effFamily, weight)
+	} else {
+		glyphFont = makeSceneGlyphFont(face, effFamily, weight)
+	}
+	sg := SceneGlyph{
+		Font:    glyphFont,
+		Rune:    pg.Rune,
+		GID:     pg.GID,
+		X:       xOffset + pg.X,
+		XOffset: pg.XOffset,
+		YOffset: pg.YOffset,
+		Advance: pg.Advance,
+		Bold:    bold,
+		Italic:  italic,
+	}
+	if pg.Cluster != "" || pg.Color != nil {
+		ext := &SceneGlyphExtra{Cluster: pg.Cluster}
+		if pg.Color != nil {
+			ext.BitmapData = pg.Color.BitmapData
+			ext.BitmapFormat = pg.Color.BitmapFormat
+			ext.BitmapMetrics = pg.Color.BitmapMetrics
+			if face != nil && len(pg.Color.ColorLayers) > 0 {
+				layers := make([]SceneColorGlyphLayer, 0, len(pg.Color.ColorLayers))
+				for _, cl := range pg.Color.ColorLayers {
+					if sl, ok := convertBaseColorLayer(fonts, face, cl); ok {
+						layers = append(layers, sl)
+					}
+				}
+				ext.ColorLayers = layers
+			}
+		}
+		sg.Extra = ext
 	}
 	return sg
 }
@@ -2419,12 +2513,12 @@ func materializeSceneElementsOutlines(elems []SceneElement) {
 			glyphs := elems[i].Text.Glyphs
 			for j := range glyphs {
 				g := &glyphs[j]
-				if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+				if (g.Extra != nil && !g.Extra.Outline.Empty()) || g.Font == nil || g.Font.face == nil || g.GID == 0 {
 					continue
 				}
-				f := applyVariationCoordsToFace(g.face, g.VariationCoords)
+				f := applyVariationCoordsToFace(g.Font.face, g.Font.VariationCoords)
 				if p, ok, err := f.Outline(g.GID); err == nil && ok {
-					g.Outline = p
+					g.ensureExtra().Outline = p
 				}
 			}
 		case SceneElementImage:
@@ -2565,7 +2659,7 @@ func alignGlyphClustersToLogicalRunes(runes []rune, glyphs []SceneGlyph, gStart,
 	}
 	hasCluster := false
 	for i := range glyphs {
-		if glyphs[i].Cluster != "" {
+		if glyphs[i].cluster() != "" {
 			hasCluster = true
 			break
 		}
@@ -2580,7 +2674,7 @@ func alignGlyphClustersToLogicalRunes(runes []rune, glyphs []SceneGlyph, gStart,
 	}
 	clusters := make([]glyphClusterSpan, 0, len(glyphs))
 	for i := range glyphs {
-		cl := glyphs[i].Cluster
+		cl := glyphs[i].cluster()
 		if cl == "" {
 			if len(clusters) > 0 {
 				last := &clusters[len(clusters)-1]
@@ -2775,7 +2869,7 @@ func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect 
 					continue
 				}
 				adv := g.Advance * scaleX
-				vm := resolveVerticalGlyphMetrics(g.face, g.GID, g.Rune, size, adv, vMode, t.Lang)
+				vm := resolveVerticalGlyphMetrics(g.glyphFace(), g.GID, g.Rune, size, adv, vMode, t.Lang)
 				step := vm.Step
 				if g.RotatedVertical && adv > 0 && !vm.RotateLatin && !vm.UsedVertSub {
 					step = adv
@@ -2794,9 +2888,9 @@ func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect 
 		hasMultiOrReorder := false
 		if len(runes) > 0 {
 			for i, g := range t.Glyphs {
-				if g.Cluster != "" {
+				if cl := g.cluster(); cl != "" {
 					hasCluster = true
-					if utf8.RuneCountInString(g.Cluster) != 1 || i >= len(runes) || g.Rune != runes[i] {
+					if utf8.RuneCountInString(cl) != 1 || i >= len(runes) || g.Rune != runes[i] {
 						hasMultiOrReorder = true
 					}
 				}
@@ -2935,6 +3029,363 @@ func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect 
 	return out
 }
 
+// ensureExtra 确保画刷扩展结构体已分配并返回其指针
+// 返回: *ScenePaintExtra 画刷扩展配置指针
+func (p *ScenePaint) ensureExtra() *ScenePaintExtra {
+	if p.Extra == nil {
+		p.Extra = &ScenePaintExtra{}
+	}
+	return p.Extra
+}
+
+// backgroundColor 返回画刷背景色（未设置扩展配置时返回零值）
+// 返回: gfxgo.Color 背景颜色
+func (p *ScenePaint) backgroundColor() gfxgo.Color {
+	if p == nil || p.Extra == nil {
+		return gfxgo.Color{}
+	}
+	return p.Extra.BackgroundColor
+}
+
+// stops 返回渐变画刷的色标列表（未设置扩展配置时返回nil）
+// 返回: []SceneGradientStop 渐变色标切片
+func (p *ScenePaint) stops() []SceneGradientStop {
+	if p == nil || p.Extra == nil {
+		return nil
+	}
+	return p.Extra.Stops
+}
+
+// pattern 返回图案画刷的预置图案名称（未设置扩展配置时返回空串）
+// 返回: string 图案名称
+func (p *ScenePaint) pattern() string {
+	if p == nil || p.Extra == nil {
+		return ""
+	}
+	return p.Extra.Pattern
+}
+
+// bounds 返回图像或渐变画刷的作用范围矩形（未设置扩展配置时返回零值）
+// 返回: gfxgo.Rect 画刷边界矩形
+func (p *ScenePaint) bounds() gfxgo.Rect {
+	if p == nil || p.Extra == nil {
+		return gfxgo.Rect{}
+	}
+	return p.Extra.Bounds
+}
+
+// tile 判断图像画刷是否启用平铺模式
+// 返回: bool 是否平铺
+func (p *ScenePaint) tile() bool {
+	return p != nil && p.Extra != nil && p.Extra.Tile
+}
+
+// imageData 返回图像画刷携带的原始图像字节（未设置扩展配置时返回nil）
+// 返回: []byte 图像原始字节
+func (p *ScenePaint) imageData() []byte {
+	if p == nil || p.Extra == nil {
+		return nil
+	}
+	return p.Extra.ImageData
+}
+
+// imageFormat 返回图像画刷的图像格式标识（未设置扩展配置时返回空串）
+// 返回: string 图像格式标识
+func (p *ScenePaint) imageFormat() string {
+	if p == nil || p.Extra == nil {
+		return ""
+	}
+	return p.Extra.ImageFormat
+}
+
+// imageEffects 返回图像画刷的色彩特效配置指针（未设置扩展配置时返回nil）
+// 返回: *SceneImageEffects 图像色彩特效配置
+func (p *ScenePaint) imageEffects() *SceneImageEffects {
+	if p == nil || p.Extra == nil {
+		return nil
+	}
+	return p.Extra.ImageEffects
+}
+
+// start 返回渐变画刷起点坐标（未设置扩展配置时返回零值）
+// 返回: gfxgo.Point 渐变起点
+func (p *ScenePaint) start() gfxgo.Point {
+	if p == nil || p.Extra == nil {
+		return gfxgo.Point{}
+	}
+	return p.Extra.Start
+}
+
+// end 返回渐变画刷终点坐标（未设置扩展配置时返回零值）
+// 返回: gfxgo.Point 渐变终点
+func (p *ScenePaint) end() gfxgo.Point {
+	if p == nil || p.Extra == nil {
+		return gfxgo.Point{}
+	}
+	return p.Extra.End
+}
+
+// startRadius 返回径向渐变起始半径（未设置扩展配置时返回0）
+// 返回: float64 起始半径
+func (p *ScenePaint) startRadius() float64 {
+	if p == nil || p.Extra == nil {
+		return 0
+	}
+	return p.Extra.StartRadius
+}
+
+// radius 返回径向渐变终止半径（未设置扩展配置时返回0）
+// 返回: float64 终止半径
+func (p *ScenePaint) radius() float64 {
+	if p == nil || p.Extra == nil {
+		return 0
+	}
+	return p.Extra.Radius
+}
+
+// startAngle 返回扫描渐变起始角度（未设置扩展配置时返回0）
+// 返回: float64 起始角度
+func (p *ScenePaint) startAngle() float64 {
+	if p == nil || p.Extra == nil {
+		return 0
+	}
+	return p.Extra.StartAngle
+}
+
+// endAngle 返回扫描渐变终止角度（未设置扩展配置时返回0）
+// 返回: float64 终止角度
+func (p *ScenePaint) endAngle() float64 {
+	if p == nil || p.Extra == nil {
+		return 0
+	}
+	return p.Extra.EndAngle
+}
+
+// pathType 返回路径渐变类型标识（未设置扩展配置时返回空串）
+// 返回: string 路径渐变类型
+func (p *ScenePaint) pathType() string {
+	if p == nil || p.Extra == nil {
+		return ""
+	}
+	return p.Extra.PathType
+}
+
+// gradientFlip 返回渐变平铺翻转模式（未设置扩展配置时返回空串）
+// 返回: string 翻转模式标识
+func (p *ScenePaint) gradientFlip() string {
+	if p == nil || p.Extra == nil {
+		return ""
+	}
+	return p.Extra.GradientFlip
+}
+
+// spread 返回渐变越界扩展模式（未设置扩展配置时返回零值）
+// 返回: gfxgo.SpreadMode 渐变扩展模式
+func (p *ScenePaint) spread() gfxgo.SpreadMode {
+	if p == nil || p.Extra == nil {
+		return 0
+	}
+	return p.Extra.Spread
+}
+
+// ensureExtra 确保描边扩展结构体已分配并返回其指针
+// 返回: *SceneStrokeExtra 描边扩展配置指针
+func (s *SceneStroke) ensureExtra() *SceneStrokeExtra {
+	if s.Extra == nil {
+		s.Extra = &SceneStrokeExtra{}
+	}
+	return s.Extra
+}
+
+// dash 返回描边虚线数组（未设置扩展配置时返回nil）
+// 返回: []float64 虚线长度切片
+func (s *SceneStroke) dash() []float64 {
+	if s == nil || s.Extra == nil {
+		return nil
+	}
+	return s.Extra.Dash
+}
+
+// dashOffset 返回描边虚线起始偏移
+// 返回: float64 虚线偏移量
+func (s *SceneStroke) dashOffset() float64 {
+	if s == nil || s.Extra == nil {
+		return 0
+	}
+	return s.Extra.DashOffset
+}
+
+// headEnd 返回描边起点箭头配置指针
+// 返回: *SceneLineEnd 起点箭头配置
+func (s *SceneStroke) headEnd() *SceneLineEnd {
+	if s == nil || s.Extra == nil {
+		return nil
+	}
+	return s.Extra.HeadEnd
+}
+
+// tailEnd 返回描边终点箭头配置指针
+// 返回: *SceneLineEnd 终点箭头配置
+func (s *SceneStroke) tailEnd() *SceneLineEnd {
+	if s == nil || s.Extra == nil {
+		return nil
+	}
+	return s.Extra.TailEnd
+}
+
+// compound 返回描边复合线型名称
+// 返回: string 复合线型标识
+func (s *SceneStroke) compound() string {
+	if s == nil || s.Extra == nil {
+		return ""
+	}
+	return s.Extra.Compound
+}
+
+// align 返回描边对齐方式标识
+// 返回: string 描边对齐方式
+func (s *SceneStroke) align() string {
+	if s == nil || s.Extra == nil {
+		return ""
+	}
+	return s.Extra.Align
+}
+
+// glyphFace 返回字形绑定的内部字体面指针
+// 返回: *basefont.Face 底层字体面指针
+func (g SceneGlyph) glyphFace() *basefont.Face {
+	if g.Font == nil {
+		return nil
+	}
+	return g.Font.face
+}
+
+// fontFamily 返回字形使用的字体族名
+// 返回: string 字体族名
+func (g SceneGlyph) fontFamily() string {
+	if g.Font == nil {
+		return ""
+	}
+	return g.Font.Family
+}
+
+// fontData 返回字形绑定的只读原始字体字节切片
+// 返回: []byte 原始字体字节
+func (g SceneGlyph) fontData() []byte {
+	if g.Font == nil {
+		return nil
+	}
+	return g.Font.Data
+}
+
+// fontIndex 返回字形在TTC字体集合中的索引
+// 返回: int TTC字面索引
+func (g SceneGlyph) fontIndex() int {
+	if g.Font == nil {
+		return 0
+	}
+	return g.Font.Index
+}
+
+// weight 返回字形请求的字重值
+// 返回: int 100..900字重值
+func (g SceneGlyph) weight() int {
+	if g.Font == nil {
+		return 0
+	}
+	return g.Font.Weight
+}
+
+// fontBold 返回底层字面自身是否具备物理粗体属性
+// 返回: bool 物理粗体标志
+func (g SceneGlyph) fontBold() bool {
+	if g.Font == nil {
+		return false
+	}
+	return g.Font.Bold
+}
+
+// fontItalic 返回底层字面自身是否具备物理斜体属性
+// 返回: bool 物理斜体标志
+func (g SceneGlyph) fontItalic() bool {
+	if g.Font == nil {
+		return false
+	}
+	return g.Font.Italic
+}
+
+// variationCoords 返回字形使用的归一化可变字体轴坐标切片
+// 返回: []float32 归一化轴坐标
+func (g SceneGlyph) variationCoords() []float32 {
+	if g.Font == nil {
+		return nil
+	}
+	return g.Font.VariationCoords
+}
+
+// outline 返回字形已生成的1-EM矢量轮廓
+// 返回: gfxgo.Path 1-EM矢量轮廓
+func (g SceneGlyph) outline() gfxgo.Path {
+	if g.Extra == nil {
+		return gfxgo.Path{}
+	}
+	return g.Extra.Outline
+}
+
+// colorLayers 返回字形的COLR彩色图层切片
+// 返回: []SceneColorGlyphLayer 彩色图层切片
+func (g SceneGlyph) colorLayers() []SceneColorGlyphLayer {
+	if g.Extra == nil {
+		return nil
+	}
+	return g.Extra.ColorLayers
+}
+
+// bitmapData 返回字形的彩色位图字节切片
+// 返回: []byte 位图原始字节
+func (g SceneGlyph) bitmapData() []byte {
+	if g.Extra == nil {
+		return nil
+	}
+	return g.Extra.BitmapData
+}
+
+// bitmapFormat 返回字形彩色位图格式标识
+// 返回: string 位图格式标识
+func (g SceneGlyph) bitmapFormat() string {
+	if g.Extra == nil {
+		return ""
+	}
+	return g.Extra.BitmapFormat
+}
+
+// cluster 返回字形对应的多码点语义簇文本
+// 返回: string 簇文本
+func (g SceneGlyph) cluster() string {
+	if g.Extra == nil {
+		return ""
+	}
+	return g.Extra.Cluster
+}
+
+// bitmapMetrics 返回字形彩色位图的定位度量信息
+// 返回: SceneColorGlyphMetrics 位图度量
+func (g SceneGlyph) bitmapMetrics() SceneColorGlyphMetrics {
+	if g.Extra == nil {
+		return SceneColorGlyphMetrics{}
+	}
+	return g.Extra.BitmapMetrics
+}
+
+// ensureExtra 确保字形扩展数据结构体已分配并返回其指针
+// 返回: *SceneGlyphExtra 字形扩展数据指针
+func (g *SceneGlyph) ensureExtra() *SceneGlyphExtra {
+	if g.Extra == nil {
+		g.Extra = &SceneGlyphExtra{}
+	}
+	return g.Extra
+}
+
 // AddPath 向页面场景追加矢量路径元素
 // 入参: p 待追加的矢量路径图元
 func (s *PageScene) AddPath(p *ScenePath) {
@@ -3032,18 +3483,21 @@ func (s *PageScene) PopGroup() {
 // GlyphOutline 返回当前字形的1-EM空间矢量轮廓路径，优先使用已生成的轮廓否则按内置字体面或FontData与VariationCoords惰性提取
 // 返回: gfxgo.Path 1-EM矢量轮廓路径, bool 是否存在有效轮廓
 func (g SceneGlyph) GlyphOutline() (gfxgo.Path, bool) {
-	if !g.Outline.Empty() {
-		return g.Outline, true
+	if g.Extra != nil && !g.Extra.Outline.Empty() {
+		return g.Extra.Outline, true
 	}
-	if g.face != nil && g.GID != 0 {
-		f := applyVariationCoordsToFace(g.face, g.VariationCoords)
+	if g.Font == nil {
+		return gfxgo.Path{}, false
+	}
+	if g.Font.face != nil && g.GID != 0 {
+		f := applyVariationCoordsToFace(g.Font.face, g.Font.VariationCoords)
 		if p, ok, err := f.Outline(g.GID); err == nil && ok {
 			return p, true
 		}
 	}
-	if len(g.FontData) > 0 {
-		if face, err := basefont.Parse(g.FontData, g.FontIndex); err == nil {
-			face = applyVariationCoordsToFace(face, g.VariationCoords)
+	if len(g.Font.Data) > 0 {
+		if face, err := basefont.Parse(g.Font.Data, g.Font.Index); err == nil {
+			face = applyVariationCoordsToFace(face, g.Font.VariationCoords)
 			gid := g.GID
 			if gid == 0 && g.Rune != 0 {
 				if mapped, ok := face.GlyphID(g.Rune); ok {

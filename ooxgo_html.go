@@ -22,7 +22,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -285,8 +284,6 @@ type htmlFlowImage struct {
 	dispMIME    string
 	dispData    []byte
 	dispDPI     float64
-	dispLimPx   int64
-	dispLimMem  int64
 }
 
 // htmlPPTXFlowSlot 描述PPTX流式导出中单个逻辑视图页与真实OPC部件集合的映射关系
@@ -409,9 +406,6 @@ type htmlXLSXSparklineEntry struct {
 	sp  Sparkline
 }
 
-// htmlLimitsCtxKey 作为上下文键在HTML导出链路中透传调用方配置的光栅与解码资源上限
-type htmlLimitsCtxKey struct{}
-
 // htmlWarnCtxKey 作为上下文键在HTML导出链路中透传调用方配置的诊断回调
 type htmlWarnCtxKey struct{}
 
@@ -432,32 +426,6 @@ func releaseHTMLBufioWriter(bw *bufio.Writer) {
 	}
 	bw.Reset(io.Discard)
 	htmlBufioWriterPool.Put(bw)
-}
-
-// htmlWithRenderLimits 将可选光栅与解码资源上限绑定至HTML导出上下文
-// 入参: ctx 基础上下文, limits 可选资源上限指针
-// 返回: context.Context 携带资源上限的上下文
-func htmlWithRenderLimits(ctx context.Context, limits *gfxgo.Limits) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if limits == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, htmlLimitsCtxKey{}, limits)
-}
-
-// htmlRenderLimitsFromContext 从HTML导出上下文中读取可选光栅与解码资源上限
-// 入参: ctx 导出上下文
-// 返回: *gfxgo.Limits 资源上限指针（未配置返回nil）
-func htmlRenderLimitsFromContext(ctx context.Context) *gfxgo.Limits {
-	if ctx == nil {
-		return nil
-	}
-	if lim, ok := ctx.Value(htmlLimitsCtxKey{}).(*gfxgo.Limits); ok {
-		return lim
-	}
-	return nil
 }
 
 // htmlWithWarning 将可选非致命诊断回调绑定至HTML导出上下文
@@ -501,7 +469,6 @@ func ExportHTML(ctx context.Context, scenes []*PageScene, meta []HTMLSlideMeta, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	selected := htmlSelectIndices(len(scenes), opts.Pages)
 	if len(selected) == 0 && len(scenes) > 0 && len(opts.Pages) > 0 {
@@ -1226,9 +1193,6 @@ func htmlRenderPageSVGFragmentInto(dst *bytes.Buffer, sw *svgSceneWriter, page *
 	sw.ctm = gfxgo.Identity()
 	sw.viewport = gfxgo.RectXYWH(0, 0, page.Width, page.Height)
 	sw.hasViewport = true
-	if sw.maxDepth == 0 && sw.maxEffectDepth == 0 {
-		sw.maxDepth, sw.maxEffectDepth = resolveSceneRecursionLimits(sw.opts.Limits, 0)
-	}
 	if sw.gfr == nil {
 		sw.gfr = &glyphFaceResolver{fonts: sw.fonts, imgCache: sw.imgCache}
 	}
@@ -1583,11 +1547,9 @@ func htmlRenderElementsInlineSVG(ctx context.Context, elems []SceneElement, boun
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	limits := htmlRenderLimitsFromContext(ctx)
-	maxDepth, _ := resolveSceneRecursionLimits(limits, 0)
 	b := bounds
 	if b.Empty() {
-		b = estimateElementsBoundsWithLimit(elems, fonts, maxDepth)
+		b = estimateElementsBounds(elems, fonts)
 	}
 	if b.Empty() || !isFiniteFloat(b.Min.X) || !isFiniteFloat(b.Min.Y) || !isFiniteFloat(b.Max.X) || !isFiniteFloat(b.Max.Y) || b.Width() <= 0 || b.Height() <= 0 {
 		return "", nil
@@ -1600,7 +1562,7 @@ func htmlRenderElementsInlineSVG(ctx context.Context, elems []SceneElement, boun
 	sw := &svgSceneWriter{
 		ctx:             ctx,
 		prec:            2,
-		opts:            SVGOptions{FallbackDPI: fallbackDPI, Limits: limits},
+		opts:            SVGOptions{FallbackDPI: fallbackDPI},
 		fonts:           fonts,
 		imgCache:        imgCache,
 		pngEnc:          enc,
@@ -1678,8 +1640,7 @@ func htmlRenderMathInlineSVG(ctx context.Context, mf *MathFormula, fontSize floa
 		}
 		return `<div class="oox-math-block">` + html.EscapeString(plain) + `</div>`, nil
 	}
-	maxDepth, _ := resolveSceneRecursionLimits(htmlRenderLimitsFromContext(ctx), 0)
-	estB := estimateElementsBoundsWithLimit(elems, fonts, maxDepth)
+	estB := estimateElementsBounds(elems, fonts)
 	if w > 0 && asc+desc > 0 {
 		mb := gfxgo.Rect{Min: gfxgo.Pt(0, fontSize-asc), Max: gfxgo.Pt(w, fontSize+desc)}
 		if estB.Empty() {
@@ -1795,7 +1756,7 @@ func htmlRenderSmartArtInlineSVG(ctx context.Context, parts *SmartArtParts, them
 	elems := renderSmartArtPartsToSceneElements(parts, th, nil, fonts, bounds)
 	label := htmlCleanAltText(alt)
 	if label == "" {
-		label = extractSmartArtPartsPlainText(parts)
+		label, _ = extractSmartArtPartsPlainText(parts)
 	}
 	if len(elems) == 0 {
 		if label != "" {
@@ -1860,9 +1821,9 @@ func htmlBuildWordShapeOwnSceneElements(sh *WordShape, ox, oy float64, out *[]Sc
 	} else {
 		var fill ScenePaint
 		if sh.Fill != nil {
-			fill = *sh.Fill
-			if fill.Bounds.Empty() {
-				fill.Bounds = rect
+			fill = cloneScenePaint(*sh.Fill)
+			if fill.bounds().Empty() {
+				fill.ensureExtra().Bounds = rect
 			}
 		}
 		if fill.Kind != ScenePaintNone || sh.Stroke != nil {
@@ -2487,7 +2448,6 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, warn)
 	if opts.Mode == HTMLModeAuto {
 		if htmlMetaHasSlidesEffects(meta) {
@@ -2519,7 +2479,6 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 	}
 	interactiveAnims := htmlInteractiveAnimations(opts)
 	sharedPool := &svgSharedResourcePool{}
-	maxGroupD, maxEffD := resolveSceneRecursionLimits(opts.SVGOptions.Limits, 0)
 	newPageSW := func(pageCtx context.Context, pageEnc *gfxgo.PNGEncoder) *svgSceneWriter {
 		wInst := &svgSceneWriter{
 			ctx:             pageCtx,
@@ -2531,8 +2490,6 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 			pngEnc:          pageEnc,
 			fallbackDPI:     opts.SVGOptions.FallbackDPI,
 			warning:         warn,
-			maxDepth:        maxGroupD,
-			maxEffectDepth:  maxEffD,
 			ctm:             gfxgo.Identity(),
 			sharedPool:      sharedPool,
 			emitAnchors:     opts.Mode == HTMLModeSlides,
@@ -3675,25 +3632,7 @@ func htmlFlowMetafileTargetSize(data []byte, hintW, hintH int) (float64, float64
 	return 480, 360
 }
 
-// htmlNormalizeRenderLimitPair 将渲染资源上限规范化为像素与内存双缓存键（全0表示默认，负值或另一侧显式配置下的0规范为-1）
-// 入参: limits 可选渲染资源上限
-// 返回: int64 规范化像素限额键, int64 规范化内存限额键
-func htmlNormalizeRenderLimitPair(limits *gfxgo.Limits) (int64, int64) {
-	if limits == nil || (limits.MaxPixels == 0 && limits.MaxMemoryBytes == 0) {
-		return 0, 0
-	}
-	limPx := int64(-1)
-	if limits.MaxPixels > 0 {
-		limPx = limits.MaxPixels
-	}
-	limMem := int64(-1)
-	if limits.MaxMemoryBytes > 0 {
-		limMem = limits.MaxMemoryBytes
-	}
-	return limPx, limMem
-}
-
-// htmlFlowResolveBrowserImageWithDPI 按指定FallbackDPI与完整像素/内存限额将图像转换为浏览器可直接显示的MIME与字节，不负缓存失败结果
+// htmlFlowResolveBrowserImageWithDPI 按指定FallbackDPI将图像转换为浏览器可直接显示的MIME与字节，不负缓存失败结果
 // 入参: ctx 取消上下文, img 流式图像条目指针, fallbackDPI 可选目标光栅DPI（<=0采用默认144）, fonts 字体目录, pngEnc PNG编码器, imgCache 图像解码缓存
 // 返回: string 浏览器兼容MIME类型, []byte 对应编码字节, error 取消或编码错误
 func htmlFlowResolveBrowserImageWithDPI(ctx context.Context, img *htmlFlowImage, fallbackDPI float64, fonts *fontCatalog, pngEnc *gfxgo.PNGEncoder, imgCache *renderImageCache) (string, []byte, error) {
@@ -3707,9 +3646,8 @@ func htmlFlowResolveBrowserImageWithDPI(ctx context.Context, img *htmlFlowImage,
 	if !isFiniteFloat(effDPI) || effDPI <= 0 {
 		effDPI = 144.0
 	}
-	limPx, limMem := htmlNormalizeRenderLimitPair(htmlRenderLimitsFromContext(ctx))
 	img.mu.Lock()
-	if img.encoded && math.Abs(img.dispDPI-effDPI) < 1e-3 && img.dispLimPx == limPx && img.dispLimMem == limMem {
+	if img.encoded && math.Abs(img.dispDPI-effDPI) < 1e-3 {
 		mime, data := img.dispMIME, img.dispData
 		img.mu.Unlock()
 		return mime, data, nil
@@ -3726,15 +3664,13 @@ func htmlFlowResolveBrowserImageWithDPI(ctx context.Context, img *htmlFlowImage,
 	img.dispMIME = mime
 	img.dispData = payload
 	img.dispDPI = effDPI
-	img.dispLimPx = limPx
-	img.dispLimMem = limMem
 	img.encoded = true
 	outMIME, outData := img.dispMIME, img.dispData
 	img.mu.Unlock()
 	return outMIME, outData, nil
 }
 
-// htmlFlowEncodeBrowserPayloadWithDPI 按真实尺寸、调用方FallbackDPI与安全总像素预算将原始图像或EMF/WMF元文件转换为浏览器原生可渲染的MIME与载荷
+// htmlFlowEncodeBrowserPayloadWithDPI 按真实尺寸与调用方FallbackDPI将原始图像或EMF/WMF元文件转换为浏览器原生可渲染的MIME与载荷
 // 入参: ctx 取消上下文, data 原始图像字节, format 提示格式名, hintW 提示宽, hintH 提示高, fallbackDPI 可选目标光栅DPI, fonts 字体目录, pngEnc PNG编码器, imgCache 图像缓存
 // 返回: string 真实MIME类型, []byte 对应字节, error 取消或编码错误
 func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, format string, hintW, hintH int, fallbackDPI float64, fonts *fontCatalog, pngEnc *gfxgo.PNGEncoder, imgCache *renderImageCache) (string, []byte, error) {
@@ -3744,10 +3680,8 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
-	limits := htmlRenderLimitsFromContext(ctx)
 	warn := htmlWarningFromContext(ctx, fonts)
-	_, maxMem := extractBaseImageLimits(limits)
-	det := strings.ToLower(strings.TrimSpace(baseimg.DetectWithLimits(data, maxMem)))
+	det := strings.ToLower(strings.TrimSpace(baseimg.Detect(data)))
 	switch det {
 	case "png":
 		return htmlFlowSanitizeImageMIME("image/png"), data, nil
@@ -3773,7 +3707,7 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	fmtLow := strings.ToLower(strings.TrimSpace(format))
 	if fmtLow == "emf" || fmtLow == "wmf" || fmtLow == "emz" || fmtLow == "wmz" || htmlFlowIsMetafileBytes(data) {
 		wPt, hPt := htmlFlowMetafileTargetSize(data, hintW, hintH)
-		elems, ok := parseMetafileToSceneElementsWithLimits(data, wPt, hPt, fonts, limits, warn)
+		elems, ok := parseMetafileToSceneElementsWithWarning(data, wPt, hPt, fonts, warn)
 		if !ok || len(elems) == 0 {
 			if warn != nil {
 				warn(Diagnostic{Stage: "html", Code: "metafileDecodeFailed", Message: "failed to decode embedded metafile"})
@@ -3787,33 +3721,16 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		if !isFiniteFloat(dpi) || dpi <= 0 {
 			dpi = 144.0
 		}
-		if limPx, hasLim := resolveRenderPixelLimit(limits, renderMaxDecodePixels); hasLim {
-			scale := dpi / 72.0
-			maxPixels := float64(limPx)
-			if area := (wPt * scale) * (hPt * scale); !isFiniteFloat(area) || area > maxPixels {
-				if area > 0 && isFiniteFloat(area) {
-					dpi *= math.Sqrt(maxPixels / area)
-				} else {
-					dpi = 144.0
-				}
-			}
-		}
-		if !isFiniteFloat(dpi) || dpi <= 0 {
-			dpi = 72.0
-		}
 		tr := gfxgo.Transparent
 		tmpScene := &PageScene{Width: wPt, Height: hPt, Background: gfxgo.Transparent, Elements: elems}
 		ic := imgCache
 		if ic == nil {
 			ic = newRenderImageCache()
 		}
-		rgba, rerr := renderSceneToRGBACore(ctx, tmpScene, RenderOptions{DPI: dpi, Background: &tr, Limits: limits}, fonts, warn, ic)
+		rgba, rerr := renderSceneToRGBACore(ctx, tmpScene, RenderOptions{DPI: dpi, Background: &tr}, fonts, warn, ic)
 		if rerr != nil {
 			if isContextCancelErr(rerr, ctx) {
 				return "", nil, contextCancelErr(rerr, ctx)
-			}
-			if errors.Is(rerr, ErrLimitExceeded) || errors.Is(rerr, gfxgo.ErrLimit) {
-				return "", nil, rerr
 			}
 			if warn != nil {
 				warn(Diagnostic{Stage: "html", Code: "metafileDecodeFailed", Message: rerr.Error()})
@@ -3831,9 +3748,6 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 			if isContextCancelErr(err, ctx) {
 				return "", nil, contextCancelErr(err, ctx)
 			}
-			if errors.Is(err, ErrLimitExceeded) || errors.Is(err, gfxgo.ErrLimit) {
-				return "", nil, err
-			}
 			if warn != nil {
 				warn(Diagnostic{Stage: "html", Code: "imageEncodeFailed", Message: err.Error()})
 			}
@@ -3844,16 +3758,13 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	var bm *cachedBitmap
 	var derr error
 	if imgCache != nil {
-		bm, _, derr = imgCache.loadBitmapWithSumLimits(ctx, data, limits)
+		bm, derr = imgCache.loadBitmap(ctx, data)
 	} else {
-		bm, derr = decodeBitmapDirectWithLimits(ctx, data, limits)
+		bm, derr = decodeBitmapDirect(ctx, data)
 	}
 	if derr != nil {
 		if isContextCancelErr(derr, ctx) {
 			return "", nil, contextCancelErr(derr, ctx)
-		}
-		if errors.Is(derr, ErrLimitExceeded) || errors.Is(derr, gfxgo.ErrLimit) {
-			return "", nil, derr
 		}
 		if det == "bmp" {
 			return htmlFlowSanitizeImageMIME("image/bmp"), data, nil
@@ -3886,9 +3797,6 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	if err := enc.EncodeContext(ctx, &pngBuf, rgba, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
 		if isContextCancelErr(err, ctx) {
 			return "", nil, contextCancelErr(err, ctx)
-		}
-		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, gfxgo.ErrLimit) {
-			return "", nil, err
 		}
 		if warn != nil {
 			warn(Diagnostic{Stage: "html", Code: "imageEncodeFailed", Message: err.Error()})
@@ -4056,13 +3964,13 @@ func htmlBorderToCSS(st *SceneStroke) string {
 		w = 0.75
 	}
 	style := "solid"
-	if st.Compound == "dbl" {
+	if st.compound() == "dbl" {
 		style = "double"
 		if w < 1.5 {
 			w = 2.25
 		}
-	} else if len(st.Dash) > 0 {
-		if st.Dash[0] <= w*1.6 {
+	} else if dash := st.dash(); len(dash) > 0 {
+		if dash[0] <= w*1.6 {
 			style = "dotted"
 		} else {
 			style = "dashed"
@@ -6693,8 +6601,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 					if target, ok := v.pkg.resolveRel(v.PartPath, rid); ok {
 						if raw, err := v.pkg.readPart(target); err == nil && len(raw) > 0 {
 							emittedImgHashes[sha256.Sum256(raw)] = true
-							_, maxMem := extractBaseImageLimits(htmlRenderLimitsFromContext(ctx))
-							return target, raw, baseimg.DetectWithLimits(raw, maxMem)
+							return target, raw, baseimg.Detect(raw)
 						}
 					}
 					return "", nil, ""
@@ -8976,8 +8883,8 @@ func htmlRenderCFIconInlineSVG(ic *xlsxCFIconEval) string {
 // 入参: cell 单元格对象, curSheetIdx 当前工作表0基索引, wb 工作簿指针, sheetPosByName 可见表名到位置映射, sheetPosByIdx 物理表索引到位置映射
 // 返回: string HTML href值, int 目标可见表位置(-1非内部), int 目标0基行号(-1无), int 目标0基列号(-1无), bool 是否内部跨表/表内链接
 func htmlResolveXLSXCellLink(cell Cell, curSheetIdx int, wb *Workbook, sheetPosByName map[string]int, sheetPosByIdx map[int]int) (string, int, int, int, bool) {
-	rawURI := strings.TrimSpace(cell.LinkURI)
-	rawLoc := strings.TrimSpace(cell.LinkLocation)
+	rawURI := strings.TrimSpace(cell.linkURI())
+	rawLoc := strings.TrimSpace(cell.linkLocation())
 	if rawURI != "" && !strings.HasPrefix(rawURI, "#") {
 		combined := rawURI
 		if rawLoc != "" && !strings.ContainsRune(combined, '#') {
@@ -9174,12 +9081,14 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 	}
 	cellText := func(cell Cell) string {
 		txt := strings.TrimSpace(cell.Text)
-		if txt == "" && len(cell.RichText) > 0 {
-			var sb strings.Builder
-			for _, rt := range cell.RichText {
-				sb.WriteString(rt.Text)
+		if txt == "" {
+			if rich := cell.richText(); len(rich) > 0 {
+				var sb strings.Builder
+				for _, rt := range rich {
+					sb.WriteString(rt.Text)
+				}
+				txt = strings.TrimSpace(sb.String())
 			}
-			txt = strings.TrimSpace(sb.String())
 		}
 		if txt == "" {
 			txt = strings.TrimSpace(cell.Raw)
@@ -9427,7 +9336,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 			}
 			for _, cols := range sh.Rows {
 				for _, cell := range cols {
-					if (strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" && !cell.hasCachedValue && cell.Raw == "" && cell.Text == "") || (xlsxCellHasFormula(cell) && !cell.hasCachedValue && cell.Raw == "" && cell.Text == "") {
+					if (strings.EqualFold(cell.formulaType(), "dataTable") && cell.formulaRef() != "" && !cell.hasFlag(cellFlagHasCachedValue) && cell.Raw == "" && cell.Text == "") || (xlsxCellHasFormula(cell) && !cell.hasFlag(cellFlagHasCachedValue) && cell.Raw == "" && cell.Text == "") {
 						needEval = true
 						break
 					}
@@ -9533,7 +9442,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 		sh := wb.Sheets[si]
 		for _, cols := range sh.Rows {
 			for _, cell := range cols {
-				if cell.LinkLocation == "" && !strings.HasPrefix(strings.TrimSpace(cell.LinkURI), "#") {
+				if cell.linkLocation() == "" && !strings.HasPrefix(strings.TrimSpace(cell.linkURI()), "#") {
 					continue
 				}
 				_, tPos, tRow, tCol, isInt := htmlResolveXLSXCellLink(cell, si, wb, sheetPosByName, sheetPosByIdx)
@@ -9656,9 +9565,9 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 			}
 		}
 		cellDisplayText := func(cell Cell) string {
-			if len(cell.RichText) > 0 {
+			if rich := cell.richText(); len(rich) > 0 {
 				var sb strings.Builder
-				for _, r := range cell.RichText {
+				for _, r := range rich {
 					sb.WriteString(r.Text)
 				}
 				if s := sb.String(); s != "" {
@@ -9701,7 +9610,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				if cIdx < 0 || sh.ColHidden(cIdx) {
 					continue
 				}
-				if strings.TrimSpace(cellDisplayText(cell)) != "" || cell.Image != nil || cell.IsCheckbox || len(commentAt[[2]int{rIdx, cIdx}]) > 0 || cell.LinkURI != "" || cell.LinkLocation != "" || htmlXLSXCellStyleHasVisual(cell.Style) || htmlXLSXCellStyleHasVisual(sh.effectiveCellStyle(rIdx, cIdx)) {
+				if strings.TrimSpace(cellDisplayText(cell)) != "" || cell.image() != nil || cell.IsCheckbox || len(commentAt[[2]int{rIdx, cIdx}]) > 0 || cell.linkURI() != "" || cell.linkLocation() != "" || htmlXLSXCellStyleHasVisual(cell.Style) || htmlXLSXCellStyleHasVisual(sh.effectiveCellStyle(rIdx, cIdx)) {
 					markActive(rIdx, cIdx)
 				}
 			}
@@ -9728,8 +9637,6 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 		}
 		const maxHTMLAutoGapRows = 64
 		const maxHTMLAutoGapCols = 32
-		const xlsxMaxValidRow = 1048575
-		const xlsxMaxValidCol = 16383
 		if maxRow >= 0 && maxCol >= 0 {
 			findLastVisibleRow := func(lo, hi int) (int, bool) {
 				for rr := hi; rr > lo; rr-- {
@@ -9808,7 +9715,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					activeRowSet[mr.StartRow] = true
 				}
 				effEndR := mr.EndRow
-				if effEndR > maxRow && effEndR > xlsxMaxValidRow {
+				if effEndR > maxRow && effEndR == math.MaxInt {
 					effEndR = maxRow
 				}
 				if effEndR-mr.StartRow <= maxHTMLAutoGapRows {
@@ -9827,7 +9734,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					activeColSet[mr.StartCol] = true
 				}
 				effEndC := mr.EndCol
-				if effEndC > maxCol && effEndC > xlsxMaxValidCol {
+				if effEndC > maxCol && effEndC == math.MaxInt {
 					effEndC = maxCol
 				}
 				if effEndC-mr.StartCol <= maxHTMLAutoGapCols {
@@ -10299,9 +10206,9 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 							css.WriteByte(';')
 						}
 					}
-					if cell.NumColor != nil && cell.NumColor.A > 0 && (hasCellFill || cell.NumColor.R > 0.02 || cell.NumColor.G > 0.02 || cell.NumColor.B > 0.02) {
+					if nc := cell.numColor(); nc != nil && nc.A > 0 && (hasCellFill || nc.R > 0.02 || nc.G > 0.02 || nc.B > 0.02) {
 						css.WriteString("color:")
-						css.WriteString(svgHexColor(*cell.NumColor))
+						css.WriteString(svgHexColor(*nc))
 						css.WriteByte(';')
 					}
 					if css.Len() > 0 {
@@ -10330,13 +10237,13 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 							_, _ = bodyW.WriteString(` checked`)
 						}
 						_ = bodyW.WriteByte('>')
-					} else if cell.Image != nil && len(cell.Image.Data) > 0 {
-						emittedSheetImgHashes[sha256.Sum256(cell.Image.Data)] = true
-						mime, payload, ierr := htmlFlowEncodeBrowserPayloadWithDPI(ctx, cell.Image.Data, cell.Image.Format, 0, 0, opts.SVGOptions.FallbackDPI, effFonts, pngEnc, imgCache)
+					} else if cImg := cell.image(); cImg != nil && len(cImg.Data) > 0 {
+						emittedSheetImgHashes[sha256.Sum256(cImg.Data)] = true
+						mime, payload, ierr := htmlFlowEncodeBrowserPayloadWithDPI(ctx, cImg.Data, cImg.Format, 0, 0, opts.SVGOptions.FallbackDPI, effFonts, pngEnc, imgCache)
 						if ierr != nil {
 							return ierr
 						}
-						htmlFlowWriteInlineImg(bodyW, mime, payload, cell.Image.Alt, cell.Image.Width, cell.Image.Height)
+						htmlFlowWriteInlineImg(bodyW, mime, payload, cImg.Alt, cImg.Width, cImg.Height)
 					} else if !hideVal {
 						href, targetSheetPos, _, _, isIntLink := htmlResolveXLSXCellLink(cell, si, wb, sheetPosByName, sheetPosByIdx)
 						if href != "" {
@@ -10356,8 +10263,8 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 							}
 							_ = bodyW.WriteByte('>')
 						}
-						if len(cell.RichText) > 0 {
-							for _, rt := range cell.RichText {
+						if rich := cell.richText(); len(rich) > 0 {
+							for _, rt := range rich {
 								var rst strings.Builder
 								if rt.Color != nil && rt.Color.A > 0 && (hasCellFill || rt.Color.R > 0.02 || rt.Color.G > 0.02 || rt.Color.B > 0.02) {
 									rst.WriteString("color:")
@@ -10991,11 +10898,12 @@ func htmlScenePaintToCSS(ctx context.Context, p *ScenePaint, fallbackDPI float64
 		}
 		return "background-color:" + htmlCSSColorWithAlpha(p.Color) + ";", htmlColorIsDarkOnWhite(p.Color), true, nil
 	case ScenePaintLinear:
-		if len(p.Stops) == 0 {
+		if p.Extra == nil || len(p.Extra.Stops) == 0 {
 			return "", false, false, nil
 		}
-		dx := p.End.X - p.Start.X
-		dy := p.End.Y - p.Start.Y
+		ex := p.Extra
+		dx := ex.End.X - ex.Start.X
+		dy := ex.End.Y - ex.Start.Y
 		deg := 180.0
 		if math.Hypot(dx, dy) > 1e-6 {
 			deg = math.Atan2(dx, -dy) * 180.0 / math.Pi
@@ -11004,12 +10912,12 @@ func htmlScenePaintToCSS(ctx context.Context, p *ScenePaint, fallbackDPI float64
 		var sb strings.Builder
 		var numBuf [32]byte
 		sb.WriteString("background-color:")
-		sb.WriteString(htmlCSSColorWithAlpha(p.Stops[0].Color))
+		sb.WriteString(htmlCSSColorWithAlpha(ex.Stops[0].Color))
 		sb.WriteString(";background-image:linear-gradient(")
 		sb.Write(strconv.AppendFloat(numBuf[:0], deg, 'f', 1, 64))
 		sb.WriteString("deg")
 		var sumR, sumG, sumB, sumA float64
-		for _, st := range p.Stops {
+		for _, st := range ex.Stops {
 			sb.WriteByte(',')
 			sb.WriteString(htmlCSSColorWithAlpha(st.Color))
 			sb.WriteByte(' ')
@@ -11021,29 +10929,30 @@ func htmlScenePaintToCSS(ctx context.Context, p *ScenePaint, fallbackDPI float64
 			sumA += float64(st.Color.A)
 		}
 		sb.WriteString(");")
-		n := float64(len(p.Stops))
+		n := float64(len(ex.Stops))
 		avg := gfxgo.Color{R: float32(sumR / n), G: float32(sumG / n), B: float32(sumB / n), A: float32(sumA / n)}
 		return sb.String(), htmlColorIsDarkOnWhite(avg), true, nil
 	case ScenePaintRadial, ScenePaintPathGradient:
-		if len(p.Stops) == 0 {
+		if p.Extra == nil || len(p.Extra.Stops) == 0 {
 			return "", false, false, nil
 		}
+		ex := p.Extra
 		cx, cy := 50.0, 50.0
-		if !p.Bounds.Empty() && p.Bounds.Width() > 1e-4 && p.Bounds.Height() > 1e-4 {
-			cx = clamp01((p.Start.X-p.Bounds.Min.X)/p.Bounds.Width()) * 100.0
-			cy = clamp01((p.Start.Y-p.Bounds.Min.Y)/p.Bounds.Height()) * 100.0
+		if !ex.Bounds.Empty() && ex.Bounds.Width() > 1e-4 && ex.Bounds.Height() > 1e-4 {
+			cx = clamp01((ex.Start.X-ex.Bounds.Min.X)/ex.Bounds.Width()) * 100.0
+			cy = clamp01((ex.Start.Y-ex.Bounds.Min.Y)/ex.Bounds.Height()) * 100.0
 		}
 		var sb strings.Builder
 		var numBuf [32]byte
 		sb.WriteString("background-color:")
-		sb.WriteString(htmlCSSColorWithAlpha(p.Stops[0].Color))
+		sb.WriteString(htmlCSSColorWithAlpha(ex.Stops[0].Color))
 		sb.WriteString(";background-image:radial-gradient(circle at ")
 		sb.Write(strconv.AppendFloat(numBuf[:0], cx, 'f', 1, 64))
 		sb.WriteString("% ")
 		sb.Write(strconv.AppendFloat(numBuf[:0], cy, 'f', 1, 64))
 		sb.WriteByte('%')
 		var sumR, sumG, sumB, sumA float64
-		for _, st := range p.Stops {
+		for _, st := range ex.Stops {
 			sb.WriteByte(',')
 			sb.WriteString(htmlCSSColorWithAlpha(st.Color))
 			sb.WriteByte(' ')
@@ -11055,14 +10964,14 @@ func htmlScenePaintToCSS(ctx context.Context, p *ScenePaint, fallbackDPI float64
 			sumA += float64(st.Color.A)
 		}
 		sb.WriteString(");")
-		n := float64(len(p.Stops))
+		n := float64(len(ex.Stops))
 		avg := gfxgo.Color{R: float32(sumR / n), G: float32(sumG / n), B: float32(sumB / n), A: float32(sumA / n)}
 		return sb.String(), htmlColorIsDarkOnWhite(avg), true, nil
 	case ScenePaintImage:
-		if len(p.ImageData) == 0 {
+		if p.Extra == nil || len(p.Extra.ImageData) == 0 {
 			return "", false, false, nil
 		}
-		mime, payload, err := htmlFlowEncodeBrowserPayloadWithDPI(ctx, p.ImageData, p.ImageFormat, 0, 0, fallbackDPI, effFonts, pngEnc, imgCache)
+		mime, payload, err := htmlFlowEncodeBrowserPayloadWithDPI(ctx, p.Extra.ImageData, p.Extra.ImageFormat, 0, 0, fallbackDPI, effFonts, pngEnc, imgCache)
 		if err != nil {
 			return "", false, false, err
 		}
@@ -11134,8 +11043,8 @@ func htmlPPTXResolveSlideBackgroundCSS(ctx context.Context, pres *Presentation, 
 	if explicitNoFill || bgPaint == nil {
 		return "", false, nil
 	}
-	if bgPaint.Kind == ScenePaintImage && len(bgPaint.ImageData) > 0 {
-		slideSeenImg[sha256.Sum256(bgPaint.ImageData)] = true
+	if bgPaint.Kind == ScenePaintImage && bgPaint.Extra != nil && len(bgPaint.Extra.ImageData) > 0 {
+		slideSeenImg[sha256.Sum256(bgPaint.Extra.ImageData)] = true
 	}
 	css, isDark, hasBG, err := htmlScenePaintToCSS(ctx, bgPaint, fallbackDPI, effFonts, pngEnc, imgCache)
 	if err != nil || !hasBG {
@@ -11739,9 +11648,9 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 		listW.close()
 		return nil
 	}
-	var emitSlideElems func(dst *bufio.Writer, elems []*SlideElement, slideIdx int, seenImg map[[32]byte]bool, parentMat gfxgo.Matrix, cumRot float64, parentFlipH, parentFlipV bool, grpScale pptxGroupScaleMap, thSlide *themeData, clrMap map[string]string, master *SlideMaster, hasSlideBG bool, depth int) error
-	emitSlideElems = func(dst *bufio.Writer, elems []*SlideElement, slideIdx int, seenImg map[[32]byte]bool, parentMat gfxgo.Matrix, cumRot float64, parentFlipH, parentFlipV bool, grpScale pptxGroupScaleMap, thSlide *themeData, clrMap map[string]string, master *SlideMaster, hasSlideBG bool, depth int) error {
-		if depth >= pptxMaxGroupDepth || len(elems) == 0 {
+	var emitSlideElems func(dst *bufio.Writer, elems []*SlideElement, slideIdx int, seenImg map[[32]byte]bool, parentMat gfxgo.Matrix, cumRot float64, parentFlipH, parentFlipV bool, grpScale pptxGroupScaleMap, thSlide *themeData, clrMap map[string]string, master *SlideMaster, hasSlideBG bool) error
+	emitSlideElems = func(dst *bufio.Writer, elems []*SlideElement, slideIdx int, seenImg map[[32]byte]bool, parentMat gfxgo.Matrix, cumRot float64, parentFlipH, parentFlipV bool, grpScale pptxGroupScaleMap, thSlide *themeData, clrMap map[string]string, master *SlideMaster, hasSlideBG bool) error {
+		if len(elems) == 0 {
 			return nil
 		}
 		calcWorld := func(el *SlideElement) (dmlTransform, gfxgo.Matrix, gfxgo.Rect, float64, bool, bool) {
@@ -11876,7 +11785,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 				for i := range el.Children {
 					childPtrs[i] = &el.Children[i]
 				}
-				if err := emitSlideElems(dst, childPtrs, slideIdx, seenImg, nextParent, nextOrthoRot, nextFlipH, nextFlipV, childScale, thSlide, clrMap, master, hasSlideBG, depth+1); err != nil {
+				if err := emitSlideElems(dst, childPtrs, slideIdx, seenImg, nextParent, nextOrthoRot, nextFlipH, nextFlipV, childScale, thSlide, clrMap, master, hasSlideBG); err != nil {
 					return err
 				}
 				continue
@@ -12135,7 +12044,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 				if hasParentMat {
 					tmpScene.PushGroup(&SceneGroup{Opacity: 1, Matrix: parentMat})
 				}
-				pptxRenderDirectElement(tmpScene, effFonts, -1, targetEl, parentMat, cumRot, parentFlipH, parentFlipV, grpScale, thSlide, clrMap, nil, "", master, pres.DefaultTextStyle, &tblSeq, depth)
+				pptxRenderDirectElement(tmpScene, effFonts, -1, targetEl, parentMat, cumRot, parentFlipH, parentFlipV, grpScale, thSlide, clrMap, nil, "", master, pres.DefaultTextStyle, &tblSeq, 0)
 				if hasParentMat {
 					tmpScene.PopGroup()
 				}
@@ -12339,7 +12248,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 		}
 		_, _ = bodyW.WriteString(slideBGStyle)
 		_ = bodyW.WriteByte('>')
-		if err := emitSlideElems(bodyW, sl.Elements, slot.slideIdx, slideSeenImg, gfxgo.Identity(), 0, false, false, pptxGroupScaleMap{}, thSlide, clrMap, master, hasSlideBG, 0); err != nil {
+		if err := emitSlideElems(bodyW, sl.Elements, slot.slideIdx, slideSeenImg, gfxgo.Identity(), 0, false, false, pptxGroupScaleMap{}, thSlide, clrMap, master, hasSlideBG); err != nil {
 			return err
 		}
 		if opts.IncludeNotes {
@@ -12938,7 +12847,6 @@ func (r *Renderer) renderReaderFlowHTML(ctx context.Context, rd *Reader, w io.Wr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	docFormat := rd.Format()
 	skipXLSXPagination := docFormat == FormatXLSX && len(opts.Pages) == 0
@@ -13132,7 +13040,6 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	rd, total, baseFonts, imgCache, pngEnc, err := r.stateWithEncoder()
 	if err != nil {
@@ -13429,7 +13336,6 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
@@ -13567,7 +13473,6 @@ func (wb *Workbook) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOption
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
@@ -13738,7 +13643,6 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {

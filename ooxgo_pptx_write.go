@@ -2072,25 +2072,26 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		buf = pptxAppendColorXML(buf, paint.Color)
 		return append(buf, `</a:solidFill>`...)
 	case ScenePaintLinear:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return append(buf, `<a:noFill/>`...)
 		}
-		flipMode := strings.ToLower(strings.TrimSpace(paint.GradientFlip))
+		flipMode := strings.ToLower(strings.TrimSpace(ex.GradientFlip))
 		buf = append(buf, `<a:gradFill`...)
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
 			buf = append(buf, ` flip="`...)
 			buf = append(buf, flipMode...)
 			buf = append(buf, '"')
 		}
-		if paint.RotateWithShape != nil {
-			if *paint.RotateWithShape {
+		if ex.RotateWithShape != nil {
+			if *ex.RotateWithShape {
 				buf = append(buf, ` rotWithShape="1"`...)
 			} else {
 				buf = append(buf, ` rotWithShape="0"`...)
 			}
 		}
 		buf = append(buf, `><a:gsLst>`...)
-		for _, s := range paint.Stops {
+		for _, s := range ex.Stops {
 			pos := pptxSafeClamp01Pct(s.Offset)
 			buf = append(buf, `<a:gs pos="`...)
 			buf = strconv.AppendInt(buf, pos, 10)
@@ -2099,8 +2100,8 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 			buf = append(buf, `</a:gs>`...)
 		}
 		angDeg := 0.0
-		if pptxIsFinite(paint.Start.X) && pptxIsFinite(paint.Start.Y) && pptxIsFinite(paint.End.X) && pptxIsFinite(paint.End.Y) {
-			angDeg = math.Atan2(paint.End.Y-paint.Start.Y, paint.End.X-paint.Start.X) * 180.0 / math.Pi
+		if pptxIsFinite(ex.Start.X) && pptxIsFinite(ex.Start.Y) && pptxIsFinite(ex.End.X) && pptxIsFinite(ex.End.Y) {
+			angDeg = math.Atan2(ex.End.Y-ex.Start.Y, ex.End.X-ex.Start.X) * 180.0 / math.Pi
 		}
 		angVal := pptxSafeAngle60000(angDeg)
 		buf = append(buf, `</a:gsLst><a:lin ang="`...)
@@ -2108,13 +2109,13 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		buf = append(buf, `" scaled="1"/>`...)
 		refBounds := bounds
 		if refBounds.Width() <= 1e-6 || refBounds.Height() <= 1e-6 {
-			refBounds = paint.Bounds
+			refBounds = ex.Bounds
 		}
-		if !paint.TileRect.Empty() && pptxIsFinite(refBounds.Width()) && pptxIsFinite(refBounds.Height()) && refBounds.Width() > 1e-6 && refBounds.Height() > 1e-6 {
-			tl := (paint.TileRect.Min.X - refBounds.Min.X) / refBounds.Width()
-			tt := (paint.TileRect.Min.Y - refBounds.Min.Y) / refBounds.Height()
-			tr := (refBounds.Max.X - paint.TileRect.Max.X) / refBounds.Width()
-			tb := (refBounds.Max.Y - paint.TileRect.Max.Y) / refBounds.Height()
+		if !ex.TileRect.Empty() && pptxIsFinite(refBounds.Width()) && pptxIsFinite(refBounds.Height()) && refBounds.Width() > 1e-6 && refBounds.Height() > 1e-6 {
+			tl := (ex.TileRect.Min.X - refBounds.Min.X) / refBounds.Width()
+			tt := (ex.TileRect.Min.Y - refBounds.Min.Y) / refBounds.Height()
+			tr := (refBounds.Max.X - ex.TileRect.Max.X) / refBounds.Width()
+			tb := (refBounds.Max.Y - ex.TileRect.Max.Y) / refBounds.Height()
 			if pptxIsFinite(tl) && pptxIsFinite(tt) && pptxIsFinite(tr) && pptxIsFinite(tb) && (math.Abs(tl) > 1e-4 || math.Abs(tt) > 1e-4 || math.Abs(tr) > 1e-4 || math.Abs(tb) > 1e-4) {
 				buf = append(buf, `<a:tileRect l="`...)
 				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tl, 100000.0), 10)
@@ -2127,18 +2128,18 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 				buf = append(buf, `"/>`...)
 			}
 		} else if flipMode != "x" && flipMode != "y" && flipMode != "xy" && pptxIsFinite(bounds.Width()) && pptxIsFinite(bounds.Height()) && bounds.Width() > 1e-6 && bounds.Height() > 1e-6 {
-			minX := math.Min(paint.Start.X, paint.End.X)
-			maxX := math.Max(paint.Start.X, paint.End.X)
-			minY := math.Min(paint.Start.Y, paint.End.Y)
-			maxY := math.Max(paint.Start.Y, paint.End.Y)
+			minX := math.Min(ex.Start.X, ex.End.X)
+			maxX := math.Max(ex.Start.X, ex.End.X)
+			minY := math.Min(ex.Start.Y, ex.End.Y)
+			maxY := math.Max(ex.Start.Y, ex.End.Y)
 			tl := (minX - bounds.Min.X) / bounds.Width()
 			tr := (bounds.Max.X - maxX) / bounds.Width()
 			tt := (minY - bounds.Min.Y) / bounds.Height()
 			tb := (bounds.Max.Y - maxY) / bounds.Height()
-			if math.Abs(paint.End.X-paint.Start.X) < 1e-3 {
+			if math.Abs(ex.End.X-ex.Start.X) < 1e-3 {
 				tl, tr = 0, 0
 			}
-			if math.Abs(paint.End.Y-paint.Start.Y) < 1e-3 {
+			if math.Abs(ex.End.Y-ex.Start.Y) < 1e-3 {
 				tt, tb = 0, 0
 			}
 			if pptxIsFinite(tl) && pptxIsFinite(tr) && pptxIsFinite(tt) && pptxIsFinite(tb) && (tl > 0.01 || tr > 0.01 || tt > 0.01 || tb > 0.01) && tl+tr < 0.99 && tt+tb < 0.99 {
@@ -2155,25 +2156,26 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		return append(buf, `</a:gradFill>`...)
 	case ScenePaintRadial, ScenePaintPathGradient:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return append(buf, `<a:noFill/>`...)
 		}
-		flipMode := strings.ToLower(strings.TrimSpace(paint.GradientFlip))
+		flipMode := strings.ToLower(strings.TrimSpace(ex.GradientFlip))
 		buf = append(buf, `<a:gradFill`...)
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
 			buf = append(buf, ` flip="`...)
 			buf = append(buf, flipMode...)
 			buf = append(buf, '"')
 		}
-		if paint.RotateWithShape != nil {
-			if *paint.RotateWithShape {
+		if ex.RotateWithShape != nil {
+			if *ex.RotateWithShape {
 				buf = append(buf, ` rotWithShape="1"`...)
 			} else {
 				buf = append(buf, ` rotWithShape="0"`...)
 			}
 		}
 		buf = append(buf, `><a:gsLst>`...)
-		for _, s := range paint.Stops {
+		for _, s := range ex.Stops {
 			pos := pptxSafeClamp01Pct(s.Offset)
 			buf = append(buf, `<a:gs pos="`...)
 			buf = strconv.AppendInt(buf, pos, 10)
@@ -2181,7 +2183,7 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 			buf = pptxAppendColorXML(buf, s.Color)
 			buf = append(buf, `</a:gs>`...)
 		}
-		pathType := paint.PathType
+		pathType := ex.PathType
 		if pathType == "" {
 			if paint.Kind == ScenePaintPathGradient {
 				pathType = "rect"
@@ -2191,21 +2193,21 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		refBounds := bounds
 		if refBounds.Width() <= 1e-6 || refBounds.Height() <= 1e-6 {
-			refBounds = paint.Bounds
+			refBounds = ex.Bounds
 		}
 		var l, t, r, b int64
-		if paint.FillToRect != [4]float64{} {
-			l = pptxSafeClamp01Pct(paint.FillToRect[0])
-			t = pptxSafeClamp01Pct(paint.FillToRect[1])
-			r = pptxSafeClamp01Pct(paint.FillToRect[2])
-			b = pptxSafeClamp01Pct(paint.FillToRect[3])
+		if ex.FillToRect != [4]float64{} {
+			l = pptxSafeClamp01Pct(ex.FillToRect[0])
+			t = pptxSafeClamp01Pct(ex.FillToRect[1])
+			r = pptxSafeClamp01Pct(ex.FillToRect[2])
+			b = pptxSafeClamp01Pct(ex.FillToRect[3])
 		} else {
 			fx, fy := 0.5, 0.5
-			if pptxIsFinite(refBounds.Width()) && refBounds.Width() > 0 && pptxIsFinite(paint.Start.X) && pptxIsFinite(refBounds.Min.X) {
-				fx = clamp01((paint.Start.X - refBounds.Min.X) / refBounds.Width())
+			if pptxIsFinite(refBounds.Width()) && refBounds.Width() > 0 && pptxIsFinite(ex.Start.X) && pptxIsFinite(refBounds.Min.X) {
+				fx = clamp01((ex.Start.X - refBounds.Min.X) / refBounds.Width())
 			}
-			if pptxIsFinite(refBounds.Height()) && refBounds.Height() > 0 && pptxIsFinite(paint.Start.Y) && pptxIsFinite(refBounds.Min.Y) {
-				fy = clamp01((paint.Start.Y - refBounds.Min.Y) / refBounds.Height())
+			if pptxIsFinite(refBounds.Height()) && refBounds.Height() > 0 && pptxIsFinite(ex.Start.Y) && pptxIsFinite(refBounds.Min.Y) {
+				fy = clamp01((ex.Start.Y - refBounds.Min.Y) / refBounds.Height())
 			}
 			l = pptxSafeClamp01Pct(fx)
 			t = pptxSafeClamp01Pct(fy)
@@ -2223,11 +2225,11 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		buf = append(buf, `" b="`...)
 		buf = strconv.AppendInt(buf, b, 10)
 		buf = append(buf, `"/></a:path>`...)
-		if !paint.TileRect.Empty() && pptxIsFinite(refBounds.Width()) && pptxIsFinite(refBounds.Height()) && refBounds.Width() > 1e-6 && refBounds.Height() > 1e-6 {
-			tl := (paint.TileRect.Min.X - refBounds.Min.X) / refBounds.Width()
-			tt := (paint.TileRect.Min.Y - refBounds.Min.Y) / refBounds.Height()
-			tr := (refBounds.Max.X - paint.TileRect.Max.X) / refBounds.Width()
-			tb := (refBounds.Max.Y - paint.TileRect.Max.Y) / refBounds.Height()
+		if !ex.TileRect.Empty() && pptxIsFinite(refBounds.Width()) && pptxIsFinite(refBounds.Height()) && refBounds.Width() > 1e-6 && refBounds.Height() > 1e-6 {
+			tl := (ex.TileRect.Min.X - refBounds.Min.X) / refBounds.Width()
+			tt := (ex.TileRect.Min.Y - refBounds.Min.Y) / refBounds.Height()
+			tr := (refBounds.Max.X - ex.TileRect.Max.X) / refBounds.Width()
+			tb := (refBounds.Max.Y - ex.TileRect.Max.Y) / refBounds.Height()
 			if pptxIsFinite(tl) && pptxIsFinite(tt) && pptxIsFinite(tr) && pptxIsFinite(tb) && (math.Abs(tl) > 1e-4 || math.Abs(tt) > 1e-4 || math.Abs(tr) > 1e-4 || math.Abs(tb) > 1e-4) {
 				buf = append(buf, `<a:tileRect l="`...)
 				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tl, 100000.0), 10)
@@ -2242,7 +2244,7 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		return append(buf, `</a:gradFill>`...)
 	case ScenePaintPattern:
-		pat := paint.Pattern
+		pat := paint.pattern()
 		if pat == "" {
 			pat = "pct50"
 		}
@@ -2251,19 +2253,20 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		buf = append(buf, `"><a:fgClr>`...)
 		buf = pptxAppendColorXML(buf, paint.Color)
 		buf = append(buf, `</a:fgClr><a:bgClr>`...)
-		buf = pptxAppendColorXML(buf, paint.BackgroundColor)
+		buf = pptxAppendColorXML(buf, paint.backgroundColor())
 		return append(buf, `</a:bgClr></a:pattFill>`...)
 	case ScenePaintImage:
-		if addMedia == nil || len(paint.ImageData) == 0 {
+		ex := paint.Extra
+		if addMedia == nil || ex == nil || len(ex.ImageData) == 0 {
 			return append(buf, `<a:noFill/>`...)
 		}
-		rid, ok := addMedia(paint.ImageData, paint.ImageFormat)
+		rid, ok := addMedia(ex.ImageData, ex.ImageFormat)
 		if !ok {
 			return append(buf, `<a:noFill/>`...)
 		}
 		buf = append(buf, `<a:blipFill`...)
-		if paint.RotateWithShape != nil {
-			if *paint.RotateWithShape {
+		if ex.RotateWithShape != nil {
+			if *ex.RotateWithShape {
 				buf = append(buf, ` rotWithShape="1"`...)
 			} else {
 				buf = append(buf, ` rotWithShape="0"`...)
@@ -2271,44 +2274,44 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		buf = append(buf, `><a:blip r:embed="`...)
 		buf = appendXMLEscaped(buf, rid)
-		if paint.ImageEffects != nil {
+		if ex.ImageEffects != nil {
 			buf = append(buf, `">`...)
-			buf = pptxAppendImageEffectsXML(buf, paint.ImageEffects)
+			buf = pptxAppendImageEffectsXML(buf, ex.ImageEffects)
 			buf = append(buf, `</a:blip>`...)
 		} else {
 			buf = append(buf, `"/>`...)
 		}
-		buf = pptxAppendSrcRectXML(buf, paint.Crop)
-		if paint.Tile {
+		buf = pptxAppendSrcRectXML(buf, ex.Crop)
+		if ex.Tile {
 			buf = append(buf, `<a:tile`...)
-			if pptxIsFinite(paint.TileOffsetX) && paint.TileOffsetX != 0 {
+			if pptxIsFinite(ex.TileOffsetX) && ex.TileOffsetX != 0 {
 				buf = append(buf, ` tx="`...)
-				buf = strconv.AppendInt(buf, pptxSafePtToEMU(paint.TileOffsetX), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(ex.TileOffsetX), 10)
 				buf = append(buf, '"')
 			}
-			if pptxIsFinite(paint.TileOffsetY) && paint.TileOffsetY != 0 {
+			if pptxIsFinite(ex.TileOffsetY) && ex.TileOffsetY != 0 {
 				buf = append(buf, ` ty="`...)
-				buf = strconv.AppendInt(buf, pptxSafePtToEMU(paint.TileOffsetY), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(ex.TileOffsetY), 10)
 				buf = append(buf, '"')
 			}
-			if pptxIsFinite(paint.TileScaleX) && paint.TileScaleX > 0 && paint.TileScaleX != 1 {
+			if pptxIsFinite(ex.TileScaleX) && ex.TileScaleX > 0 && ex.TileScaleX != 1 {
 				buf = append(buf, ` sx="`...)
-				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(paint.TileScaleX, 100000.0), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ex.TileScaleX, 100000.0), 10)
 				buf = append(buf, '"')
 			}
-			if pptxIsFinite(paint.TileScaleY) && paint.TileScaleY > 0 && paint.TileScaleY != 1 {
+			if pptxIsFinite(ex.TileScaleY) && ex.TileScaleY > 0 && ex.TileScaleY != 1 {
 				buf = append(buf, ` sy="`...)
-				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(paint.TileScaleY, 100000.0), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ex.TileScaleY, 100000.0), 10)
 				buf = append(buf, '"')
 			}
-			if paint.TileFlip != "" {
+			if ex.TileFlip != "" {
 				buf = append(buf, ` flip="`...)
-				buf = appendXMLEscaped(buf, paint.TileFlip)
+				buf = appendXMLEscaped(buf, ex.TileFlip)
 				buf = append(buf, '"')
 			}
-			if paint.TileAlign != "" {
+			if ex.TileAlign != "" {
 				buf = append(buf, ` algn="`...)
-				buf = appendXMLEscaped(buf, paint.TileAlign)
+				buf = appendXMLEscaped(buf, ex.TileAlign)
 				buf = append(buf, '"')
 			}
 			return append(buf, `/></a:blipFill>`...)
@@ -2381,23 +2384,23 @@ func pptxAppendStrokeXMLWithMedia(buf []byte, tag string, st *SceneStroke, bound
 	default:
 		buf = append(buf, ` cap="flat"`...)
 	}
-	if st.Compound != "" {
+	if cmpd := st.compound(); cmpd != "" {
 		buf = append(buf, ` cmpd="`...)
-		buf = appendXMLEscaped(buf, st.Compound)
+		buf = appendXMLEscaped(buf, cmpd)
 		buf = append(buf, '"')
 	}
-	if st.Align != "" {
+	if algn := st.align(); algn != "" {
 		buf = append(buf, ` algn="`...)
-		buf = appendXMLEscaped(buf, st.Align)
+		buf = appendXMLEscaped(buf, algn)
 		buf = append(buf, '"')
 	}
 	buf = append(buf, '>')
 	buf = pptxAppendPaintXMLWithMedia(buf, &st.Paint, bounds, addMedia)
-	if len(st.Dash) >= 2 {
+	if dash := st.dash(); len(dash) >= 2 {
 		buf = append(buf, `<a:custDash>`...)
-		for i := 0; i+1 < len(st.Dash); i += 2 {
-			d := pptxSafeScaledInt64(st.Dash[i]/w, 100000.0)
-			sp := pptxSafeScaledInt64(st.Dash[i+1]/w, 100000.0)
+		for i := 0; i+1 < len(dash); i += 2 {
+			d := pptxSafeScaledInt64(dash[i]/w, 100000.0)
+			sp := pptxSafeScaledInt64(dash[i+1]/w, 100000.0)
 			if d < 1000 {
 				d = 1000
 			}
@@ -2428,8 +2431,8 @@ func pptxAppendStrokeXMLWithMedia(buf []byte, tag string, st *SceneStroke, bound
 		buf = strconv.AppendInt(buf, lim, 10)
 		buf = append(buf, `"/>`...)
 	}
-	buf = pptxAppendLineEndXML(buf, "a:headEnd", st.HeadEnd)
-	buf = pptxAppendLineEndXML(buf, "a:tailEnd", st.TailEnd)
+	buf = pptxAppendLineEndXML(buf, "a:headEnd", st.headEnd())
+	buf = pptxAppendLineEndXML(buf, "a:tailEnd", st.tailEnd())
 	buf = append(buf, "</"...)
 	buf = append(buf, tag...)
 	return append(buf, '>')
@@ -5691,7 +5694,7 @@ func pptxScenePaintSame(a, b *ScenePaint) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Pattern == b.Pattern && len(a.Stops) == len(b.Stops)
+	return a.Kind == b.Kind && a.Color == b.Color && a.backgroundColor() == b.backgroundColor() && a.pattern() == b.pattern() && len(a.stops()) == len(b.stops())
 }
 
 // pptxSceneStrokeSame 判断两个可选SceneStroke描边是否等价以判定表格边框是否仍继承自表样式
@@ -5704,7 +5707,7 @@ func pptxSceneStrokeSame(a, b *SceneStroke) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return math.Abs(a.Width-b.Width) < 1e-4 && a.Paint.Kind == b.Paint.Kind && a.Paint.Color == b.Paint.Color && a.Compound == b.Compound && len(a.Dash) == len(b.Dash)
+	return math.Abs(a.Width-b.Width) < 1e-4 && a.Paint.Kind == b.Paint.Kind && a.Paint.Color == b.Paint.Color && a.compound() == b.compound() && len(a.dash()) == len(b.dash())
 }
 
 // pptxAppendTableXML 将原生表格序列化为ECMA-376<p:graphicFrame>/<a:tbl>节点（含tableStyleId、样式继承防固化、全标志、斜线与完整画刷，且不写非标准bandSize属性）
@@ -11992,8 +11995,10 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 	bgPaint := slide.Background
 	if bgPaint == nil && len(slide.BackgroundImage) > 0 {
 		ip := ImageScenePaint(slide.BackgroundImage, slide.BackgroundImageFormat, pageBounds)
-		ip.Crop = slide.BackgroundCrop
-		ip.Tile = slide.BackgroundTile
+		if ip.Extra != nil {
+			ip.Extra.Crop = slide.BackgroundCrop
+			ip.Extra.Tile = slide.BackgroundTile
+		}
 		bgPaint = &ip
 	}
 	if bgPaint != nil && bgPaint.Kind != ScenePaintNone {
@@ -14815,23 +14820,6 @@ func pptxDowngradeOPCWriterToTransitional(ow *opcWriter) error {
 	for rp, rels := range ow.partRels {
 		ow.partRels[rp], _ = pptxDowngradeStrictRels(rels)
 	}
-	partLimit := opcMaxPartBytes
-	if ow.hasSrcLimits {
-		partLimit = ow.srcMaxPartBytes
-	} else if ow.srcMaxPartBytes != 0 {
-		partLimit = ow.srcMaxPartBytes
-	}
-	var totalTracker *opcDecompTracker
-	if ow.srcMaxTotalBytes >= 0 {
-		lim := opcMaxTotalBytes
-		if ow.srcMaxTotalBytes > 0 {
-			lim = ow.srcMaxTotalBytes
-		}
-		totalTracker = &opcDecompTracker{
-			limit:     lim,
-			errPrefix: "opc total decompressed size",
-		}
-	}
 	for i := range ow.parts {
 		pt := &ow.parts[i]
 		if !isOPCXMLPart(pt.name, pt.contentType) {
@@ -14840,13 +14828,13 @@ func pptxDowngradeOPCWriterToTransitional(ow *opcWriter) error {
 		raw := pt.data
 		if pt.hasFastRaw() {
 			var readErr error
-			raw, readErr = pt.rawZip.readEntryBytesBounded(pt.rawIdx, 0, normalizeOPCPartName(pt.name), partLimit, totalTracker, nil, nil, nil, nil)
+			raw, readErr = pt.rawZip.readEntryBytes(pt.rawIdx, 0)
 			if readErr != nil {
 				return readErr
 			}
 		} else if pt.rawFile != nil {
 			var readErr error
-			raw, readErr = readOPCZipFileBounded(pt.rawFile, normalizeOPCPartName(pt.name), partLimit, totalTracker, nil)
+			raw, readErr = readOPCZipFile(pt.rawFile)
 			if readErr != nil {
 				return readErr
 			}
@@ -17495,9 +17483,9 @@ func pptxTransformConnShapeToWorld(el *SlideElement, parentMat gfxgo.Matrix) ppt
 // pptxCollectConnShapes 递归收集幻灯片内全部形状ID到世界坐标系包围盒与旋转翻转的映射表
 // 入参: elems 元素指针切片, out 目标映射表
 func pptxCollectConnShapes(elems []*SlideElement, out map[uint32]pptxConnShapeInfo) {
-	var walk func(el *SlideElement, parentMat gfxgo.Matrix, depth int)
-	walk = func(el *SlideElement, parentMat gfxgo.Matrix, depth int) {
-		if el == nil || depth >= pptxMaxGroupDepth {
+	var walk func(el *SlideElement, parentMat gfxgo.Matrix)
+	walk = func(el *SlideElement, parentMat gfxgo.Matrix) {
+		if el == nil {
 			return
 		}
 		if el.ShapeID > 0 {
@@ -17506,12 +17494,12 @@ func pptxCollectConnShapes(elems []*SlideElement, out map[uint32]pptxConnShapeIn
 		if el.Kind == "group" && len(el.Children) > 0 {
 			nextMat := pptxGroupChildWorldMatrix(el, parentMat)
 			for i := range el.Children {
-				walk(&el.Children[i], nextMat, depth+1)
+				walk(&el.Children[i], nextMat)
 			}
 		}
 	}
 	for _, el := range elems {
-		walk(el, gfxgo.Identity(), 0)
+		walk(el, gfxgo.Identity())
 	}
 }
 
@@ -20488,9 +20476,9 @@ func (s *Slide) RerouteConnectors() {
 	}
 	shapes := make(map[uint32]pptxConnShapeInfo, len(s.Elements))
 	pptxCollectConnShapes(s.Elements, shapes)
-	var reroute func(el *SlideElement, parentMat gfxgo.Matrix, depth int) bool
-	reroute = func(el *SlideElement, parentMat gfxgo.Matrix, depth int) bool {
-		if el == nil || depth >= pptxMaxGroupDepth {
+	var reroute func(el *SlideElement, parentMat gfxgo.Matrix) bool
+	reroute = func(el *SlideElement, parentMat gfxgo.Matrix) bool {
+		if el == nil {
 			return false
 		}
 		changed := false
@@ -20573,7 +20561,7 @@ func (s *Slide) RerouteConnectors() {
 			}
 			childChanged := false
 			for i := range el.Children {
-				if reroute(&el.Children[i], nextMat, depth+1) {
+				if reroute(&el.Children[i], nextMat) {
 					childChanged = true
 				}
 			}
@@ -20588,7 +20576,7 @@ func (s *Slide) RerouteConnectors() {
 		return changed
 	}
 	for _, el := range s.Elements {
-		reroute(el, gfxgo.Identity(), 0)
+		reroute(el, gfxgo.Identity())
 	}
 }
 

@@ -34,7 +34,6 @@ const (
 	gvarDeltaRunCountMask = 0x3F
 	gvarPointRun16BitFlag = 0x80
 	gvarPointRunCountMask = 0x7F
-	gvarMaxPointsPerGlyph = ttMaxPoints + 4
 )
 
 // VariationAxis 描述OpenType fvar表中的单个可变字体设计轴定义
@@ -405,8 +404,6 @@ func parseItemVariationStore(data []byte) *itemVariationStore {
 	}
 	datas := make([]varItemData, dataCount)
 	cached := make(map[uint64]varItemData)
-	maxRegBytes := uint64(len(data)) * 2
-	var allocRegBytes uint64
 	for i := 0; i < dataCount; i++ {
 		dOff := uint64(binary.BigEndian.Uint32(data[8+i*4 : 12+i*4]))
 		if dOff == 0 || dOff+6 > uint64(len(data)) {
@@ -437,11 +434,6 @@ func parseItemVariationStore(data []byte) *itemVariationStore {
 			cached[dOff] = varItemData{}
 			continue
 		}
-		needRegBytes := uint64(regIdxCount) * 2
-		if allocRegBytes+needRegBytes > maxRegBytes {
-			return nil
-		}
-		allocRegBytes += needRegBytes
 		var regIdxs []uint16
 		if regIdxCount > 0 {
 			regIdxs = make([]uint16, regIdxCount)
@@ -646,10 +638,10 @@ func evalGvarTupleScalar(peak, start, end []float64, hasInter bool, coords []flo
 }
 
 // parseGvarPackedPoints 解码gvar压缩点号列表，空返回表示应用于全部轮廓点与4个幽灵点
-// 入参: raw 序列化字节流, maxPoints 允许最大点数上限
+// 入参: raw 序列化字节流
 // 返回: []uint64 显式点号索引切片, bool 是否应用于全部点, int 消费字节数, bool 是否解码成功
-func parseGvarPackedPoints(raw []byte, maxPoints int) ([]uint64, bool, int, bool) {
-	if len(raw) == 0 || maxPoints < 0 {
+func parseGvarPackedPoints(raw []byte) ([]uint64, bool, int, bool) {
+	if len(raw) == 0 {
 		return nil, false, 0, false
 	}
 	pos := 0
@@ -665,9 +657,6 @@ func parseGvarPackedPoints(raw []byte, maxPoints int) ([]uint64, bool, int, bool
 		}
 		count = (int(b0&0x7F) << 8) | int(raw[pos])
 		pos++
-	}
-	if count > maxPoints {
-		return nil, false, 0, false
 	}
 	pts := make([]uint64, 0, count)
 	var cur uint64
@@ -855,12 +844,14 @@ func applyAvarSegments(segs []avarSegment, coord float64) float64 {
 }
 
 // findCompositeMetricsGID 在TrueType复合字形组件链中查找带USE_MY_METRICS(0x0200)标志的最终度量来源字形编号
-// 入参: sf SFNT表视图, gid 复合字形编号, depth 当前递归深度
+// 入参: sf SFNT表视图, gid 复合字形编号, visited 当前递归链活跃字形防环栈
 // 返回: uint16 度量来源子组件字形编号, bool 是否存在带USE_MY_METRICS的子组件
-func findCompositeMetricsGID(sf *sfntFace, gid uint16, depth int) (uint16, bool) {
-	if sf == nil || depth >= ttMaxDepth {
+func findCompositeMetricsGID(sf *sfntFace, gid uint16, visited *ttBudget) (uint16, bool) {
+	if sf == nil || visited.hasActive(gid) {
 		return 0, false
 	}
+	visited.pushActive(gid)
+	defer visited.popActive()
 	start, end, ok := sf.glyphRange(gid)
 	if !ok || end <= start || uint64(end) > uint64(len(sf.glyf)) || end-start < 10 {
 		return 0, false
@@ -892,7 +883,7 @@ func findCompositeMetricsGID(sf *sfntFace, gid uint16, depth int) (uint16, bool)
 		}
 		if flags&0x0200 != 0 {
 			if subGID != gid {
-				if deepGID, ok := findCompositeMetricsGID(sf, subGID, depth+1); ok {
+				if deepGID, ok := findCompositeMetricsGID(sf, subGID, visited); ok {
 					return deepGID, true
 				}
 			}
@@ -1033,7 +1024,7 @@ func (g *gvarTable) parseGlyphTuples(gid uint16) ([]uint64, bool, []gvarTupleHea
 	var sharedPts []uint64
 	sharedAll := true
 	if hasSharedPts {
-		pts, all, consumed, ok := parseGvarPackedPoints(raw[serPos:], gvarMaxPointsPerGlyph)
+		pts, all, consumed, ok := parseGvarPackedPoints(raw[serPos:])
 		if !ok {
 			return nil, false, nil, false
 		}
@@ -1138,7 +1129,7 @@ func (g *gvarTable) applySimpleDeltasWithLSB(gid uint16, pts []ttPoint, endPts [
 		if tp.privatePoints {
 			var consumed int
 			var pok bool
-			ptList, allPts, consumed, pok = parseGvarPackedPoints(raw, gvarMaxPointsPerGlyph)
+			ptList, allPts, consumed, pok = parseGvarPackedPoints(raw)
 			if !pok {
 				continue
 			}
@@ -1229,7 +1220,7 @@ func (g *gvarTable) compositeDeltasRaw(gid uint16, compCount int, coords []float
 		if tp.privatePoints {
 			var consumed int
 			var pok bool
-			ptList, allPts, consumed, pok = parseGvarPackedPoints(raw, gvarMaxPointsPerGlyph)
+			ptList, allPts, consumed, pok = parseGvarPackedPoints(raw)
 			if !pok {
 				continue
 			}
@@ -1406,19 +1397,22 @@ func (v *sfntVariation) advanceDelta(sf *sfntFace, gid uint16, coords []float64)
 			return math.Round(d)
 		}
 	}
-	if d, ok := v.advanceDeltaNoHVAR(sf, gid, coords, 0); ok {
+	var visited ttBudget
+	if d, ok := v.advanceDeltaNoHVAR(sf, gid, coords, &visited); ok {
 		return math.Round(d)
 	}
 	return 0
 }
 
 // advanceDeltaNoHVAR 在无HVAR表时按gvar幽灵点与复合字形USE_MY_METRICS(0x0200)规则计算水平前进宽度增量
-// 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片, depth 当前递归深度
+// 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片, visited 当前递归链活跃字形防环栈
 // 返回: float64 设计单位水平前进宽度增量, bool 是否命中有效增量
-func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []float64, depth int) (float64, bool) {
-	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || depth >= ttMaxDepth {
+func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []float64, visited *ttBudget) (float64, bool) {
+	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || visited.hasActive(gid) {
 		return 0, false
 	}
+	visited.pushActive(gid)
+	defer visited.popActive()
 	start, end, ok := sf.glyphRange(gid)
 	if !ok {
 		return 0, false
@@ -1427,8 +1421,7 @@ func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []fl
 		raw := sf.glyf[start:end]
 		nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
 		if nc > 0 {
-			var budget ttBudget
-			if pts, endPts, err := decodeSimpleGlyph(raw, nc, &budget); err == nil {
+			if pts, endPts, err := decodeSimpleGlyph(raw, nc); err == nil {
 				if d, ok := v.gvar.applySimpleDeltas(gid, pts, endPts, coords); ok {
 					return d, true
 				}
@@ -1436,8 +1429,9 @@ func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []fl
 			return 0, false
 		}
 		if nc < 0 {
-			if metricGID, hasUMM := findCompositeMetricsGID(sf, gid, depth); hasUMM && metricGID != gid {
-				subDelta, _ := v.advanceDeltaNoHVAR(sf, metricGID, coords, depth+1)
+			var metricVisited ttBudget
+			if metricGID, hasUMM := findCompositeMetricsGID(sf, gid, &metricVisited); hasUMM && metricGID != gid {
+				subDelta, _ := v.advanceDeltaNoHVAR(sf, metricGID, coords, visited)
 				baseAdv, ok1 := sf.advance(gid)
 				subAdv, ok2 := sf.advance(metricGID)
 				if ok1 && ok2 {
@@ -1485,7 +1479,8 @@ func (v *sfntVariation) lsbDeltaForGlyph(sf *sfntFace, gid uint16, coords []floa
 	if v.gvar == nil || sf == nil {
 		return 0, false
 	}
-	metricGID, hasUMM := findCompositeMetricsGID(sf, gid, 0)
+	var visited ttBudget
+	metricGID, hasUMM := findCompositeMetricsGID(sf, gid, &visited)
 	if !hasUMM || metricGID == gid {
 		return 0, false
 	}

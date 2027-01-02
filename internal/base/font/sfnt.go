@@ -26,14 +26,6 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// TrueType字形解析安全资源上限常量
-const (
-	ttMaxDepth      = 32
-	ttMaxPoints     = 1 << 16
-	ttMaxContours   = 1 << 14
-	ttMaxComponents = 1024
-)
-
 // macPostNames 保存Macintosh标准258个post字形名称
 var macPostNames = [...]string{
 	".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
@@ -90,13 +82,11 @@ type ttPoint struct {
 	onCurve bool
 }
 
-// ttBudget 限制TrueType复合字形递归深度和总点数，使用栈数组避免简单字形堆分配
+// ttBudget 维护TrueType复合字形递归调用链活动集合以防循环引用，栈数组溢出时自动扩展切片
 type ttBudget struct {
-	points     int
-	contours   int
-	components int
-	active     [ttMaxDepth]uint16
-	activeLen  int
+	active    [32]uint16
+	activeLen int
+	extra     []uint16
 }
 
 // FileCount 读取SFNT或TTC中的字体数量
@@ -112,7 +102,7 @@ func FileCount(data []byte) (int, error) {
 	case "ttcf":
 		version := binary.BigEndian.Uint32(data[4:])
 		count := uint64(binary.BigEndian.Uint32(data[8:]))
-		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > 4096 || count > uint64(len(data)-12)/4 {
+		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > uint64(len(data)-12)/4 {
 			return 0, fmt.Errorf("invalid font collection header")
 		}
 		return int(count), nil
@@ -950,13 +940,9 @@ func lookupCmapSubtable(sub []byte, code uint32) (uint16, bool) {
 }
 
 // decodeSimpleGlyph 解码单个TrueType简单字形的点列和轮廓终点索引
-// 入参: raw 单个glyf字形字节切片, numContours 轮廓数量, budget 轮廓与点数安全预算
-// 返回: []ttPoint 解码后的轮廓点列, []int 各轮廓终点索引切片, error 截断或超限错误
-func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget) ([]ttPoint, []int, error) {
-	if numContours > ttMaxContours || budget.contours+numContours > ttMaxContours {
-		return nil, nil, fmt.Errorf("TrueType contour limit exceeded")
-	}
-	budget.contours += numContours
+// 入参: raw 单个glyf字形字节切片, numContours 轮廓数量
+// 返回: []ttPoint 解码后的轮廓点列, []int 各轮廓终点索引切片, error 截断或格式错误
+func decodeSimpleGlyph(raw []byte, numContours int) ([]ttPoint, []int, error) {
 	pos := 10
 	if pos+numContours*2+2 > len(raw) {
 		return nil, nil, fmt.Errorf("truncated TrueType contour header")
@@ -973,10 +959,9 @@ func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget) ([]ttPoint
 		lastEnd = ep
 	}
 	numPoints := lastEnd + 1
-	if numPoints <= 0 || numPoints > ttMaxPoints || budget.points+numPoints > ttMaxPoints {
-		return nil, nil, fmt.Errorf("TrueType point limit exceeded")
+	if numPoints <= 0 {
+		return nil, nil, fmt.Errorf("invalid TrueType point count")
 	}
-	budget.points += numPoints
 	instrLen := int(binary.BigEndian.Uint16(raw[pos:]))
 	pos += 2 + instrLen
 	if pos > len(raw) {
@@ -1333,10 +1318,10 @@ func (s *sfntFace) outlineWithVariation(gid uint16, mat [6]float64, v *sfntVaria
 }
 
 // appendGlyph 递归展开简单或复合TrueType字形到PathBuilder（支持gvar轮廓与组件增量插值）
-// 入参: pb 目标路径构建器, gid 字形编号, compMat 组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
-// 返回: error 解码或超限错误
+// 入参: pb 目标路径构建器, gid 字形编号, compMat 组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归环检测栈, v 可变字体表, coords 当前归一化轴坐标
+// 返回: error 解码错误
 func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) error {
-	if depth >= ttMaxDepth || budget.hasActive(gid) {
+	if budget.hasActive(gid) {
 		return nil
 	}
 	start, end, ok := s.glyphRange(gid)
@@ -1349,7 +1334,7 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 		return nil
 	}
 	if numContours > 0 {
-		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget)
+		pts, endPts, err := decodeSimpleGlyph(raw, numContours)
 		if err != nil {
 			return err
 		}
@@ -1359,15 +1344,14 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 		emitTrueTypeContours(pb, pts, endPts, compMat, fontMat)
 		return nil
 	}
-	budget.active[budget.activeLen] = gid
-	budget.activeLen++
-	defer func() { budget.activeLen-- }()
+	budget.pushActive(gid)
+	defer budget.popActive()
 	return s.decodeCompositeGlyph(pb, gid, raw[10:], compMat, fontMat, depth, budget, v, coords)
 }
 
 // decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件（支持控制点索引对齐与gvar组件平移增量）
-// 入参: pb 目标路径构建器, gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
-// 返回: error 解码或超限错误
+// 入参: pb 目标路径构建器, gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归环检测栈, v 可变字体表, coords 当前归一化轴坐标
+// 返回: error 解码错误
 func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw []byte, parentMat, fontMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) error {
 	pts, endPts, err := s.decodeCompositePoints(gid, raw, parentMat, depth, budget, v, coords)
 	if err != nil {
@@ -1380,10 +1364,10 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw [
 }
 
 // decodeGlyphPoints 递归收集简单或复合TrueType字形的原始轮廓控制点与轮廓终点索引
-// 入参: gid 字形编号, compMat 组件累积仿射矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
-// 返回: []ttPoint 变换后的控制点切片, []int 各轮廓终点索引, error 解码或超限错误
+// 入参: gid 字形编号, compMat 组件累积仿射矩阵, depth 当前递归深度, budget 递归环检测栈, v 可变字体表, coords 当前归一化轴坐标
+// 返回: []ttPoint 变换后的控制点切片, []int 各轮廓终点索引, error 解码错误
 func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) ([]ttPoint, []int, error) {
-	if depth >= ttMaxDepth || budget.hasActive(gid) {
+	if budget.hasActive(gid) {
 		return nil, nil, nil
 	}
 	start, end, ok := s.glyphRange(gid)
@@ -1396,7 +1380,7 @@ func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, 
 		return nil, nil, nil
 	}
 	if numContours > 0 {
-		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget)
+		pts, endPts, err := decodeSimpleGlyph(raw, numContours)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1413,15 +1397,14 @@ func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, 
 		}
 		return pts, endPts, nil
 	}
-	budget.active[budget.activeLen] = gid
-	budget.activeLen++
-	defer func() { budget.activeLen-- }()
+	budget.pushActive(gid)
+	defer budget.popActive()
 	return s.decodeCompositePoints(gid, raw[10:], compMat, depth, budget, v, coords)
 }
 
 // decodeCompositePoints 展开复合TrueType字形全部子组件点列并执行XY偏移或控制点索引对齐
-// 入参: gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
-// 返回: []ttPoint 合并变换后的控制点切片, []int 合并后的轮廓终点索引, error 解码或超限错误
+// 入参: gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, depth 当前递归深度, budget 递归环检测栈, v 可变字体表, coords 当前归一化轴坐标
+// 返回: []ttPoint 合并变换后的控制点切片, []int 合并后的轮廓终点索引, error 解码错误
 func (s *sfntFace) decodeCompositePoints(gid uint16, raw []byte, parentMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) ([]ttPoint, []int, error) {
 	var compDeltas [][2]float64
 	lsbShift := 0.0
@@ -1439,10 +1422,6 @@ func (s *sfntFace) decodeCompositePoints(gid uint16, raw []byte, parentMat [6]fl
 	for {
 		if pos+4 > len(raw) {
 			break
-		}
-		budget.components++
-		if budget.components > ttMaxComponents {
-			return nil, nil, fmt.Errorf("TrueType component limit exceeded")
 		}
 		flags := binary.BigEndian.Uint16(raw[pos:])
 		subGID := binary.BigEndian.Uint16(raw[pos+2:])
@@ -1572,7 +1551,34 @@ func (b *ttBudget) hasActive(gid uint16) bool {
 			return true
 		}
 	}
+	for _, g := range b.extra {
+		if g == gid {
+			return true
+		}
+	}
 	return false
+}
+
+// pushActive 将字形编号压入递归调用链活动栈
+// 入参: gid 待压栈字形编号
+func (b *ttBudget) pushActive(gid uint16) {
+	if b.activeLen < len(b.active) {
+		b.active[b.activeLen] = gid
+		b.activeLen++
+		return
+	}
+	b.extra = append(b.extra, gid)
+}
+
+// popActive 从递归调用链活动栈弹出栈顶字形编号
+func (b *ttBudget) popActive() {
+	if len(b.extra) > 0 {
+		b.extra = b.extra[:len(b.extra)-1]
+		return
+	}
+	if b.activeLen > 0 {
+		b.activeLen--
+	}
 }
 
 // glyphRange 直接从原始loca字节读取字形在glyf表中的起止偏移并钳制边界

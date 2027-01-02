@@ -86,7 +86,6 @@ const (
 	emrTransparentBlt          uint32 = 116
 	emrGradientFill            uint32 = 118
 	emfPlusCommentSig          uint32 = 0x2B464D45
-	metafileMaxNestDepth              = 4
 	emfBrushHatched            uint32 = 2
 	emfBkOpaque                uint32 = 2
 	emfClipAnd                 uint32 = 1
@@ -234,15 +233,7 @@ const (
 	emfpDriverStringCmapLookup      uint32 = 0x0001
 	emfpDriverStringVertical        uint32 = 0x0002
 	emfpDriverStringRealizedAdvance uint32 = 0x0004
-	emfpMaxRegionDepth                     = 64
-	metafileMaxSurfacePixels               = uint64(1) << (25 + (^uint(0)>>63)*3)
-	metafileMaxSurfaceAllocBytes           = uint64(1) << (27 + (^uint(0)>>63)*3)
-	metafileMaxTotalSurfaceBytes           = uint64(96<<20) + uint64(^uint(0)>>63)*uint64(416<<20)
-	metafileMaxOffscreenOps                = 1024
-	metafileMaxOffscreenElemSteps          = 262144
 	metafileMinFontSizePt                  = 0.5
-	metafileMaxFontSizePt                  = 4096.0
-	metafileMaxGzipBytes                   = 64 << 20
 	dibCompBitfields                uint32 = 3
 	dibCompJPEG                     uint32 = 4
 	dibCompPNG                      uint32 = 5
@@ -1246,33 +1237,11 @@ type emfpContinueBuf struct {
 	data    []byte
 }
 
-// mfSurfaceBudget 维护单元文件及其嵌套子图元共享的累计像素表面字节、离屏重绘与深度预算、图像缓存与诊断回调
+// mfSurfaceBudget 维护元文件及其嵌套子图元共享的防环集合、图像缓存与诊断回调
 type mfSurfaceBudget struct {
-	usedBytes             uint64
-	offscreenOps          int
-	offscreenElemStep     int
-	maxOffscreenOps       int
-	maxOffscreenElemSteps int
-	maxNestDepth          int
-	maxRegionDepth        int
-	limits                *gfxgo.Limits
-	warn                  WarningFunc
-	imgCache              *renderImageCache
-	unlimitedGzip         bool
-	unlimitedPixels       bool
-	unlimitedSurfaceMem   bool
-	unlimitedTotalMem     bool
-	unlimitedOffscreen    bool
-	unlimitedDepth        bool
-	maxGzipBytes          int64
-	maxSurfacePixels      uint64
-	maxSurfaceAllocBytes  uint64
-	maxTotalSurfaceBytes  uint64
-	gzipWarned            bool
-	surfaceWarned         bool
-	offscreenWarned       bool
-	nestWarned            bool
-	regionWarned          bool
+	warn          WarningFunc
+	imgCache      *renderImageCache
+	seenMetafiles map[blobHash128]bool
 }
 
 // emfpParser 保存EMF+流式解码器的完整运行时状态
@@ -1355,73 +1324,13 @@ func getDefaultExpandMetafileFonts() *fontCatalog {
 	return defaultExpandMetafileFontsInst
 }
 
-// newMetafileSurfaceBudget 按调用方Limits与诊断回调构造元文件预算对象，单侧显式配置正值或负值不启用另一侧默认上限
-// 入参: limits 可选资源限额配置, warn 可选非致命诊断回调
-// 返回: *mfSurfaceBudget 初始化完成的元文件预算指针
-func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurfaceBudget {
-	b := &mfSurfaceBudget{
-		maxOffscreenOps:       metafileMaxOffscreenOps,
-		maxOffscreenElemSteps: metafileMaxOffscreenElemSteps,
-		maxNestDepth:          metafileMaxNestDepth,
-		maxRegionDepth:        emfpMaxRegionDepth,
-		limits:                limits,
-		warn:                  warn,
+// newMetafileSurfaceBudget 构造元文件解析上下文对象
+// 入参: warn 可选非致命诊断回调
+// 返回: *mfSurfaceBudget 初始化完成的元文件上下文指针
+func newMetafileSurfaceBudget(warn WarningFunc) *mfSurfaceBudget {
+	return &mfSurfaceBudget{
+		warn: warn,
 	}
-	if limits != nil && (limits.MaxPixels != 0 || limits.MaxMemoryBytes != 0) {
-		if limits.MaxMemoryBytes > 0 {
-			b.maxGzipBytes = limits.MaxMemoryBytes
-			b.maxSurfaceAllocBytes = uint64(limits.MaxMemoryBytes)
-			b.maxTotalSurfaceBytes = uint64(limits.MaxMemoryBytes)
-		} else {
-			b.unlimitedGzip = true
-			b.unlimitedSurfaceMem = true
-			b.unlimitedTotalMem = true
-		}
-		if limits.MaxPixels > 0 {
-			b.maxSurfacePixels = uint64(limits.MaxPixels)
-		} else {
-			b.unlimitedPixels = true
-		}
-		if limits.MaxMemoryBytes < 0 || limits.MaxPixels < 0 {
-			b.unlimitedOffscreen = true
-			b.unlimitedDepth = true
-		} else {
-			scale := 1.0
-			if limits.MaxMemoryBytes > 0 {
-				if r := float64(limits.MaxMemoryBytes) / float64(metafileMaxTotalSurfaceBytes); r > scale {
-					scale = r
-				}
-			}
-			if limits.MaxPixels > 0 {
-				if r := float64(limits.MaxPixels) / float64(metafileMaxSurfacePixels); r > scale {
-					scale = r
-				}
-			}
-			if scale > 1.0 {
-				if fOps := math.Ceil(float64(metafileMaxOffscreenOps) * scale); !isFiniteFloat(fOps) || fOps >= float64(math.MaxInt) {
-					b.maxOffscreenOps = math.MaxInt
-				} else {
-					b.maxOffscreenOps = int(fOps)
-				}
-				if fSteps := math.Ceil(float64(metafileMaxOffscreenElemSteps) * scale); !isFiniteFloat(fSteps) || fSteps >= float64(math.MaxInt) {
-					b.maxOffscreenElemSteps = math.MaxInt
-				} else {
-					b.maxOffscreenElemSteps = int(fSteps)
-				}
-				if fNest := math.Ceil(float64(metafileMaxNestDepth) * scale); !isFiniteFloat(fNest) || fNest >= float64(math.MaxInt) {
-					b.maxNestDepth = math.MaxInt
-				} else {
-					b.maxNestDepth = int(fNest)
-				}
-				if fReg := math.Ceil(float64(emfpMaxRegionDepth) * scale); !isFiniteFloat(fReg) || fReg >= float64(math.MaxInt) {
-					b.maxRegionDepth = math.MaxInt
-				} else {
-					b.maxRegionDepth = int(fReg)
-				}
-			}
-		}
-	}
-	return b
 }
 
 // metafileReadHeaderPrefix 提取原始或Gzip压缩元文件的前88字节头部供魔数探测与自然尺寸读取
@@ -1537,10 +1446,10 @@ func metafileNaturalSizePt(data []byte) (float64, float64, bool) {
 	return 0, 0, false
 }
 
-// decompressMetafileGzipBudget 按元文件预算配置对EMZ/WMZ压缩载荷执行Gzip解压并在超限时发出诊断告警
-// 入参: data Gzip压缩字节切片, budget 元文件预算指针
-// 返回: []byte 解压后的原始元文件字节切片, bool 是否解压成功且未超限
-func decompressMetafileGzipBudget(data []byte, budget *mfSurfaceBudget) ([]byte, bool) {
+// decompressMetafileGzipBudget 对EMZ/WMZ压缩载荷执行Gzip解压
+// 入参: data Gzip压缩字节切片, budget 元文件上下文指针
+// 返回: []byte 解压后的原始元文件字节切片, bool 是否解压成功
+func decompressMetafileGzipBudget(data []byte, _ *mfSurfaceBudget) ([]byte, bool) {
 	if len(data) < 10 || data[0] != 0x1F || data[1] != 0x8B {
 		return nil, false
 	}
@@ -1550,27 +1459,8 @@ func decompressMetafileGzipBudget(data []byte, budget *mfSurfaceBudget) ([]byte,
 	}
 	defer zr.Close()
 	zr.Multistream(false)
-	if budget != nil && budget.unlimitedGzip {
-		raw, rerr := io.ReadAll(zr)
-		if rerr != nil {
-			return nil, false
-		}
-		return raw, true
-	}
-	limit := int64(metafileMaxGzipBytes)
-	if budget != nil && budget.maxGzipBytes > 0 {
-		limit = budget.maxGzipBytes
-	}
-	readCap := limit
-	if readCap < math.MaxInt64 {
-		readCap = limit + 1
-	}
-	raw, err := io.ReadAll(io.LimitReader(zr, readCap))
+	raw, err := io.ReadAll(zr)
 	if err != nil {
-		return nil, false
-	}
-	if int64(len(raw)) > limit {
-		budget.warnGzipLimit(limit)
 		return nil, false
 	}
 	return raw, true
@@ -1617,72 +1507,29 @@ func ExpandMetafile(data []byte, widthPt, heightPt float64, opts ...FontOptions)
 	return elems, nil
 }
 
-// mfSurfaceAllocBytes 参照统一图像限额防溢出校验单表面宽高并返回预乘RGBA8字节数
+// mfSurfaceAllocBytes 防溢出校验单表面宽高并返回预乘RGBA8字节数
 // 入参: w 表面像素宽度, h 表面像素高度
-// 返回: uint64 表面占用字节数, bool 是否在单表面安全限额内
+// 返回: uint64 表面占用字节数, bool 是否合法且未溢出
 func mfSurfaceAllocBytes(w, h int) (uint64, bool) {
-	return mfSurfaceAllocBytesBudget(w, h, nil)
-}
-
-// mfSurfaceAllocBytesBudget 按元文件预算配置校验单表面宽高与像素字节上限并在超限时发出诊断告警
-// 入参: w 表面像素宽度, h 表面像素高度, budget 元文件预算指针
-// 返回: uint64 表面占用字节数, bool 是否在单表面限额内
-func mfSurfaceAllocBytesBudget(w, h int, budget *mfSurfaceBudget) (uint64, bool) {
 	if w <= 0 || h <= 0 {
 		return 0, false
 	}
 	hiPx, pixels := bits.Mul64(uint64(w), uint64(h))
 	if hiPx != 0 {
-		budget.warnSurfaceLimit(fmt.Sprintf("metafile surface %dx%d pixel count overflow", w, h))
 		return 0, false
-	}
-	if budget == nil || !budget.unlimitedPixels {
-		maxPx := metafileMaxSurfacePixels
-		if budget != nil && budget.maxSurfacePixels > 0 {
-			maxPx = budget.maxSurfacePixels
-		}
-		if pixels > maxPx {
-			budget.warnSurfaceLimit(fmt.Sprintf("metafile surface %dx%d exceeds pixel limit %d", w, h, maxPx))
-			return 0, false
-		}
 	}
 	hiB, totalBytes := bits.Mul64(pixels, 4)
 	if hiB != 0 || totalBytes > uint64(math.MaxInt) {
-		budget.warnSurfaceLimit(fmt.Sprintf("metafile surface %dx%d allocation byte count overflow", w, h))
 		return 0, false
-	}
-	if budget == nil || !budget.unlimitedSurfaceMem {
-		maxAlloc := metafileMaxSurfaceAllocBytes
-		if budget != nil && budget.maxSurfaceAllocBytes > 0 {
-			maxAlloc = budget.maxSurfaceAllocBytes
-		}
-		if totalBytes > maxAlloc {
-			budget.warnSurfaceLimit(fmt.Sprintf("metafile surface %dx%d (%d bytes) exceeds surface memory limit %d", w, h, totalBytes, maxAlloc))
-			return 0, false
-		}
 	}
 	return totalBytes, true
 }
 
-// mfCanReserveSurface 校验单表面尺寸与元文件级累计表面总预算是否允许新分配
-// 入参: w 表面像素宽度, h 表面像素高度, budget 元文件累计表面预算指针
+// mfCanReserveSurface 防溢出校验单表面尺寸是否允许新分配
+// 入参: w 表面像素宽度, h 表面像素高度, budget 元文件上下文指针
 // 返回: uint64 本次表面占用字节数, bool 是否允许分配
-func mfCanReserveSurface(w, h int, budget *mfSurfaceBudget) (uint64, bool) {
-	need, ok := mfSurfaceAllocBytesBudget(w, h, budget)
-	if !ok {
-		return 0, false
-	}
-	if budget != nil && !budget.unlimitedTotalMem {
-		maxTotal := metafileMaxTotalSurfaceBytes
-		if budget.maxTotalSurfaceBytes > 0 {
-			maxTotal = budget.maxTotalSurfaceBytes
-		}
-		if need > maxTotal || budget.usedBytes > maxTotal-need {
-			budget.warnSurfaceLimit(fmt.Sprintf("metafile cumulative surface memory exceeds limit %d bytes", maxTotal))
-			return 0, false
-		}
-	}
-	return need, true
+func mfCanReserveSurface(w, h int, _ *mfSurfaceBudget) (uint64, bool) {
+	return mfSurfaceAllocBytes(w, h)
 }
 
 // mfMatrixFinite 校验变换矩阵全部分量均为有限实数
@@ -1751,81 +1598,34 @@ func mfScaleOffscreenDims(w, h float64, minDim, maxDim int) (int, int, bool) {
 	return int(fw), int(fh), true
 }
 
-// mfReserveOffscreenOp 按共享预算校验并扣减一次离屏光栅化操作与元素重绘步数预算
-// 入参: budget 共享表面预算指针, elemCount 本次拟重绘的历史场景元素数
-// 返回: bool 是否在离屏重绘预算内并已完成扣减
-func mfReserveOffscreenOp(budget *mfSurfaceBudget, elemCount int) bool {
-	if budget == nil {
-		return true
-	}
-	steps := elemCount
-	if steps < 1 {
-		steps = 1
-	}
-	if budget.unlimitedOffscreen {
-		if budget.offscreenOps < math.MaxInt {
-			budget.offscreenOps++
-		}
-		if budget.offscreenElemStep <= math.MaxInt-steps {
-			budget.offscreenElemStep += steps
-		} else {
-			budget.offscreenElemStep = math.MaxInt
-		}
-		return true
-	}
-	maxOps := budget.maxOffscreenOps
-	if maxOps <= 0 {
-		maxOps = metafileMaxOffscreenOps
-	}
-	maxSteps := budget.maxOffscreenElemSteps
-	if maxSteps <= 0 {
-		maxSteps = metafileMaxOffscreenElemSteps
-	}
-	if budget.offscreenOps >= maxOps || steps > maxSteps || budget.offscreenElemStep > maxSteps-steps {
-		budget.warnOffscreenLimit(fmt.Sprintf("metafile offscreen budget exceeded (ops=%d/%d, steps=%d+%d/%d)", budget.offscreenOps, maxOps, budget.offscreenElemStep, steps, maxSteps))
-		return false
-	}
-	budget.offscreenOps++
-	budget.offscreenElemStep += steps
-	return true
-}
-
-// mfNewSurface 按统一单表面限额与元文件总预算分配预乘RGBA8像素表面
-// 入参: w 表面像素宽度, h 表面像素高度, budget 元文件累计表面预算指针
+// mfNewSurface 防溢出校验后分配预乘RGBA8像素表面
+// 入参: w 表面像素宽度, h 表面像素高度, budget 元文件上下文指针
 // 返回: *gfxgo.Surface 新分配的像素表面, bool 是否分配成功
 func mfNewSurface(w, h int, budget *mfSurfaceBudget) (*gfxgo.Surface, bool) {
-	need, ok := mfCanReserveSurface(w, h, budget)
-	if !ok {
+	if _, ok := mfCanReserveSurface(w, h, budget); !ok {
 		return nil, false
 	}
 	surf, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
 	if err != nil || surf == nil {
 		return nil, false
 	}
-	if budget != nil {
-		budget.usedBytes += need
-	}
 	return surf, true
 }
 
-// mfSurfaceFromRGBA 按统一单表面限额与元文件总预算将RGBA图像转换为预乘RGBA8像素表面
-// 入参: rgba 源RGBA图像指针, budget 元文件累计表面预算指针
+// mfSurfaceFromRGBA 将RGBA图像转换为预乘RGBA8像素表面
+// 入参: rgba 源RGBA图像指针, budget 元文件上下文指针
 // 返回: *gfxgo.Surface 转换后的像素表面, bool 是否转换成功
 func mfSurfaceFromRGBA(rgba *image.RGBA, budget *mfSurfaceBudget) (*gfxgo.Surface, bool) {
 	if rgba == nil {
 		return nil, false
 	}
 	b := rgba.Bounds()
-	need, ok := mfCanReserveSurface(b.Dx(), b.Dy(), budget)
-	if !ok {
+	if _, ok := mfCanReserveSurface(b.Dx(), b.Dy(), budget); !ok {
 		return nil, false
 	}
 	surf, err := gfxgo.SurfaceFromRGBA(rgba, gfxgo.SRGB())
 	if err != nil || surf == nil {
 		return nil, false
-	}
-	if budget != nil {
-		budget.usedBytes += need
 	}
 	return surf, true
 }
@@ -1834,26 +1634,35 @@ func mfSurfaceFromRGBA(rgba *image.RGBA, budget *mfSurfaceBudget) (*gfxgo.Surfac
 // 入参: data 图元原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func parseMetafileToSceneElements(data []byte, targetW, targetH float64, fonts *fontCatalog) ([]SceneElement, bool) {
-	return parseMetafileToSceneElementsBudget(data, targetW, targetH, fonts, 0, newMetafileSurfaceBudget(nil, nil))
+	return parseMetafileToSceneElementsBudget(data, targetW, targetH, fonts, 0, newMetafileSurfaceBudget(nil))
 }
 
-// parseMetafileToSceneElementsWithLimits 携带可选资源限额与诊断回调统一展开EMF+/EMF/WMF及压缩EMZ/WMZ元文件
-// 入参: data 图元原始或压缩字节流, wPt 目标绘制宽度pt, hPt 目标绘制高度pt, fonts 字体目录, limits 可选资源限额配置, warn 可选非致命诊断回调
+// parseMetafileToSceneElementsWithWarning 携带可选诊断回调统一展开EMF+/EMF/WMF及压缩EMZ/WMZ元文件
+// 入参: data 图元原始或压缩字节流, wPt 目标绘制宽度pt, hPt 目标绘制高度pt, fonts 字体目录, warn 可选非致命诊断回调
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
-func parseMetafileToSceneElementsWithLimits(data []byte, wPt, hPt float64, fonts *fontCatalog, limits *gfxgo.Limits, warn WarningFunc) ([]SceneElement, bool) {
-	return parseMetafileToSceneElementsBudget(data, wPt, hPt, fonts, 0, newMetafileSurfaceBudget(limits, warn))
+func parseMetafileToSceneElementsWithWarning(data []byte, wPt, hPt float64, fonts *fontCatalog, warn WarningFunc) ([]SceneElement, bool) {
+	return parseMetafileToSceneElementsBudget(data, wPt, hPt, fonts, 0, newMetafileSurfaceBudget(warn))
 }
 
-// parseMetafileToSceneElementsBudget 按嵌套深度上限与共享表面预算统一识别并展开EMF+、经典EMF与WMF图元
-// 入参: data 图元原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享表面预算指针
+// parseMetafileToSceneElementsBudget 防环识别并展开EMF+、经典EMF与WMF图元
+// 入参: data 图元原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享元文件上下文指针
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func parseMetafileToSceneElementsBudget(data []byte, targetW, targetH float64, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) ([]SceneElement, bool) {
-	if budget == nil {
-		budget = newMetafileSurfaceBudget(nil, nil)
-	}
-	if budget.nestDepthExceeded(depth) {
+	if len(data) == 0 {
 		return nil, false
 	}
+	if budget == nil {
+		budget = newMetafileSurfaceBudget(nil)
+	}
+	if budget.seenMetafiles == nil {
+		budget.seenMetafiles = make(map[blobHash128]bool)
+	}
+	fp := hashBlob128(data)
+	if budget.seenMetafiles[fp] {
+		return nil, false
+	}
+	budget.seenMetafiles[fp] = true
+	defer delete(budget.seenMetafiles, fp)
 	if len(data) >= 10 && data[0] == 0x1F && data[1] == 0x8B {
 		raw, ok := decompressMetafileGzipBudget(data, budget)
 		if !ok {
@@ -1881,15 +1690,12 @@ func parseMetafileToSceneElementsBudget(data []byte, targetW, targetH float64, f
 	return nil, false
 }
 
-// parseEMFOrEMFPlusToSceneBudget 按嵌套深度限制与共享表面预算解析EMF与内嵌EMF+注释流
-// 入参: data EMF文件原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享表面预算指针
+// parseEMFOrEMFPlusToSceneBudget 解析EMF与内嵌EMF+注释流
+// 入参: data EMF文件原始字节流, targetW 目标绘制宽度, targetH 目标绘制高度, fonts 字体目录, depth 当前递归嵌套深度, budget 共享元文件上下文指针
 // 返回: []SceneElement 归一化后的场景元素切片, bool 是否解析成功
 func parseEMFOrEMFPlusToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) ([]SceneElement, bool) {
 	if budget == nil {
-		budget = newMetafileSurfaceBudget(nil, nil)
-	}
-	if budget.nestDepthExceeded(depth) {
-		return nil, false
+		budget = newMetafileSurfaceBudget(nil)
 	}
 	bLeft := float64(int32(binary.LittleEndian.Uint32(data[8:12])))
 	bTop := float64(int32(binary.LittleEndian.Uint32(data[12:16])))
@@ -3268,14 +3074,14 @@ func emfpParseRegionObject(b []byte) (emfpRegion, bool) {
 	return emfpParseRegionObjectBudget(b, nil)
 }
 
-// emfpParseRegionObjectBudget 按元文件预算深度上限递归解码EmfPlusRegion对象树
-// 入参: b EmfPlusRegion对象原始字节, budget 共享表面与深度预算指针
+// emfpParseRegionObjectBudget 递归解码EmfPlusRegion对象树
+// 入参: b EmfPlusRegion对象原始字节, budget 共享元文件上下文指针
 // 返回: emfpRegion 解码后的区域对象, bool 是否解码成功
-func emfpParseRegionObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpRegion, bool) {
+func emfpParseRegionObjectBudget(b []byte, _ *mfSurfaceBudget) (emfpRegion, bool) {
 	if len(b) < 8 {
 		return emfpRegion{}, false
 	}
-	reg, _, ok := emfpParseRegionNodeDepth(b, 8, 0, budget)
+	reg, _, ok := emfpParseRegionNode(b, 8)
 	return reg, ok
 }
 
@@ -3414,14 +3220,7 @@ func emfpComplementClipPath(hole gfxgo.Path) gfxgo.Path {
 // 入参: b 区域对象字节切片, off 当前节点起始偏移
 // 返回: emfpRegion 解码后的区域节点, int 节点结束后的字节偏移, bool 是否解码成功
 func emfpParseRegionNode(b []byte, off int) (emfpRegion, int, bool) {
-	return emfpParseRegionNodeDepth(b, off, 0, nil)
-}
-
-// emfpParseRegionNodeDepth 按共享预算递归深度上限解码单个EmfPlusRegionNode及其左右子节点
-// 入参: b 区域对象字节切片, off 当前节点起始偏移, depth 当前递归深度, budget 共享表面与深度预算指针
-// 返回: emfpRegion 解码后的区域节点, int 节点结束后的字节偏移, bool 是否解码成功
-func emfpParseRegionNodeDepth(b []byte, off, depth int, budget *mfSurfaceBudget) (emfpRegion, int, bool) {
-	if budget.regionDepthExceeded(depth) || off < 0 || !mfRangeInBounds(len(b), uint64(off), 4) {
+	if off < 0 || !mfRangeInBounds(len(b), uint64(off), 4) {
 		return emfpRegion{}, off, false
 	}
 	nodeType := binary.LittleEndian.Uint32(b[off : off+4])
@@ -3461,11 +3260,11 @@ func emfpParseRegionNodeDepth(b []byte, off, depth int, budget *mfSurfaceBudget)
 	case 0x10000004:
 		return emfpRegion{IsInfinite: true, IsComplement: true}, off, true
 	case 1, 2, 3, 4, 5:
-		left, nextOff, ok1 := emfpParseRegionNodeDepth(b, off, depth+1, budget)
+		left, nextOff, ok1 := emfpParseRegionNode(b, off)
 		if !ok1 {
 			return emfpRegion{}, off, false
 		}
-		right, endOff, ok2 := emfpParseRegionNodeDepth(b, nextOff, depth+1, budget)
+		right, endOff, ok2 := emfpParseRegionNode(b, nextOff)
 		if !ok2 {
 			return emfpRegion{}, nextOff, false
 		}
@@ -3474,8 +3273,8 @@ func emfpParseRegionNodeDepth(b []byte, off, depth int, budget *mfSurfaceBudget)
 	return emfpRegion{IsEmpty: true}, off, false
 }
 
-// emfpParseImageObjectBudget 按表面预算解码EmfPlusImage对象
-// 入参: b EmfPlusImage对象原始字节, budget 共享表面预算指针
+// emfpParseImageObjectBudget 解码EmfPlusImage对象
+// 入参: b EmfPlusImage对象原始字节, budget 共享元文件上下文指针
 // 返回: emfpImage 解码后的图像或图元对象, bool 是否解码成功
 func emfpParseImageObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpImage, bool) {
 	if len(b) < 8 {
@@ -3494,8 +3293,7 @@ func emfpParseImageObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpImage, b
 		bmType := binary.LittleEndian.Uint32(b[24:28])
 		payload := b[28:]
 		if bmType == 2 {
-			_, maxMem := mfBaseImageLimits(budget)
-			fmtName := baseimg.DetectWithLimits(payload, maxMem)
+			fmtName := baseimg.Detect(payload)
 			if fmtName == "" {
 				fmtName = "png"
 			}
@@ -5438,7 +5236,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 						MiterLimit: &ml,
 						Cap:        st.Cap,
 						Join:       st.Join,
-						Dashes:     st.Dash,
+						Dashes:     st.dash(),
 						Tolerance:  0.25,
 					}
 					if widened, err := gfxgo.StrokePath(cur, style); err == nil && !widened.Empty() {
@@ -6397,10 +6195,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 // 返回: []SceneElement 归一化后的场景元素切片, bool 是否解析出有效元素
 func parseWMFToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) ([]SceneElement, bool) {
 	if budget == nil {
-		budget = newMetafileSurfaceBudget(nil, nil)
-	}
-	if budget.nestDepthExceeded(depth) {
-		return nil, false
+		budget = newMetafileSurfaceBudget(nil)
 	}
 	pos := 0
 	var headerBounds gfxgo.Rect
@@ -6548,7 +6343,9 @@ func parseWMFToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCat
 				Cap:        dc.pen.Cap,
 				Join:       dc.pen.Join,
 				MiterLimit: dc.miterLimit,
-				Dash:       dc.pen.Dashes,
+			}
+			if len(dc.pen.Dashes) > 0 {
+				st.Extra = &SceneStrokeExtra{Dash: dc.pen.Dashes}
 			}
 		}
 		if fill.Kind == ScenePaintNone && st == nil {
@@ -7656,13 +7453,13 @@ func parseWMFToSceneBudget(data []byte, targetW, targetH float64, fonts *fontCat
 		}
 	}
 	popClipsTo(0)
-	if !embeddedEMFInvalid && len(embeddedEMF) >= 88 && !budget.nestDepthExceeded(depth+1) {
+	if !embeddedEMFInvalid && len(embeddedEMF) >= 88 {
 		if binary.LittleEndian.Uint32(embeddedEMF[0:4]) == emrHeader && binary.LittleEndian.Uint32(embeddedEMF[40:44]) == emfSignature {
 			hdrSize := binary.LittleEndian.Uint32(embeddedEMF[4:8])
 			nBytes := binary.LittleEndian.Uint32(embeddedEMF[48:52])
 			validLen := hdrSize >= 88 && uint64(hdrSize) <= uint64(len(embeddedEMF)) && (nBytes == 0 || uint64(nBytes) <= uint64(len(embeddedEMF)))
 			if validLen && (embeddedEMFTotal == 0 || uint64(len(embeddedEMF)) <= embeddedEMFTotal) {
-				if sub, ok := parseEMFOrEMFPlusToSceneBudget(embeddedEMF, targetW, targetH, fonts, depth+1, budget); ok && len(sub) > 0 {
+				if sub, ok := parseMetafileToSceneElementsBudget(embeddedEMF, targetW, targetH, fonts, depth+1, budget); ok && len(sub) > 0 {
 					return sub, true
 				}
 			}
@@ -7734,20 +7531,29 @@ func computeSceneElementsBounds(elems []SceneElement) gfxgo.Rect {
 // 入参: p 待变换的场景画刷, m 仿射变换矩阵, avgScale 平均缩放系数
 // 返回: ScenePaint 变换后的场景画刷
 func transformScenePaint(p ScenePaint, m gfxgo.Matrix, avgScale float64) ScenePaint {
+	if p.Extra == nil {
+		return p
+	}
 	switch p.Kind {
 	case ScenePaintLinear:
-		p.Start = m.TransformPoint(p.Start)
-		p.End = m.TransformPoint(p.End)
+		ex := *p.Extra
+		ex.Start = m.TransformPoint(ex.Start)
+		ex.End = m.TransformPoint(ex.End)
+		p.Extra = &ex
 	case ScenePaintRadial:
-		p.Start = m.TransformPoint(p.Start)
-		p.End = m.TransformPoint(p.End)
-		p.Radius = math.Max(p.Radius*avgScale, 0.5)
-		if !p.Bounds.Empty() {
-			p.Bounds = p.Bounds.Transform(m)
+		ex := *p.Extra
+		ex.Start = m.TransformPoint(ex.Start)
+		ex.End = m.TransformPoint(ex.End)
+		ex.Radius = math.Max(ex.Radius*avgScale, 0.5)
+		if !ex.Bounds.Empty() {
+			ex.Bounds = ex.Bounds.Transform(m)
 		}
+		p.Extra = &ex
 	case ScenePaintPathGradient, ScenePaintImage:
-		if !p.Bounds.Empty() {
-			p.Bounds = p.Bounds.Transform(m)
+		if !p.Extra.Bounds.Empty() {
+			ex := *p.Extra
+			ex.Bounds = ex.Bounds.Transform(m)
+			p.Extra = &ex
 		}
 	}
 	return p
@@ -7785,13 +7591,17 @@ func transformMetafileElements(elems []SceneElement, m gfxgo.Matrix) []SceneElem
 				st := *cp.Stroke
 				st.Paint = transformScenePaint(st.Paint, fullM, avgScale)
 				st.Width = math.Max(st.Width*avgScale, 0.25)
-				st.DashOffset *= avgScale
-				if len(st.Dash) > 0 {
-					scaled := make([]float64, len(st.Dash))
-					for j, d := range st.Dash {
-						scaled[j] = math.Max(d*avgScale, 0.25)
+				if st.Extra != nil {
+					ex := *st.Extra
+					ex.DashOffset *= avgScale
+					if len(ex.Dash) > 0 {
+						scaled := make([]float64, len(ex.Dash))
+						for j, d := range ex.Dash {
+							scaled[j] = math.Max(d*avgScale, 0.25)
+						}
+						ex.Dash = scaled
 					}
-					st.Dash = scaled
+					st.Extra = &ex
 				}
 				cp.Stroke = &st
 			}
@@ -7943,13 +7753,17 @@ func normalizeMetafileSceneElements(elems []SceneElement, bounds gfxgo.Rect, tar
 				st := *cp.Stroke
 				st.Paint = transformScenePaint(st.Paint, fullM, avgScale)
 				st.Width = math.Max(st.Width*avgScale, 0.25)
-				st.DashOffset *= avgScale
-				if len(st.Dash) > 0 {
-					scaled := make([]float64, len(st.Dash))
-					for j, d := range st.Dash {
-						scaled[j] = math.Max(d*avgScale, 0.25)
+				if st.Extra != nil {
+					ex := *st.Extra
+					ex.DashOffset *= avgScale
+					if len(ex.Dash) > 0 {
+						scaled := make([]float64, len(ex.Dash))
+						for j, d := range ex.Dash {
+							scaled[j] = math.Max(d*avgScale, 0.25)
+						}
+						ex.Dash = scaled
 					}
-					st.Dash = scaled
+					st.Extra = &ex
 				}
 				cp.Stroke = &st
 			}
@@ -8118,57 +7932,15 @@ func buildMonoBrushBMP(bmi, bits []byte, fgCol, bgCol gfxgo.Color) ([]byte, bool
 	return dibToBMPBytes(bmi, bits)
 }
 
-// mfBaseImageLimits 从元文件预算对象提取透传给底层图像解码器的像素与内存上限（0默认，负值不限，单侧配置时另一侧不启用默认上限）
-// 入参: budget 共享表面预算指针
-// 返回: int64 像素上限, int64 内存字节上限
-func mfBaseImageLimits(budget *mfSurfaceBudget) (int64, int64) {
-	if budget == nil {
-		return 0, 0
-	}
-	if budget.limits != nil {
-		return extractBaseImageLimits(budget.limits)
-	}
-	var maxPx, maxMem int64
-	if budget.unlimitedPixels {
-		maxPx = -1
-	} else if budget.maxSurfacePixels > 0 {
-		if budget.maxSurfacePixels > math.MaxInt64 {
-			maxPx = math.MaxInt64
-		} else {
-			maxPx = int64(budget.maxSurfacePixels)
-		}
-	}
-	if budget.unlimitedSurfaceMem {
-		maxMem = -1
-	} else if budget.maxSurfaceAllocBytes > 0 {
-		if budget.maxSurfaceAllocBytes > math.MaxInt64 {
-			maxMem = math.MaxInt64
-		} else {
-			maxMem = int64(budget.maxSurfaceAllocBytes)
-		}
-	}
-	if maxPx == 0 && maxMem == 0 {
-		return 0, 0
-	}
-	if maxPx == 0 {
-		maxPx = -1
-	}
-	if maxMem == 0 {
-		maxMem = -1
-	}
-	return maxPx, maxMem
-}
-
-// decodeDIBToSurfaceBudget 按统一限额与共享表面预算将DIB头与像素字节解码为预乘RGBA8像素表面
-// 入参: bmi BITMAPINFO头字节, bits 像素字节, budget 共享表面预算指针
+// decodeDIBToSurfaceBudget 将DIB头与像素字节解码为预乘RGBA8像素表面
+// 入参: bmi BITMAPINFO头字节, bits 像素字节, budget 共享元文件上下文指针
 // 返回: *gfxgo.Surface 解码后的像素表面, bool 是否解码成功
 func decodeDIBToSurfaceBudget(bmi, bits []byte, budget *mfSurfaceBudget) (*gfxgo.Surface, bool) {
 	bmp, ok := dibToBMPBytes(bmi, bits)
 	if !ok {
 		return nil, false
 	}
-	maxPx, maxMem := mfBaseImageLimits(budget)
-	rgba, _, err := baseimg.DecodeWithLimits(context.Background(), bmp, maxPx, maxMem)
+	rgba, _, err := baseimg.DecodeContext(context.Background(), bmp)
 	if err != nil || rgba == nil {
 		return nil, false
 	}
@@ -8389,9 +8161,6 @@ func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w,
 		return nil, false
 	}
 	filtered := filterSceneElemsForRegion(elems, region)
-	if !mfReserveOffscreenOp(budget, len(filtered)) {
-		return nil, false
-	}
 	if len(filtered) == 0 {
 		surf, ok := mfNewSurface(w, h, budget)
 		if !ok || surf == nil {
@@ -8406,15 +8175,13 @@ func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w,
 		Height:   float64(h),
 		Elements: norm,
 	}
-	var rLimits *gfxgo.Limits
 	var rWarn WarningFunc
 	var imgCache *renderImageCache
 	if budget != nil {
-		rLimits = budget.limits
 		rWarn = budget.warn
 		imgCache = budget.ensureImageCache()
 	}
-	rgba, err := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Background: &bg, Limits: rLimits}, fonts, rWarn, imgCache)
+	rgba, err := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Background: &bg}, fonts, rWarn, imgCache)
 	if err != nil || rgba == nil {
 		return nil, false
 	}
@@ -9235,7 +9002,7 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 	}
 	var patSurf *gfxgo.Surface
 	if fillPaint.Kind != ScenePaintSolid {
-		if _, patOK := mfCanReserveSurface(cropW, cropH, budget); !patOK || !mfReserveOffscreenOp(budget, 1) {
+		if _, patOK := mfCanReserveSurface(cropW, cropH, budget); !patOK {
 			return SceneElement{}, false
 		}
 		var pb gfxgo.PathBuilder
@@ -9247,15 +9014,13 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 				{Kind: SceneElementPath, Path: &ScenePath{Path: pb.Build(), Fill: fillPaint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}},
 			},
 		}
-		var rLimits *gfxgo.Limits
 		var rWarn WarningFunc
 		var imgCache *renderImageCache
 		if budget != nil {
-			rLimits = budget.limits
 			rWarn = budget.warn
 			imgCache = budget.ensureImageCache()
 		}
-		if rgba, rerr := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Limits: rLimits}, fonts, rWarn, imgCache); rerr == nil && rgba != nil {
+		if rgba, rerr := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72}, fonts, rWarn, imgCache); rerr == nil && rgba != nil {
 			var patOK bool
 			patSurf, patOK = mfSurfaceFromRGBA(rgba, budget)
 			if !patOK {
@@ -9924,17 +9689,15 @@ func resolveEMFPImageSurfaceBudget(im emfpImage, fonts *fontCatalog, depth int, 
 		if !ok || len(sub) == 0 {
 			return nil, false
 		}
-		if _, capOK := mfCanReserveSurface(texWI, texHI, budget); !capOK || !mfReserveOffscreenOp(budget, len(sub)) {
+		if _, capOK := mfCanReserveSurface(texWI, texHI, budget); !capOK {
 			return nil, false
 		}
 		ps := &PageScene{Width: texW, Height: texH, Elements: sub}
-		var rLimits *gfxgo.Limits
 		var rWarn WarningFunc
 		if budget != nil {
-			rLimits = budget.limits
 			rWarn = budget.warn
 		}
-		rgba, err := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72, Limits: rLimits}, fonts, rWarn, nil)
+		rgba, err := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72}, fonts, rWarn, nil)
 		if err != nil || rgba == nil {
 			return nil, false
 		}
@@ -9946,8 +9709,7 @@ func resolveEMFPImageSurfaceBudget(im emfpImage, fonts *fontCatalog, depth int, 
 	if len(im.Data) == 0 {
 		return nil, false
 	}
-	maxPx, maxMem := mfBaseImageLimits(budget)
-	rgba, _, err := baseimg.DecodeWithLimits(context.Background(), im.Data, maxPx, maxMem)
+	rgba, _, err := baseimg.DecodeContext(context.Background(), im.Data)
 	if err != nil || rgba == nil {
 		return nil, false
 	}
@@ -10072,68 +9834,11 @@ func applyEMFPImageAttrsToSurfaceBudget(im emfpImage, ia emfpImageAttributes, fo
 	return out, true
 }
 
-// warnGzipLimit 在触发压缩元文件解压上限时通过回调发出诊断告警
-// 入参: limit 生效的解压字节上限
-func (b *mfSurfaceBudget) warnGzipLimit(limit int64) {
-	if b == nil || b.warn == nil || b.gzipWarned {
-		return
-	}
-	b.gzipWarned = true
-	b.warn(Diagnostic{
-		Stage:   "metafile",
-		Code:    "metafileGzipLimitExceeded",
-		Message: fmt.Sprintf("metafile gzip payload exceeded %d bytes limit", limit),
-	})
-}
-
-// warnSurfaceLimit 在触发元文件离屏表面像素或内存上限时通过回调发出诊断告警
-// 入参: msg 详细超限诊断说明
-func (b *mfSurfaceBudget) warnSurfaceLimit(msg string) {
-	if b == nil || b.warn == nil || b.surfaceWarned {
-		return
-	}
-	b.surfaceWarned = true
-	b.warn(Diagnostic{
-		Stage:   "metafile",
-		Code:    "metafileSurfaceLimitExceeded",
-		Message: msg,
-	})
-}
-
-// warnOffscreenLimit 在触发元文件离屏操作次数或元素步数上限时通过回调发出诊断告警
-// 入参: msg 详细超限诊断说明
-func (b *mfSurfaceBudget) warnOffscreenLimit(msg string) {
-	if b == nil || b.warn == nil || b.offscreenWarned {
-		return
-	}
-	b.offscreenWarned = true
-	b.warn(Diagnostic{
-		Stage:   "metafile",
-		Code:    "metafileOffscreenLimitExceeded",
-		Message: msg,
-	})
-}
-
-// allowContinueBytes 校验EMF+分段连续对象缓冲累计长度是否在预算范围内并在超限时发出告警
+// allowContinueBytes 防整型溢出校验EMF+分段连续对象缓冲累计长度
 // 入参: curLen 当前已累计字节数, addLen 本次待追加字节数
-// 返回: bool 是否允许继续追加
+// 返回: bool 是否未溢出且允许继续追加
 func (b *mfSurfaceBudget) allowContinueBytes(curLen, addLen uint64) bool {
-	if curLen > uint64(math.MaxInt) || addLen > uint64(math.MaxInt)-curLen {
-		b.warnSurfaceLimit("metafile continuable object buffer size overflow")
-		return false
-	}
-	if b != nil && b.unlimitedTotalMem {
-		return true
-	}
-	maxTotal := metafileMaxTotalSurfaceBytes
-	if b != nil && b.maxTotalSurfaceBytes > 0 {
-		maxTotal = b.maxTotalSurfaceBytes
-	}
-	if curLen > maxTotal || addLen > maxTotal-curLen {
-		b.warnSurfaceLimit(fmt.Sprintf("metafile continuable object buffer exceeds limit %d bytes", maxTotal))
-		return false
-	}
-	return true
+	return curLen <= uint64(math.MaxInt) && addLen <= uint64(math.MaxInt)-curLen
 }
 
 // applyMapMode 按GDI映射模式(MM_TEXT..MM_ANISOTROPIC)更新设备上下文窗口与视口比例配置
@@ -10229,9 +9934,10 @@ func (dc *mfDC) brushPaint() ScenePaint {
 	if dc.brush.MonoPattern && len(dc.brush.MonoBMI) > 0 && len(dc.brush.MonoBits) > 0 {
 		if bmp, ok := buildMonoBrushBMP(dc.brush.MonoBMI, dc.brush.MonoBits, dc.textColor, dc.bkColor); ok {
 			p := ImageScenePaint(bmp, "bmp", gfxgo.Rect{})
-			p.Tile = true
-			p.TileScaleX = 1
-			p.TileScaleY = 1
+			ex := p.ensureExtra()
+			ex.Tile = true
+			ex.TileScaleX = 1
+			ex.TileScaleY = 1
 			return p
 		}
 	}
@@ -10241,9 +9947,10 @@ func (dc *mfDC) brushPaint() ScenePaint {
 			fmtName = "bmp"
 		}
 		p := ImageScenePaint(dc.brush.PatternImg, fmtName, gfxgo.Rect{})
-		p.Tile = true
-		p.TileScaleX = 1
-		p.TileScaleY = 1
+		ex := p.ensureExtra()
+		ex.Tile = true
+		ex.TileScaleX = 1
+		ex.TileScaleY = 1
 		return p
 	}
 	if dc.brush.Hatched {
@@ -10284,14 +9991,17 @@ func (dc *mfDC) strokeSpec() *SceneStroke {
 			}
 		}
 	}
-	return &SceneStroke{
+	st := &SceneStroke{
 		Paint:      SolidScenePaint(dc.pen.Color),
 		Width:      w,
 		Cap:        dc.pen.Cap,
 		Join:       dc.pen.Join,
 		MiterLimit: dc.miterLimit,
-		Dash:       dashes,
 	}
+	if len(dashes) > 0 {
+		st.Extra = &SceneStrokeExtra{Dash: dashes}
+	}
+	return st
 }
 
 // readEMFTextDxDy 按是否置位ETO_PDY解析EMF文本记录的逐字水平步进与可选垂直位移数组
@@ -10466,25 +10176,19 @@ func (dc *mfDC) buildGDIGlyphIndexTextWithDy(fonts *fontCatalog, pt gfxgo.Point,
 			adv = dxArr[i]
 		}
 		sg := SceneGlyph{
-			GID:        gid,
-			X:          curX,
-			Advance:    adv,
-			FontFamily: dc.font.Family,
-			Bold:       dc.font.Bold,
-			Italic:     dc.font.Italic,
+			Font:    fonts.internSceneGlyphFont(face, dc.font.Family, 0),
+			GID:     gid,
+			X:       curX,
+			Advance: adv,
+			Bold:    dc.font.Bold,
+			Italic:  dc.font.Italic,
 		}
 		if len(dyArr) > 0 {
 			sg.YOffset = -curY
 		}
 		if face != nil {
-			sg.face = face
-			sg.FontData = face.RawData()
-			sg.FontIndex = face.FaceIndex()
-			if face.Info.Family != "" {
-				sg.FontFamily = face.Info.Family
-			}
 			if outline, ok := fonts.glyphOutline(face, gid); ok && !outline.Empty() {
-				sg.Outline = outline
+				sg.ensureExtra().Outline = outline
 			}
 		}
 		glyphs = append(glyphs, sg)
@@ -10723,7 +10427,7 @@ func (p *emfpParser) brushToScenePaint(br emfpBrush, devBounds gfxgo.Rect, mat g
 			rad = math.Max(devBounds.Width(), devBounds.Height()) * 0.5
 		}
 		paint := RadialScenePaint(center, math.Max(rad, 1.0), br.Stops)
-		paint.Bounds = b
+		paint.ensureExtra().Bounds = b
 		return paint
 	case emfpBrushTexture:
 		if br.Image != nil && emfpImageHasPayload(*br.Image) && !br.Image.IsMetafile {
@@ -10735,15 +10439,16 @@ func (p *emfpParser) brushToScenePaint(br emfpBrush, devBounds gfxgo.Rect, mat g
 				return ScenePaint{Kind: ScenePaintNone}
 			}
 			paint := ImageScenePaint(imgData, br.Image.Format, devBounds)
-			paint.Tile = br.WrapMode != 4
-			paint.TileScaleX = 1
-			paint.TileScaleY = 1
+			ex := paint.ensureExtra()
+			ex.Tile = br.WrapMode != 4
+			ex.TileScaleX = 1
+			ex.TileScaleY = 1
 			if br.WrapMode == 1 {
-				paint.TileFlip = "x"
+				ex.TileFlip = "x"
 			} else if br.WrapMode == 2 {
-				paint.TileFlip = "y"
+				ex.TileFlip = "y"
 			} else if br.WrapMode == 3 {
-				paint.TileFlip = "xy"
+				ex.TileFlip = "xy"
 			}
 			return paint
 		}
@@ -10782,17 +10487,23 @@ func (p *emfpParser) penToSceneStroke(pen emfpPen, devBounds gfxgo.Rect, mat gfx
 			dashes[i] = math.Max(d*effScale, 0.25)
 		}
 	}
-	return &SceneStroke{
+	st := &SceneStroke{
 		Paint:      paint,
 		Width:      w,
 		Cap:        pen.Cap,
 		Join:       pen.Join,
 		MiterLimit: pen.MiterLimit,
-		Dash:       dashes,
-		DashOffset: pen.DashOffset * effScale,
-		Compound:   pen.Compound,
-		Align:      pen.Align,
 	}
+	dashOff := pen.DashOffset * effScale
+	if len(dashes) > 0 || dashOff != 0 || pen.Compound != "" || pen.Align != "" {
+		st.Extra = &SceneStrokeExtra{
+			Dash:       dashes,
+			DashOffset: dashOff,
+			Compound:   pen.Compound,
+			Align:      pen.Align,
+		}
+	}
+	return st
 }
 
 // emitFillPath 将局部坐标系路径经当前总变换填充为ScenePath（复杂路径渐变与仿射/Metafile纹理启用精确着色表面）
@@ -10889,7 +10600,11 @@ func (p *emfpParser) emitStrokePath(local gfxgo.Path, penID uint8) {
 			bandPath := emfpOffsetPathNormal(devPath, off)
 			bandSt := *st
 			bandSt.Width = bandW
-			bandSt.Compound = ""
+			if bandSt.Extra != nil && bandSt.Extra.Compound != "" {
+				ex := *bandSt.Extra
+				ex.Compound = ""
+				bandSt.Extra = &ex
+			}
 			p.elems = append(p.elems, SceneElement{
 				Kind: SceneElementPath,
 				Path: &ScenePath{
@@ -11763,8 +11478,6 @@ func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout 
 		fontSize = 12
 	} else if fontSize < metafileMinFontSizePt {
 		fontSize = metafileMinFontSizePt
-	} else if fontSize > metafileMaxFontSizePt {
-		fontSize = metafileMaxFontSizePt
 	}
 	rawParas := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	noWrap := sf.Flags&0x1000 != 0
@@ -11954,8 +11667,6 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 		fontSize = 12
 	} else if fontSize < metafileMinFontSizePt {
 		fontSize = metafileMinFontSizePt
-	} else if fontSize > metafileMaxFontSizePt {
-		fontSize = metafileMaxFontSizePt
 	}
 	col := br.Color
 	if br.Kind != emfpBrushSolid && len(br.Stops) > 0 {
@@ -11995,39 +11706,30 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 				}
 			}
 			sg := SceneGlyph{
-				GID:        effGID,
-				X:          px - baseX,
-				YOffset:    baseY - py,
-				Advance:    adv,
-				FontFamily: f.Family,
-				Bold:       f.Bold,
-				Italic:     f.Italic,
+				Font:    p.fonts.internSceneGlyphFont(face, f.Family, 0),
+				GID:     effGID,
+				X:       px - baseX,
+				YOffset: baseY - py,
+				Advance: adv,
+				Bold:    f.Bold,
+				Italic:  f.Italic,
 			}
 			if face != nil {
-				sg.face = face
-				sg.FontData = face.RawData()
-				sg.FontIndex = face.FaceIndex()
-				if face.Info.Family != "" {
-					sg.FontFamily = face.Info.Family
-				}
-				maxColorLayers := 0
-				if p.fonts != nil {
-					maxColorLayers = p.fonts.maxColorLayers
-				}
-				if rawLayers, lok := face.ColorGlyphWithOptions(effGID, 0, maxColorLayers); lok && len(rawLayers) > 0 {
+				if rawLayers, lok := face.ColorGlyphWithPalette(effGID, 0); lok && len(rawLayers) > 0 {
 					layers := make([]SceneColorGlyphLayer, 0, len(rawLayers))
 					for _, lr := range rawLayers {
 						if sl, sok := convertBaseColorLayer(p.fonts, face, lr); sok {
 							layers = append(layers, sl)
 						}
 					}
-					sg.ColorLayers = layers
+					sg.ensureExtra().ColorLayers = layers
 				} else if bData, bFmt, bMetrics, bok := face.ColorGlyphBitmapWithMetrics(effGID, ppem); bok && len(bData) > 0 {
-					sg.BitmapData = bData
-					sg.BitmapFormat = bFmt
-					sg.BitmapMetrics = toSceneColorGlyphMetrics(bMetrics)
+					ex := sg.ensureExtra()
+					ex.BitmapData = bData
+					ex.BitmapFormat = bFmt
+					ex.BitmapMetrics = toSceneColorGlyphMetrics(bMetrics)
 				} else if outline, ook := p.fonts.glyphOutline(face, effGID); ook && !outline.Empty() {
-					sg.Outline = outline
+					sg.ensureExtra().Outline = outline
 				}
 			}
 			glyphs = append(glyphs, sg)
@@ -12159,48 +11861,6 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 		p.elems = append(p.elems, SceneElement{Kind: SceneElementText, Text: g})
 		p.hasContent = true
 	}
-}
-
-// nestDepthExceeded 判断元文件递归嵌套深度是否超限并在触限时发射去重诊断告警
-// 入参: depth 当前递归深度
-// 返回: bool 是否超出嵌套深度上限
-func (b *mfSurfaceBudget) nestDepthExceeded(depth int) bool {
-	if b != nil && b.unlimitedDepth {
-		return false
-	}
-	maxD := metafileMaxNestDepth
-	if b != nil && b.maxNestDepth > 0 {
-		maxD = b.maxNestDepth
-	}
-	if depth < maxD {
-		return false
-	}
-	if b != nil && b.warn != nil && !b.nestWarned {
-		b.nestWarned = true
-		b.warn(Diagnostic{Stage: "render", Code: "metafileNestDepthExceeded", Message: fmt.Sprintf("metafile nesting depth %d reached limit %d", depth, maxD)})
-	}
-	return true
-}
-
-// regionDepthExceeded 判断EMF+区域树递归深度是否超限并在触限时发射去重诊断告警
-// 入参: depth 当前区域树递归深度
-// 返回: bool 是否超出区域递归深度上限
-func (b *mfSurfaceBudget) regionDepthExceeded(depth int) bool {
-	if b != nil && b.unlimitedDepth {
-		return false
-	}
-	maxD := emfpMaxRegionDepth
-	if b != nil && b.maxRegionDepth > 0 {
-		maxD = b.maxRegionDepth
-	}
-	if depth < maxD {
-		return false
-	}
-	if b != nil && b.warn != nil && !b.regionWarned {
-		b.regionWarned = true
-		b.warn(Diagnostic{Stage: "render", Code: "metafileRegionDepthExceeded", Message: fmt.Sprintf("emf+ region tree depth %d reached limit %d", depth, maxD)})
-	}
-	return true
 }
 
 // ensureImageCache 返回或惰性创建元文件离屏重绘复用的renderImageCache

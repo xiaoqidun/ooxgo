@@ -16,21 +16,20 @@ package image
 
 import (
 	"bytes"
-	"compress/flate"
-	"compress/zlib"
 	"encoding/binary"
 	"fmt"
 	stdimg "image"
 	"image/color"
 	"image/jpeg"
-	"io"
 	"math"
 	"math/bits"
 	"slices"
 	"sync"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
-// TIFF压缩算法、色彩空间、预测器、Tag编号与IFD防护上限常量
+// TIFF压缩算法、色彩空间、预测器与Tag编号常量
 const (
 	tiffCompNone            = 1
 	tiffCompCCITTRLE        = 2
@@ -93,15 +92,6 @@ const (
 	ccittModeVL1            = 6
 	ccittModeVL2            = 7
 	ccittModeVL3            = 8
-	maxTIFFIFDCount         = 1024
-	maxTIFFEntryCount       = 65536
-	maxTIFFTotalEntries     = 65536
-	maxTIFFColorMapEntries  = 196608
-	maxTIFFArrayElems       = 1 << 20
-	maxTIFFTotalArrayElems  = 2 << 20
-	maxTIFFSamplesPerPix    = 64
-	maxTIFFTilePixels       = uint64(16) << 20
-	maxTIFFTileBytes        = uint64(64) << 20
 )
 
 // tiffFieldTypeSize与CCITT霍夫曼解码树表定义
@@ -356,14 +346,12 @@ func parseTIFFMainDir(data []byte) (*tiffDir, error) {
 	}
 	seen := make(map[uint64]bool)
 	var fallback *tiffDir
-	remEntries := maxTIFFTotalEntries
-	remArrayElems := uint64(maxTIFFTotalArrayElems)
-	for off, steps := firstOff, 0; off != 0 && steps < maxTIFFIFDCount; steps++ {
+	for off := firstOff; off != 0; {
 		if seen[off] {
 			break
 		}
 		seen[off] = true
-		d, err := parseTIFFDirAt(data, bo, bigTIFF, off, &remEntries, &remArrayElems)
+		d, err := parseTIFFDirAt(data, bo, bigTIFF, off)
 		if err != nil {
 			if fallback != nil {
 				return fallback, nil
@@ -463,9 +451,9 @@ func tiffIsIntType(typ uint16) bool {
 }
 
 // parseTIFFDirAt 在指定偏移解析单个Classic TIFF或BigTIFF IFD目录
-// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, off IFD起始字节偏移, remEntries 剩余允许解析条目预算指针, remArrayElems 剩余允许读取数组元素预算指针
+// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, off IFD起始字节偏移
 // 返回: *tiffDir 解析后的图像目录结构, error 目录截断或非法错误
-func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, remEntries *int, remArrayElems *uint64) (*tiffDir, error) {
+func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64) (*tiffDir, error) {
 	n := uint64(len(data))
 	var count uint64
 	var pos uint64
@@ -484,13 +472,9 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 		count = uint64(bo.Uint16(data[off : off+2]))
 		pos = off + 2
 	}
-	if count > maxTIFFEntryCount || count*entrySize > n-pos {
+	if count > (n-pos)/entrySize {
 		return nil, fmt.Errorf("invalid tiff ifd entry count")
 	}
-	if int(count) > *remEntries {
-		return nil, fmt.Errorf("tiff ifd entry count exceeds limit")
-	}
-	*remEntries -= int(count)
 	dir := &tiffDir{
 		bo:              bo,
 		compression:     tiffCompNone,
@@ -542,7 +526,7 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				dir.height = int(v)
 			}
 		case tiffTagBitsPerSample:
-			vals, err := tiffReadUint16s(data, bo, bigTIFF, e, maxTIFFEntryCount, remArrayElems)
+			vals, err := tiffReadUint16s(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
@@ -560,7 +544,7 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				dir.fillOrder = uint32(v)
 			}
 		case tiffTagStripOffsets:
-			vals, err := tiffReadUints(data, bo, bigTIFF, e, maxTIFFArrayElems, remArrayElems)
+			vals, err := tiffReadUints(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
@@ -581,7 +565,7 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				rawRowsPerStrip = v
 			}
 		case tiffTagStripCounts:
-			vals, err := tiffReadUints(data, bo, bigTIFF, e, maxTIFFArrayElems, remArrayElems)
+			vals, err := tiffReadUints(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
@@ -607,7 +591,7 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				dir.predictor = uint32(v)
 			}
 		case tiffTagColorMap:
-			vals, err := tiffReadUint16s(data, bo, bigTIFF, e, maxTIFFColorMapEntries, remArrayElems)
+			vals, err := tiffReadUint16s(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
@@ -627,19 +611,19 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				dir.tileLength = int(v)
 			}
 		case tiffTagTileOffsets:
-			vals, err := tiffReadUints(data, bo, bigTIFF, e, maxTIFFArrayElems, remArrayElems)
+			vals, err := tiffReadUints(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
 			dir.tileOffsets = vals
 		case tiffTagTileCounts:
-			vals, err := tiffReadUints(data, bo, bigTIFF, e, maxTIFFArrayElems, remArrayElems)
+			vals, err := tiffReadUints(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
 			dir.tileCounts = vals
 		case tiffTagExtraSamples:
-			vals, err := tiffReadUint16s(data, bo, bigTIFF, e, maxTIFFEntryCount, remArrayElems)
+			vals, err := tiffReadUint16s(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
@@ -662,7 +646,7 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				dir.hasYCbCrCoeffs = true
 			}
 		case tiffTagYCbCrSubSampling:
-			vals, err := tiffReadUint16s(data, bo, bigTIFF, e, 2, remArrayElems)
+			vals, err := tiffReadUint16s(data, bo, bigTIFF, e)
 			if err != nil {
 				return nil, err
 			}
@@ -695,14 +679,14 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 // 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, e 单个Tag目录项
 // 返回: []byte 条目值字节切片, bool 是否合法可读
 func tiffEntryBytes(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry) ([]byte, bool) {
-	if int(e.typ) >= len(tiffFieldTypeSize) || tiffFieldTypeSize[e.typ] == 0 {
+	if int(e.typ) >= len(tiffFieldTypeSize) || tiffFieldTypeSize[e.typ] == 0 || e.count == 0 {
 		return nil, false
 	}
 	elemSize := tiffFieldTypeSize[e.typ]
-	if e.count == 0 || e.count > (1<<28)/elemSize {
+	total, ok := mulUint64(e.count, elemSize)
+	if !ok {
 		return nil, false
 	}
-	total := e.count * elemSize
 	inlineCap := uint64(4)
 	if bigTIFF {
 		inlineCap = 8
@@ -722,10 +706,10 @@ func tiffEntryBytes(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry)
 	return data[valOff : valOff+total], true
 }
 
-// tiffReadUints 将TIFF条目的整数数组字段解析为uint64切片并受单项与全局元素预算约束
-// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, e 单个Tag目录项, maxCount 单次允许读取的最大元素数, remElems 剩余全局数组元素预算指针
-// 返回: []uint64 解析后的无符号整数切片, error 超预算或超限错误
-func tiffReadUints(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry, maxCount uint64, remElems *uint64) ([]uint64, error) {
+// tiffReadUints 将TIFF条目的整数数组字段解析为uint64切片
+// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, e 单个Tag目录项
+// 返回: []uint64 解析后的无符号整数切片, error 整型溢出错误
+func tiffReadUints(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry) ([]uint64, error) {
 	if !tiffIsIntType(e.typ) {
 		return nil, nil
 	}
@@ -733,18 +717,8 @@ func tiffReadUints(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry, 
 	if !ok {
 		return nil, nil
 	}
-	limit := uint64(math.MaxInt) / 8
-	if maxCount > 0 && maxCount < limit {
-		limit = maxCount
-	}
-	if e.count > limit {
-		return nil, fmt.Errorf("tiff array count exceeds limit")
-	}
-	if remElems != nil {
-		if e.count > *remElems {
-			return nil, fmt.Errorf("tiff total array elements exceed limit")
-		}
-		*remElems -= e.count
+	if e.count > uint64(math.MaxInt)/8 {
+		return nil, fmt.Errorf("tiff array count overflow")
 	}
 	n := int(e.count)
 	out := make([]uint64, n)
@@ -769,10 +743,10 @@ func tiffReadUints(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry, 
 	return out, nil
 }
 
-// tiffReadUint16s 将TIFF条目的整数数组字段直接解析为uint16切片并受单项与全局元素预算约束
-// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, e 单个Tag目录项, maxCount 允许解析的最大元素数, remElems 剩余全局数组元素预算指针
-// 返回: []uint16 解析后的16位无符号整数切片, error 超预算或超限错误
-func tiffReadUint16s(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry, maxCount uint64, remElems *uint64) ([]uint16, error) {
+// tiffReadUint16s 将TIFF条目的整数数组字段直接解析为uint16切片
+// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, e 单个Tag目录项
+// 返回: []uint16 解析后的16位无符号整数切片, error 整型溢出错误
+func tiffReadUint16s(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry) ([]uint16, error) {
 	if !tiffIsIntType(e.typ) {
 		return nil, nil
 	}
@@ -780,18 +754,8 @@ func tiffReadUint16s(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry
 	if !ok {
 		return nil, nil
 	}
-	limit := uint64(math.MaxInt) / 2
-	if maxCount > 0 && maxCount < limit {
-		limit = maxCount
-	}
-	if e.count > limit {
-		return nil, fmt.Errorf("tiff array count exceeds limit")
-	}
-	if remElems != nil {
-		if e.count > *remElems {
-			return nil, fmt.Errorf("tiff total array elements exceed limit")
-		}
-		*remElems -= e.count
+	if e.count > uint64(math.MaxInt)/2 {
+		return nil, fmt.Errorf("tiff array count overflow")
 	}
 	n := int(e.count)
 	out := make([]uint16, n)
@@ -824,10 +788,10 @@ func tiffReadUint(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry) (
 		return 0, false
 	}
 	elemSize := tiffFieldTypeSize[e.typ]
-	if e.count > (1<<28)/elemSize {
+	total, ok := mulUint64(e.count, elemSize)
+	if !ok {
 		return 0, false
 	}
-	total := e.count * elemSize
 	inlineCap := uint64(4)
 	if bigTIFF {
 		inlineCap = 8
@@ -1328,9 +1292,9 @@ func mergeTIFFJPEGStream(tables, src []byte) []byte {
 }
 
 // decodeTIFFJPEGChunk 解码JPEG-in-TIFF(Compression 7)条带或瓦片为标准8位交错像素字节
-// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, planeIdx 当前平面索引, lim 规范化后的资源上限
-// 返回: []byte 解码后的8位像素缓冲, error JPEG解码或超限错误
-func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, planeIdx int, lim resolvedLimits) ([]byte, error) {
+// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, planeIdx 当前平面索引
+// 返回: []byte 解码后的8位像素缓冲, error JPEG解码错误
+func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, planeIdx int) ([]byte, error) {
 	if chunkW <= 0 || chunkH <= 0 || samplesPerPlane <= 0 {
 		return nil, fmt.Errorf("invalid tiff jpeg chunk dimensions")
 	}
@@ -1339,7 +1303,7 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 	if err != nil {
 		return nil, err
 	}
-	if err := checkDecodeDimensionsWithLimits(cfg.Width, cfg.Height, lim); err != nil {
+	if err := checkDecodeDimensions(cfg.Width, cfg.Height); err != nil {
 		return nil, err
 	}
 	img, err := jpeg.Decode(bytes.NewReader(stream))
@@ -1617,9 +1581,9 @@ func upsampleTIFFChromaPlane(raw []byte, subW, subH, chunkW, chunkH, sh, sv, bps
 }
 
 // decodeTIFFChunkPixels 按TIFF目录参数解压、在原始采样分辨率逆还原水平预测并解包单个条带或瓦片载荷（支持CCITT G3/G4、JPEG-in-TIFF与YCbCr子采样）
-// 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度, lim 规范化后的资源上限
-// 返回: []byte 解压与解包后的像素缓冲, error 解码、超限或不支持算法错误
-func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int, lim resolvedLimits) ([]byte, error) {
+// 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度
+// 返回: []byte 解压与解包后的像素缓冲, error 解码或不支持算法错误
+func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int) ([]byte, error) {
 	if dir.predictor != tiffPredNone && dir.predictor != tiffPredHorizontal && dir.predictor != tiffPredFloat {
 		return nil, fmt.Errorf("invalid tiff predictor %d", dir.predictor)
 	}
@@ -1636,7 +1600,7 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 		if bps != 8 {
 			return nil, fmt.Errorf("unsupported jpeg tiff bits per sample %d", bps)
 		}
-		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane, planeIdx, lim)
+		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane, planeIdx)
 	}
 	sh, sv := dir.ycbcrSubSampleH, dir.ycbcrSubSampleV
 	if dir.photometric == tiffPhotoYCbCr && (sh > 1 || sv > 1) && (bps == 8 || bps == 16) {
@@ -1708,20 +1672,6 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 	return dec, nil
 }
 
-// readTIFFDeflateLimited 在预期长度上限内读取Deflate或Zlib解压数据并拦截解压炸弹
-// 入参: r 解压读取器, expectedLen 预期最大解压字节数
-// 返回: []byte 解压后的字节切片, bool 是否因超长被拦截, error 读取或超限错误
-func readTIFFDeflateLimited(r io.Reader, expectedLen int) ([]byte, bool, error) {
-	out, err := io.ReadAll(io.LimitReader(r, int64(expectedLen)+1))
-	if err != nil {
-		return nil, false, err
-	}
-	if len(out) > expectedLen {
-		return nil, true, fmt.Errorf("tiff deflate chunk exceeds expected size")
-	}
-	return out, false, nil
-}
-
 // decompressTIFFChunk 按TIFF压缩算法解压单个条带或瓦片载荷
 // 入参: comp TIFF压缩算法编号, src 压缩载荷字节切片, expectedLen 预期解压字节长度
 // 返回: []byte 解压后的字节切片, error 解压或不支持算法错误
@@ -1741,17 +1691,11 @@ func decompressTIFFChunk(comp uint32, src []byte, expectedLen int) ([]byte, erro
 	case tiffCompLZW:
 		return decodeTIFFLZW(src, expectedLen)
 	case tiffCompDeflate, tiffCompOldDeflate:
-		zr, err := zlib.NewReader(bytes.NewReader(src))
+		out, err := gfxgo.DecompressZlibAppend(nil, src)
 		if err == nil {
-			out, exceeded, rerr := readTIFFDeflateLimited(zr, expectedLen)
-			_ = zr.Close()
-			if rerr == nil || exceeded {
-				return out, rerr
-			}
+			return out, nil
 		}
-		fr := flate.NewReader(bytes.NewReader(src))
-		out, _, ferr := readTIFFDeflateLimited(fr, expectedLen)
-		_ = fr.Close()
+		out, ferr := gfxgo.DecompressFlateAppend(nil, src)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -2105,167 +2049,10 @@ func tiffCalcRowBytes(width, samples, bps int) (uint64, bool) {
 	return (rowBits + 7) / 8, true
 }
 
-// tiffMaxExpandedBytes 计算压缩算法从给定输入字节数在数学上最多可展开的字节上界
-// 入参: comp TIFF压缩算法编号, compBytes 压缩输入字节数
-// 返回: uint64 理论最大展开字节上界
-func tiffMaxExpandedBytes(comp uint32, compBytes uint64) uint64 {
-	switch comp {
-	case tiffCompNone:
-		return compBytes
-	case tiffCompCCITTRLE, tiffCompCCITTGroup3:
-		if v, ok := mulUint64(compBytes, 4096); ok {
-			return v
-		}
-		return math.MaxUint64
-	case tiffCompCCITTGroup4:
-		if v, ok := mulUint64(compBytes, 65536); ok {
-			return v
-		}
-		return math.MaxUint64
-	case tiffCompJPEG:
-		if v, ok := mulUint64(compBytes, 1024); ok {
-			return v
-		}
-		return math.MaxUint64
-	case tiffCompPackBits:
-		if v, ok := mulUint64(compBytes, 128); ok {
-			return v
-		}
-		return math.MaxUint64
-	case tiffCompDeflate, tiffCompOldDeflate:
-		if v, ok := mulUint64(compBytes, 1032); ok && v <= math.MaxUint64-258 {
-			return v + 258
-		}
-		return math.MaxUint64
-	case tiffCompLZW:
-		bits8, ok := mulUint64(compBytes, 8)
-		if !ok {
-			return math.MaxUint64
-		}
-		codes := bits8/9 + 1
-		if codes <= 3838 {
-			quad := codes * (codes + 3) / 2
-			if minEst, ok2 := mulUint64(compBytes, 4); ok2 && minEst > quad {
-				return minEst
-			}
-			return quad
-		}
-		if v, ok2 := mulUint64(compBytes, 2600); ok2 && v <= math.MaxUint64-4096 {
-			return v + 4096
-		}
-		return math.MaxUint64
-	default:
-		return 0
-	}
-}
-
-// tiffSubsampledYCbCrChunkBytes 计算未压缩子采样YCbCr单个条带或瓦片的实际编码字节数
-// 入参: dir 已解析的TIFF图像目录, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引
-// 返回: uint64 实际子采样编码字节数, bool 是否命中未压缩子采样YCbCr块
-func tiffSubsampledYCbCrChunkBytes(dir *tiffDir, chunkW, chunkH, samplesPerPlane, bps, planeIdx int) (uint64, bool) {
-	if dir.compression != tiffCompNone || dir.photometric != tiffPhotoYCbCr || (dir.ycbcrSubSampleH <= 1 && dir.ycbcrSubSampleV <= 1) || (bps != 8 && bps != 16) || chunkW <= 0 || chunkH <= 0 {
-		return 0, false
-	}
-	sh, sv := uint64(dir.ycbcrSubSampleH), uint64(dir.ycbcrSubSampleV)
-	sampleBytes := uint64(bps / 8)
-	if dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3 {
-		blocksX := (uint64(chunkW) + sh - 1) / sh
-		blocksY := (uint64(chunkH) + sv - 1) / sv
-		blocks, ok1 := mulUint64(blocksX, blocksY)
-		samples, ok2 := mulUint64(blocks, sh*sv+2)
-		total, ok3 := mulUint64(samples, sampleBytes)
-		if !ok1 || !ok2 || !ok3 {
-			return math.MaxUint64, true
-		}
-		return total, true
-	}
-	if dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && samplesPerPlane == 1 {
-		subW := (uint64(chunkW) + sh - 1) / sh
-		subH := (uint64(chunkH) + sv - 1) / sv
-		subPx, ok1 := mulUint64(subW, subH)
-		total, ok2 := mulUint64(subPx, sampleBytes)
-		if !ok1 || !ok2 {
-			return math.MaxUint64, true
-		}
-		return total, true
-	}
-	return 0, false
-}
-
-// tiffSubsampledYCbCrStripNeedBytes 汇总未压缩子采样YCbCr条带布局下全部有效平面所需的实际编码字节总数
-// 入参: dir 已解析的TIFF图像目录, samplesPerPlane 单平面每像素通道数, bps 单通道位深, usedPlanes 有效平面数量, planeBytes64 未子采样单平面字节数
-// 返回: uint64 实际子采样编码总字节数, bool 是否适用未压缩子采样YCbCr计算
-func tiffSubsampledYCbCrStripNeedBytes(dir *tiffDir, samplesPerPlane, bps, usedPlanes int, planeBytes64 uint64) (uint64, bool) {
-	if dir.compression != tiffCompNone || dir.photometric != tiffPhotoYCbCr || (dir.ycbcrSubSampleH <= 1 && dir.ycbcrSubSampleV <= 1) || (bps != 8 && bps != 16) {
-		return 0, false
-	}
-	isChunky := dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3
-	isSep := dir.planarConfig == tiffPlanarSeparate && samplesPerPlane == 1
-	if !isChunky && !isSep {
-		return 0, false
-	}
-	fullStrips := uint64(dir.height / dir.rowsPerStrip)
-	remRows := dir.height % dir.rowsPerStrip
-	var total uint64
-	for p := 0; p < usedPlanes; p++ {
-		var planeNeed uint64
-		if fullNeed, ok := tiffSubsampledYCbCrChunkBytes(dir, dir.width, dir.rowsPerStrip, samplesPerPlane, bps, p); ok {
-			if fullStrips > 0 {
-				v, vok := mulUint64(fullNeed, fullStrips)
-				if !vok {
-					return math.MaxUint64, true
-				}
-				planeNeed = v
-			}
-			if remRows > 0 {
-				remNeed, _ := tiffSubsampledYCbCrChunkBytes(dir, dir.width, remRows, samplesPerPlane, bps, p)
-				if remNeed > math.MaxUint64-planeNeed {
-					return math.MaxUint64, true
-				}
-				planeNeed += remNeed
-			}
-		} else {
-			planeNeed = planeBytes64
-		}
-		if planeNeed > math.MaxUint64-total {
-			return math.MaxUint64, true
-		}
-		total += planeNeed
-	}
-	return total, true
-}
-
-// tiffSubsampledYCbCrTileNeedBytes 汇总未压缩子采样YCbCr瓦片布局下全部有效平面所需的实际编码字节总数
-// 入参: dir 已解析的TIFF图像目录, samplesPerPlane 单平面每像素通道数, bps 单通道位深, usedPlanes 有效平面数量, tilesPerPlane64 单平面瓦片总数, tileBytes64 未子采样单瓦片字节数
-// 返回: uint64 实际子采样编码总字节数, bool 是否适用未压缩子采样YCbCr计算
-func tiffSubsampledYCbCrTileNeedBytes(dir *tiffDir, samplesPerPlane, bps, usedPlanes int, tilesPerPlane64, tileBytes64 uint64) (uint64, bool) {
-	if dir.compression != tiffCompNone || dir.photometric != tiffPhotoYCbCr || (dir.ycbcrSubSampleH <= 1 && dir.ycbcrSubSampleV <= 1) || (bps != 8 && bps != 16) {
-		return 0, false
-	}
-	isChunky := dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3
-	isSep := dir.planarConfig == tiffPlanarSeparate && samplesPerPlane == 1
-	if !isChunky && !isSep {
-		return 0, false
-	}
-	var total uint64
-	for p := 0; p < usedPlanes; p++ {
-		perTile := tileBytes64
-		if rawTile, ok := tiffSubsampledYCbCrChunkBytes(dir, dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p); ok {
-			perTile = rawTile
-		}
-		planeNeed, ok := mulUint64(perTile, tilesPerPlane64)
-		if !ok || planeNeed > math.MaxUint64-total {
-			return math.MaxUint64, true
-		}
-		total += planeNeed
-	}
-	return total, true
-}
-
-// checkTIFFChunksCapacity 校验条带或瓦片载荷无重叠偏移并评估理论解压容量上界
-// 入参: data TIFF原始字节切片, comp TIFF压缩算法编号, offsets 块偏移列表, counts 块长度列表, maxIdx 有效块数量上限, needBytes 所需总解压输出字节数
-// 返回: error 偏移越界、块区间重叠或载荷截断错误
-func checkTIFFChunksCapacity(data []byte, comp uint32, offsets, counts []uint64, maxIdx, needBytes uint64) error {
+// checkTIFFChunksOffsets 校验条带或瓦片载荷偏移越界与非重复区间重叠
+// 入参: data TIFF原始字节切片, offsets 块偏移列表, counts 块长度列表, maxIdx 有效块数量上限
+// 返回: error 偏移越界或块区间重叠错误
+func checkTIFFChunksOffsets(data []byte, offsets, counts []uint64, maxIdx uint64) error {
 	type chunkSpan struct {
 		start uint64
 		end   uint64
@@ -2286,11 +2073,9 @@ func checkTIFFChunksCapacity(data []byte, comp uint32, offsets, counts []uint64,
 			if cnt > 0 {
 				spans = append(spans, chunkSpan{start: off, end: off + cnt})
 			}
-		} else if off < dataLen {
-			spans = append(spans, chunkSpan{start: off, end: dataLen})
 		}
 	}
-	if len(spans) > 1 {
+	if len(spans) > 1 && hasCounts {
 		slices.SortFunc(spans, func(a, b chunkSpan) int {
 			if a.start < b.start {
 				return -1
@@ -2306,47 +2091,19 @@ func checkTIFFChunksCapacity(data []byte, comp uint32, offsets, counts []uint64,
 			}
 			return 0
 		})
-		if hasCounts {
-			uniq := spans[:0]
-			for _, sp := range spans {
-				if len(uniq) > 0 {
-					prev := uniq[len(uniq)-1]
-					if sp.start == prev.start && sp.end == prev.end {
-						continue
-					}
-					if sp.start < prev.end {
-						return fmt.Errorf("overlapping tiff chunk offsets")
-					}
-				}
-				uniq = append(uniq, sp)
+		prev := spans[0]
+		for i := 1; i < len(spans); i++ {
+			sp := spans[i]
+			if sp.start == prev.start && sp.end == prev.end {
+				continue
 			}
-			spans = uniq
-		} else {
-			uniq := spans[:0]
-			for _, sp := range spans {
-				if len(uniq) > 0 && sp.start == uniq[len(uniq)-1].start {
-					continue
-				}
-				uniq = append(uniq, sp)
+			if sp.start < prev.end {
+				return fmt.Errorf("overlapping tiff chunk offsets")
 			}
-			for i := 1; i < len(uniq); i++ {
-				uniq[i-1].end = uniq[i].start
-			}
-			spans = uniq
+			prev = sp
 		}
 	}
-	if needBytes <= maxUncheckedAllocBytes {
-		return nil
-	}
-	var capTotal uint64
-	for _, sp := range spans {
-		add := tiffMaxExpandedBytes(comp, sp.end-sp.start)
-		if add >= needBytes || capTotal >= needBytes-add {
-			return nil
-		}
-		capTotal += add
-	}
-	return fmt.Errorf("truncated tiff image data")
+	return nil
 }
 
 // tiffReadSubByteSample 从行缓冲读取1位或4位像素采样值
